@@ -488,6 +488,31 @@ class CommandTests(Base):
         self.assertNotIn("finished", ran["content"])
 
 
+class CommandErrorTests(Base):
+    """3 Dec 2026: an error printed with exit code 0 counts as failed; an unreadable command says so plainly."""
+
+    def run_it(self, command):
+        return t.answer_command(self.tool("run_command", command=command)["approval"], True)
+
+    def test_errors_count_and_good_commands_stay_ok(self):
+        self.assertTrue(self.run_it("Write-Output hello")["ok"])
+        bad = self.run_it("Get-CimInstance -Namespace root\\wmi -ClassName Win32_VideoController")
+        self.assertFalse(bad["ok"])
+        self.assertIn("reported an error", bad["label"])
+        self.assertFalse(self.run_it("Get-Item C:\\no-such-folder-x; Write-Output after")["ok"])
+        silenced = self.run_it("Get-Item C:\\no-such-folder-x -ErrorAction SilentlyContinue; Write-Output fine")
+        self.assertTrue(silenced["ok"], silenced)  # an error the command switched off itself does not count
+        native = self.run_it("cmd /c exit 3")
+        self.assertFalse(native["ok"])
+        self.assertIn("Exit code: 3", native["content"])
+
+    def test_a_command_powershell_cannot_read(self):
+        res = self.run_it("python a.py && echo done")
+        self.assertFalse(res["ok"])
+        self.assertIn("PowerShell could not read this command", res["content"])
+        self.assertNotIn('Exception calling "Create"', res["content"])
+
+
 class AskTests(Base):
     def test_a_question_for_the_owner(self):
         res = self.tool("ask_user", question="  Which drive\n should I check? ", options=["C:", "E:", "C:", "", "all", "x", "y"])

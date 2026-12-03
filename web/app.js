@@ -86,6 +86,7 @@
 
   // ------------------------------------------------------------ state
   const MAX_ROUNDS = 8;   // tool rounds in one reply; after that the model must answer
+  const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);  // after these, a step may run again
 
   const state = {
     chats: [],        // sidebar entries: {id, title, model, updated}
@@ -2015,6 +2016,7 @@
     }
     const tools = anyAccess();
     let failed = null, used = 0, answered = false, retried = 0;
+    const done = new Set();  // steps already taken in this reply (name + arguments)
 
     for (let round = 0; ; round++) {
       setPhase("replying");
@@ -2054,9 +2056,16 @@
       const rows = renderThread();
       let cancelled = false;
       for (let i = 0; i < calls.length; i++) {
+        const key = calls[i].name + " " + JSON.stringify(calls[i].arguments || {});
         const res = cancelled
           ? { ok: false, content: "The user stopped this step.", label: "Stopped" }
-          : await runTool(chat, calls[i], rows[i], ctrl.signal);
+          : done.has(key)
+            ? { ok: false, label: "Skipped: the same step again",
+              content: "Not run: you already took exactly this step in this reply and nothing has changed since; its "
+                + "result is above. Do not repeat it. Change it, try another way, or answer with what you have." }
+            : await runTool(chat, calls[i], rows[i], ctrl.signal);
+        // The same step twice in one reply is skipped, unless a file was saved or changed in between.
+        if (CHANGES_FILES.has(calls[i].name) && res.ok) done.clear(); else done.add(key);
         if (res.cancelled) cancelled = true;
         const step = { role: "tool", tool_name: calls[i].name, content: String(res.content || ""), label: String(res.label || ""), ok: res.ok === true };
         if (res.allowed === true) step.allowed = true;  // a web step the owner allowed on its card (spec 010)

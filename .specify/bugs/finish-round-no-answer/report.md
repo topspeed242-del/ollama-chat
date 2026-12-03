@@ -23,6 +23,22 @@
   Backups made in the same second no longer overwrite each other.
 - `models.py`: mimo-v2.6:9b gets 32K of room (measured 100% GPU, 6.6 GB).
 
+## Follow-up (same day): the same failing command 5 times
+
+Next message in that chat ("enhance the app to make the game work"): mimo ran
+`Get-CimInstance -Namespace root\wmi -ClassName Win32_VideoController` 5 times with the same arguments and
+ended on "let me just run the fixed one". Causes: Windows PowerShell 5.1 ended with exit code 0 after the
+error, so the step showed as working; `&&` and bash quoting gave "Exception calling Create".
+
+- `agent_tools.run_powershell`: an unreadable command says "PowerShell could not read this command: ...";
+  a shown error (FullyQualifiedErrorId in the output) makes the step fail; errors the command silenced with
+  -ErrorAction SilentlyContinue do not; a program's own exit code is kept.
+- run_command description: Windows PowerShell 5.1, `;` not `&&`, change a failing command, never resend it.
+- `web/app.js`: the same step (name + arguments) twice in one reply is not run again unless a file was saved,
+  changed or downloaded in between; the model is told why.
+- Checked in the running app: given that command, mimo saw the error, switched to root\cimv2 and named the
+  RTX 5070 in one reply.
+
 ## Verdict
 
 verified: 150 tests pass (new: FINISH_NUDGE, edit_file x2, mimo context); replay of the saved chat answers.
