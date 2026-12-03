@@ -26,9 +26,13 @@ DEFAULT_CTX = 16384               # the everyday model: measured, fully on the g
 BIG_MODEL_BYTES = 11 * 1024 ** 3  # models above this do not fit the 12 GB card
 BIG_MODEL_CTX = 16384             # measured: the big models lose no speed at this size (76 and 12 tokens/s)
 FOLLOW_UP_WORDS = 25
-# Measured per model (spec 012, 2 Dec 2026): bonsai-2:27b at 32768 stays 100% on the card (10 GB, 54 tokens/s);
-# at 49152 it spilled to the CPU (15%/85%) and fell to 17 tokens/s.
-CTX_BY_MODEL = {"bonsai-2:27b": 32768, "mimo-v2.6:9b": 32768}  # mimo at 32K: 6.6 GB, 100% GPU (3 Dec 2026)
+# Measured per model, 3 Dec 2026, with the room 3/4 full and Ollama's memory-saving settings on for this user
+# (OLLAMA_FLASH_ATTENTION=1, OLLAMA_KV_CACHE_TYPE=q8_0; set by ~/.claude/tool-setup/ollama-saving.cmd):
+#   gemma4 32K: 7.5 GB, 100% GPU, 60 tokens/s.   mimo 64K: 6.9 GB, 100% GPU, 80 tokens/s.
+#   bonsai 48K: 9.7 GB, 100% GPU, 46 tokens/s.
+# WITHOUT those settings bonsai does not fit beside the desktop's own 2 GB of video memory: 12 tokens/s at 32K
+# and 7 at 48K (15% on the CPU). If the settings are removed, put bonsai back to 32768 or less.
+CTX_BY_MODEL = {"gemma4:12b-it-qat": 32768, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152}
 
 _THINK = re.compile(
     r"\b(think (hard|deeply|carefully|it through)|reason (it )?(through|step by step)|step[- ]by[- ]step reasoning"
