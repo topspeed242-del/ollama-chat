@@ -1,0 +1,20 @@
+# Private to this PC: never on GitHub
+settings.json
+settings.json.tmp
+chats/
+backups/
+index/
+server.log
+*.log
+
+# Libraries installed here (about 2 GB): reinstalled with pip, see README
+vendor/
+
+# Python and test leftovers
+__pycache__/
+*.pyc
+tests/_tmp_*/
+
+# Design tool caches and review snapshots (hold local paths)
+.impeccable/critique/
+.impeccable/hook.cache.json

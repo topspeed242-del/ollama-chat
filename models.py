@@ -1,0 +1,134 @@
+"""Ollama Chat - which model answers.
+
+The owner gives models roles in settings.json ("model_roles"): everyday, coder, thinker. The page shows the
+role names. In Auto, pick() chooses a model from the wording of the message alone: asking a model to decide
+would itself need a model loaded, and the graphics card has room for one chat model at a time.
+
+A fourth role, cloud, is one model on Ollama's servers (a name ending in "cloud"). It is never a default:
+the owner picks it, or asks for "the best model" in Auto. Which chats may go there is decided in
+agent_tools.cloud_block and server.chat_payload, not here.
+"""
+from __future__ import annotations
+
+import re
+
+ROLES = ("everyday", "coder", "thinker")  # the models on this PC
+CLOUD = "cloud"
+LABELS = {"everyday": "Everyday", "coder": "Coder", "thinker": "Big thinker", CLOUD: "Cloud"}
+HINTS = {
+    "everyday": "fast, for chat, Arabic and your documents",
+    "coder": "for code and scripts",
+    "thinker": "reasons first, for hard questions",  # bonsai-2:27b since 2 Dec 2026: on the card, about 60 tokens/s
+    CLOUD: "strongest, on Ollama's servers, paid per answer",
+}
+
+DEFAULT_CTX = 16384               # the everyday model: measured, fully on the graphics card
+BIG_MODEL_BYTES = 11 * 1024 ** 3  # models above this do not fit the 12 GB card
+BIG_MODEL_CTX = 16384             # measured: the big models lose no speed at this size (76 and 12 tokens/s)
+FOLLOW_UP_WORDS = 25
+# Measured per model (spec 012, 2 Dec 2026): bonsai-2:27b at 32768 stays 100% on the card (10 GB, 54 tokens/s);
+# at 49152 it spilled to the CPU (15%/85%) and fell to 17 tokens/s.
+CTX_BY_MODEL = {"bonsai-2:27b": 32768, "mimo-v2.6:9b": 32768}  # mimo at 32K: 6.6 GB, 100% GPU (3 Dec 2026)
+
+_THINK = re.compile(
+    r"\b(think (hard|deeply|carefully|it through)|reason (it )?(through|step by step)|step[- ]by[- ]step reasoning"
+    r"|(deep|thorough|careful|detailed) (analysis|reasoning|review)|analy[sz]e (this |it )?(deeply|carefully|in depth)"
+    r"|pros and cons|trade-?offs?|weigh (up )?the options|devise a strategy|strategic plan|prove that|root cause)\b"
+    r"|فك[ّ]?ر (بعمق|جيدا|جيداً|ملي[اً]+)|حل[ّ]?ل (بعمق|بالتفصيل)|تحليل (عميق|مفصل|معمق)|خط[ةه] (مفصل[ةه]|استراتيجي[ةه])"
+    r"|استراتيجي[ةه]|ايجابيات وسلبيات|إيجابيات وسلبيات|السبب الجذري|خطو[ةه] بخطو[ةه]",
+    re.I)
+_CODE = re.compile(
+    r"```|\b(code|coding|script|function|method|class|variable|loop|array|regex|regexp|bug|debug|stack ?trace|exception"
+    r"|compile|compiler|syntax error|unit tests?|refactor|api|endpoint|sql|query|database|json|yaml|xml|html|css"
+    r"|python|javascript|typescript|node\.?js|java|kotlin|swift|c\+\+|c#|rust|golang|php|ruby|bash|powershell"
+    r"|shell command|git|github|docker|vba|macro|apps script|excel formula|google sheets formula|formula)\b"
+    r"|\b\w+\.(py|js|ts|tsx|jsx|java|cs|cpp|rs|go|php|rb|sh|ps1|sql|json|yml|yaml|html|css)\b"
+    r"|\bdef \w+\(|=>|\(\);|</\w+>"
+    r"|كود|برمج[ةه]|سكر[يب]+ت|دال[ةه] برمجي[ةه]|بايثون|جافا ?سكر[يب]+ت|خوارزمي[ةه]|معادل[ةه] (اكسل|إكسل)|قاعد[ةه] بيانات",
+    re.I)
+
+
+# Asking for the best or the cloud model, as an instruction ("use the best model"). A question about models
+# ("which is the best model for translation?") must not match: Cloud costs money per answer.
+_BEST = re.compile(
+    r"\b(use|ask|try|switch to|answer with) (the |a |your )?"
+    r"(best|strongest|smartest|most powerful|most capable|biggest|cloud) (ai )?model\b"
+    r"|\b(use|ask|try|switch to) (the )?cloud\b"
+    r"|(استخدم|استعمل|اسأل|اسال|جر[ّ]?ب|شغ[ّ]?ل) (أفضل|افضل|أقوى|اقوى|أذكى|اذكى|أكبر|اكبر) (نموذج|موديل)"
+    r"|ب(أفضل|افضل|أقوى|اقوى) (نموذج|موديل)"
+    r"|(استخدم|استعمل|اسأل|اسال|جر[ّ]?ب|شغ[ّ]?ل) (النموذج السحابي|السحاب[ةه]|الكلاود)",
+    re.I)
+_CLOUD_NAME = re.compile(r"(^|[:\-])cloud$", re.I)
+
+
+def is_cloud_name(name: str) -> bool:
+    """Ollama's names for models that run on its servers end in "cloud": gemma4:cloud, gpt-oss:120b-cloud."""
+    return bool(_CLOUD_NAME.search(name or ""))
+
+
+def role_of(name: str, roles: dict) -> str:
+    for role in ROLES + (CLOUD,):
+        if roles.get(role) == name:
+            return role
+    return ""
+
+
+def label_of(name: str, roles: dict) -> str:
+    return LABELS.get(role_of(name, roles), "")
+
+
+def available(roles: dict, installed: list[str]) -> dict:
+    """The roles whose model is installed."""
+    return {role: roles[role] for role in ROLES if roles.get(role) in installed}
+
+
+def pick(text: str, current: str, roles: dict, installed: list[str], cloud_ok: bool = False) -> tuple[str, str]:
+    """(model, role) for one message in Auto. `current` is the model that answered last in this chat.
+
+    `cloud_ok`: the caller has checked that the cloud model may take this chat (switched on, signed in, and
+    nothing private in the chat). Without it the answer is always a model on this PC.
+    """
+    have = available(roles, installed)
+    fallback = have.get("everyday") or (installed[0] if installed else "")
+    text = text or ""
+    cloud = roles.get(CLOUD, "") if cloud_ok else ""
+    if _BEST.search(text):
+        if cloud:
+            return cloud, CLOUD
+        if "thinker" in have:
+            return have["thinker"], "thinker"  # the best one this PC has
+    if cloud and current == cloud and len(text.split()) <= FOLLOW_UP_WORDS:
+        return cloud, CLOUD  # a short follow-up in a chat the owner sent to the cloud: they asked for the best
+    if "thinker" in have and _THINK.search(text):
+        return have["thinker"], "thinker"
+    if "coder" in have and _CODE.search(text):
+        return have["coder"], "coder"
+    stays = role_of(current, have)
+    if stays in ("coder", "thinker") and len(text.split()) <= FOLLOW_UP_WORDS:
+        return current, stays  # a short follow-up: keep talking to the model that answered
+    return fallback, "everyday" if "everyday" in have else ""
+
+
+def think_value(wanted: bool, values) -> bool | str:
+    """The value to send as `think` for the page's on/off switch.
+
+    `values` is what the model accepts (Ollama's `thinking.values`), when it says so. Some cloud models take
+    levels instead of on/off, and some cannot switch thinking off: those get their lowest level.
+    """
+    if not isinstance(values, list) or not values:
+        return wanted
+    levels = [v for v in values if isinstance(v, str)]
+    if wanted:
+        if any(v is True for v in values):
+            return True
+        return next((v for v in ("high", "medium", "low") if v in levels), levels[-1] if levels else True)
+    if any(v is False for v in values):
+        return False
+    return next((v for v in ("low", "medium", "high") if v in levels), levels[0] if levels else False)
+
+
+def context_for(size_bytes: int | None, name: str = "") -> int:
+    """Context size to ask for. Big models get less, so more of them stays on the graphics card."""
+    if name in CTX_BY_MODEL:
+        return CTX_BY_MODEL[name]
+    return BIG_MODEL_CTX if size_bytes and size_bytes > BIG_MODEL_BYTES else DEFAULT_CTX

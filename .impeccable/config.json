@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "web/index.html"
+        ],
+        "createdAt": "2026-12-03T02:43:40.392Z",
+        "reason": "owner chose to keep the Access window as it is (3 Dec 2026); the flagged sizes are that dialog's h2 18.4px and its 14.5px text; the chat UI now uses 12/14/16/20/28"
+      }
+    ]
+  }
+}

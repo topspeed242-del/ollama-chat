@@ -1,0 +1,262 @@
+/* Ollama Chat - styles for Access (what the assistant may do) and for the steps it takes. */
+
+/* ---------- sidebar entry and the chip by the message box */
+.side-foot { display: flex; flex-direction: column; gap: 4px; padding: 8px 8px 12px; }
+.side-access { justify-content: flex-start; width: 100%; padding: 8px 10px; font-size: 14.5px; color: var(--text); }
+.side-note { padding: 0 10px; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.chip { max-width: 46%; min-width: 0; padding: 4px 9px; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+
+/* ---------- the Access window */
+.dialog {
+  width: min(580px, calc(100vw - 32px)); max-height: min(88vh, 780px); padding: 0;
+  border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow); overflow: hidden;
+}
+.dialog[open] { display: flex; flex-direction: column; }
+.dialog::backdrop { background: rgba(0, 0, 0, .42); }
+.dialog-head { display: flex; align-items: center; gap: 12px; padding: 16px 14px 2px 22px; }
+.dialog-head h2 { flex: 1; margin: 0; font-size: 1.15rem; line-height: 1.3; }
+.dialog-lead { margin: 0; padding: 0 22px 12px; font-size: 14.5px; color: var(--muted); }
+.dialog-body { min-height: 0; overflow-y: auto; padding: 0 22px 18px; }
+.access-group {
+  margin: 18px 0 2px; font-size: 12.5px; font-weight: 600; color: var(--muted);
+}
+.access-group:first-child { margin-top: 4px; }
+.access-group + .access-row { border-top: 0; padding-top: 8px; }
+.access-more { margin-top: 4px; font-size: 13.5px; color: var(--muted); }
+.access-more summary { width: fit-content; padding: 2px 0; color: var(--accent); cursor: pointer; border-radius: 6px; }
+.access-more p { margin: 4px 0 0; line-height: 1.5; max-width: 62ch; }
+.confirm {
+  margin-top: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line));
+  border-radius: 10px; font-size: 14px;
+}
+.confirm p { margin: 0 0 10px; }
+.btn.risky { border-color: color-mix(in srgb, var(--bad) 60%, var(--line)); color: var(--bad); }
+.btn.risky:hover { background: color-mix(in srgb, var(--bad) 10%, var(--surface)); }
+.access-row { padding: 14px 0; border-top: 1px solid var(--line); }
+.access-head { display: flex; align-items: flex-start; gap: 16px; cursor: pointer; }
+.access-words { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.access-words b { font-weight: 600; }
+.access-words span { font-size: 14px; line-height: 1.45; color: var(--muted); }
+.access-note { margin: 0 0 12px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 14px; }
+.access-note.bad { border-color: color-mix(in srgb, var(--bad) 50%, var(--line)); }
+.access-extra { margin-top: 10px; }
+.access-extra p { margin: 0 0 8px; font-size: 13.5px; color: var(--muted); }
+.folders { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.folder {
+  display: flex; align-items: center; gap: 8px; padding: 5px 5px 5px 11px;
+  border: 1px solid var(--line); border-radius: 10px; font-size: 13.5px;
+}
+.folder span { flex: 1; min-width: 0; direction: ltr; text-align: left; overflow-wrap: anywhere; }
+.btn.small { padding: 6px 12px; font-size: 13.5px; }
+
+.switch {
+  appearance: none; position: relative; flex: none; width: 42px; height: 24px; margin: 2px 0 0;
+  border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--text) 16%, transparent);
+  cursor: pointer; transition: background .15s ease;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .35); transition: transform .15s ease;
+}
+.switch:checked { border-color: var(--accent); background: var(--accent); }
+.switch:checked::after { transform: translateX(18px); }
+
+/* ---------- steps the assistant took: a compact list, no boxes (spec 014) */
+.steps { display: flex; flex-direction: column; gap: 0; }
+.msg.bot + .steps, .steps + .msg.bot { margin-top: -10px; }
+.steps + .msg.bot:not(.inner) { margin-top: 2px; }  /* the answer gets room after the steps */
+.step { border-radius: var(--r-sm); font-size: var(--fs-sm); }
+.step[open] { background: var(--hover); }
+.step summary {
+  display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 5px 10px; border-radius: var(--r-sm);
+  color: var(--muted); cursor: pointer; list-style: none; transition: background-color .12s ease-out;
+}
+.step summary:hover { background: var(--hover); }
+.step-tag {
+  flex: none; padding: 1px 8px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 600;
+  color: var(--bad); background: color-mix(in srgb, var(--bad) 13%, transparent);
+}
+/* finished steps (and the remarks between them) folded into one line; it opens to the list */
+.steps-run { display: flex; flex-direction: column; gap: 14px; }
+.steps-run:not(.open) > :not(.steps-toggle) { display: none; }
+.steps-run + .msg.bot:not(.inner) { margin-top: -6px; }
+.steps-toggle {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 34px; padding: 5px 10px; border: 0;
+  border-radius: var(--r-sm); background: none; color: var(--muted); font-size: var(--fs-sm); text-align: start;
+  transition: background-color .12s ease-out;
+}
+.steps-toggle:hover { background: var(--hover); color: var(--text); }
+.steps-toggle svg { flex: none; }
+.steps-text { flex: 1; min-width: 0; }
+.steps-toggle::after {
+  content: ""; flex: none; width: 6px; height: 6px; margin-inline: 2px 4px;
+  border-inline-end: 1.6px solid currentColor; border-block-end: 1.6px solid currentColor;
+  transform: rotate(45deg) translate(-2px, -2px); opacity: .7; transition: transform .16s ease-out;
+}
+.steps-run.open > .steps-toggle::after { transform: rotate(225deg) translate(-2px, -2px); }
+.steps-run.open > :not(.steps-toggle) { margin-inline-start: 14px; }
+.step summary::-webkit-details-marker { display: none; }
+/* A small chevron says the row opens. */
+.step summary::after {
+  content: ""; flex: none; width: 6px; height: 6px; margin-inline: 2px 4px;
+  border-inline-end: 1.6px solid currentColor; border-block-end: 1.6px solid currentColor;
+  transform: rotate(45deg) translate(-2px, -2px); opacity: .7; transition: transform .15s ease;
+}
+.step[open] > summary::after { transform: rotate(225deg) translate(-2px, -2px); }
+.step summary svg { flex: none; }
+.step-label { flex: 1; min-width: 0; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A protection that said no: calm, with a shield, and the whole reason readable. */
+.step.blocked summary { color: var(--warn); }
+.step.blocked .step-label, .step.failed .step-label { white-space: normal; }
+.step-action { margin: -2px 0 2px; }
+/* waiting for the owner's click: the one step that stands out */
+.step.asking { background: var(--surface); box-shadow: 0 0 0 1.5px var(--warn), var(--shadow); border-radius: var(--r-md); }
+.step.asking summary { border-radius: var(--r-md); }
+.step-body { padding: 2px 12px 12px; }
+.step-cap { margin: 9px 0 4px; font-size: var(--fs-xs); color: var(--muted); overflow-wrap: anywhere; }
+.step-pre {
+  margin: 0; padding: 9px 11px; max-height: 260px; overflow: auto; border-radius: 8px; background: var(--code);
+  font-family: var(--mono); font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.approval-lead { margin: 12px 0 6px; font-size: 15px; font-weight: 600; }
+.risk { display: flex; align-items: center; gap: 7px; margin: 0 0 10px; font-size: 14px; }
+.risk svg { flex: none; }
+.risk.changes { color: var(--bad); font-weight: 600; }
+.risk.reads { color: var(--muted); }
+.exact { margin: 0 0 12px; font-size: 13.5px; }
+.exact summary { width: fit-content; padding: 2px 0; color: var(--accent); cursor: pointer; border-radius: 6px; }
+.exact .step-pre { margin-top: 6px; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* ---------- attached documents */
+.file-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.file-chips + .bubble-text, .pics + .file-chips { margin-top: 8px; }
+.chat-folders { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 4px 8px; }
+.folder-chip { direction: ltr; }
+.folder-chip.off { opacity: .55; }
+.file-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 5px 10px;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--surface); font-size: 13.5px;
+}
+.file-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip button { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--muted); }
+.file-chip button:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
+
+@media (max-width: 820px) {
+  .chip { max-width: 38%; }
+}
+
+.access-extra .pdf-note { margin: 10px 0 0; }
+
+/* ---------- the document library in the Access window */
+.library-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.access-extra .library-status { margin: 0; color: var(--text); }
+.library-skipped { margin-top: 8px; font-size: 13.5px; color: var(--muted); }
+.library-skipped summary { cursor: pointer; width: fit-content; border-radius: 6px; }
+.library-skipped ul { margin: 6px 0 0; padding-inline-start: 1.3em; max-height: 160px; overflow-y: auto; }
+.library-skipped li { margin: 2px 0; overflow-wrap: anywhere; }
+
+/* ---------- model list and the model named under a reply */
+.model-pick { max-width: 250px; }
+.by-model { align-self: center; padding: 0 8px; font-size: 12.5px; color: var(--muted); }
+
+/* ---------- on a phone, opened from the Home Screen */
+.top { padding-top: max(8px, env(safe-area-inset-top)); }
+.composer-wrap { padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+.side { padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+@media (max-width: 820px) {
+  .composer-wrap { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .ghost { min-height: 40px; }
+  .file-chip button { width: 28px; height: 28px; }
+  .model-pick { max-width: 150px; }
+  .icon-btn { width: 40px; height: 40px; }
+  .chat-open { padding: 11px 10px; }
+  .btn.send { padding: 10px 18px; }
+}
+.access-row.view-only .switch, .access-row.view-only button { pointer-events: none; opacity: .55; }
+.address { direction: ltr; text-align: left; overflow-wrap: anywhere; font-family: var(--mono); font-size: 13px; }
+
+.access-extra .access-head { margin-top: 14px; }
+
+/* ---------- live view of the assistant at work, and its questions */
+.thinking.live .thinking-text { max-height: 230px; overflow-y: auto; }
+.step-flag { display: inline-flex; align-items: center; gap: 8px; }
+.step-clock { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.question-text { margin: 10px 0; font-weight: 600; }
+.question-form { display: flex; gap: 8px; margin-top: 10px; }
+.question-form input {
+  flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--surface); font-size: 16px;
+}
+
+/* ---------- the recommended answer to a question */
+.pick-tag {
+  margin-inline-start: 8px; padding: 1px 7px; border-radius: 8px; font-size: 12px; font-weight: 600;
+  background: color-mix(in srgb, var(--on-accent) 22%, transparent);
+}
+.question-why { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+
+/* ---------- voice: microphone and read-aloud */
+.icon-btn.recording, .icon-btn.recording:hover { background: var(--bad); color: #fff; animation: pulse 1.4s ease-in-out infinite; }
+.icon-btn[aria-pressed="true"] { background: var(--tint); color: var(--accent); }
+.icon-btn:disabled { opacity: .45; cursor: default; }
+
+/* The cloud row: the sign-in link looks like the buttons next to it. */
+a.btn { display: inline-block; color: var(--text); text-decoration: none; }
+a.btn:hover { background: color-mix(in srgb, var(--text) 8%, var(--surface)); }
+.cloud-actions { margin: 8px 0 0; }
+
+/* ---------- the message box: attach, microphone, More (the other choices, with words), Send.
+   This was the phone's layout; since spec 014 the PC uses the same More menu, so the row stays short. */
+.icon-btn.more-btn { display: inline-grid; position: relative; }
+/* nothing to put under More (for example on the phone with voice off): no button */
+.composer-row:not(:has(.composer-more > :not([hidden]))) .icon-btn.more-btn { display: none; }
+/* a small mark when a choice inside More is on */
+.composer-row:has(#thinkToggle:checked) .more-btn::after,
+.composer-row:has(#speakBtn[aria-pressed="true"]) .more-btn::after {
+  content: ""; position: absolute; top: 7px; inset-inline-end: 7px; width: 6px; height: 6px;
+  border-radius: 50%; background: var(--accent);
+}
+.composer-more {
+  display: none; position: absolute; inset-inline: 8px; bottom: calc(100% + 8px); z-index: 5;
+  flex-direction: column; padding: 6px; border-radius: var(--r-md);
+  background: var(--surface); box-shadow: var(--shadow-pop);
+}
+.composer-more.open { display: flex; animation: pop-in .16s cubic-bezier(.2, .9, .3, 1); }
+.composer-more > .icon-btn, .composer-more > .toggle, .composer-more > .chip {
+  display: flex; align-items: center; gap: 12px; width: 100%; max-width: none; height: auto; min-height: 46px;
+  padding: 0 12px; border: 0; border-radius: var(--r-sm); font-size: 15px; color: var(--text);
+  white-space: normal; text-align: start; justify-content: flex-start;
+}
+.composer-more > .icon-btn:hover, .composer-more > .toggle:hover, .composer-more > .chip:hover { background: var(--hover); }
+.composer-more > [hidden] { display: none; }
+.composer-more > .chip { color: var(--muted); font-size: var(--fs-sm); }
+.composer-more .btn-text { display: inline; }
+.composer-more .btn-sub { display: inline; color: var(--muted); font-size: var(--fs-sm); }
+.composer-more > .toggle input:not(.switch) { width: 18px; height: 18px; }
+/* on a PC the menu is a neat panel by the button, not the full width of the box */
+@media (min-width: 641px) {
+  .composer-more { inset-inline: 6px auto; width: 360px; }
+  .composer-more > .icon-btn, .composer-more > .toggle, .composer-more > .chip { min-height: 42px; font-size: var(--fs-sm); }
+}
+@media (max-width: 640px) {
+  .hint { display: none; }
+  .btn.send { margin-inline-start: auto; }
+}
+
+/* ---------- the list of skills in the Access window */
+.skill-list {
+  display: flex; flex-direction: column; gap: 2px; max-height: 300px; overflow-y: auto; padding: 4px;
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.skill { display: flex; align-items: flex-start; gap: 10px; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+.skill:hover { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.skill input { flex: none; width: 16px; height: 16px; margin: 3px 0 0; accent-color: var(--accent); }
+.skill-words { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.skill-words b { font-size: 14px; font-weight: 600; }
+.skill-words span {
+  font-size: 13px; line-height: 1.4; color: var(--muted);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;  /* spec 015 */
+}
+.skill-more .skill-list { margin-top: 8px; }

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Ollama Chat</title>
+<link rel="icon" href="/icon.svg?v=2" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Ollama Chat">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/access.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="app" id="app">
+
+  <aside class="side" id="side" aria-label="Your chats">
+    <div class="side-head">
+      <button class="btn primary wide" id="newChat" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        New chat
+      </button>
+    </div>
+    <nav class="chat-list" id="chatList" aria-label="Saved chats"></nav>
+    <div class="side-foot">
+      <button class="ghost side-access" id="accessBtn" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>
+        <span>Access</span>
+      </button>
+      <div class="side-note" id="sideFoot">Runs on this PC</div>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main class="main">
+    <header class="top">
+      <button class="icon-btn menu" id="menuBtn" type="button" aria-label="Show your chats">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <h1 class="chat-title" id="chatTitle" dir="auto">New chat</h1>
+      <select class="model-pick" id="modelPick" aria-label="Model" tabindex="-1" aria-hidden="true" hidden></select>
+      <div class="model-menu" id="modelMenu" hidden>
+        <button class="model-btn" id="modelBtn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="modelList">
+          <span class="model-btn-text" id="modelBtnText"></span>
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="model-list" id="modelList" role="listbox" aria-label="Model" hidden></div>
+      </div>
+      <span class="status" id="status" role="status"><span class="dot"></span><span id="statusText">Checking</span></span>
+    </header>
+
+    <section class="thread" id="thread" tabindex="-1">
+      <div class="thread-inner" id="messages"></div>
+    </section>
+
+    <footer class="composer-wrap">
+      <div class="notice" id="notice" hidden></div>
+      <form class="composer" id="composer">
+        <div class="chat-folders" id="chatFolders" hidden></div>
+        <div class="attachments" id="attachments" hidden></div>
+        <textarea id="input" rows="1" dir="auto" placeholder="Write a message" aria-label="Message"></textarea>
+        <div class="composer-row">
+          <button class="icon-btn" id="attachBtn" type="button" aria-label="Add a picture or a document" title="Add a picture or a document">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.5l6.2-6.2a3 3 0 0 1 4.3 4.2l-8 8a5 5 0 0 1-7-7l7.6-7.7"/></svg>
+          </button>
+          <button class="icon-btn" id="micBtn" type="button" aria-label="Speak your message" title="Speak your message" hidden>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM6 11a6 6 0 0 0 12 0M12 17v4M9 21h6"/></svg>
+          </button>
+          <!-- in the row, not under More (owner's wish, 3 Dec 2026) -->
+          <button class="icon-btn" id="folderBtn" type="button" aria-label="Give this chat a folder" title="Give this chat a folder: it can read files there, save there, and its commands start there">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5"/></svg>
+          </button>
+          <button class="icon-btn more-btn" id="moreBtn" type="button" aria-label="More options" aria-expanded="false" aria-controls="composerMore" title="More options">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/></svg>
+          </button>
+          <div class="composer-more" id="composerMore">
+            <button class="icon-btn" id="speakBtn" type="button" aria-pressed="false" aria-label="Read replies aloud" title="Read replies aloud" hidden>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9h3l5-4v14l-5-4H5zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>
+              <span class="btn-text">Read replies aloud</span>
+            </button>
+            <label class="toggle" id="thinkWrap" title="The model reasons step by step before it answers. Slower, better for hard questions." hidden>
+              <input type="checkbox" class="switch" id="thinkToggle" aria-label="Think first: slower, better for hard questions">
+              <span>Think first<span class="btn-sub"> · slower, better for hard questions</span></span>
+            </label>
+            <button class="ghost chip" id="accessChip" type="button" title="What the assistant may do in this chat. Click to change." hidden></button>
+          </div>
+          <span class="hint">Shift+Enter for a new line</span>
+          <button class="btn primary send" id="sendBtn" type="submit" aria-label="Send" disabled>
+            <span class="send-text" id="sendText">Send</span>
+            <svg class="send-go" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            <svg class="send-stop" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+          </button>
+        </div>
+        <input type="file" id="fileInput" multiple hidden
+               accept="image/*,.pdf,.docx,.xlsx,.xlsm,.pptx,.txt,.md,.csv,.tsv,.json,.html,.htm,.xml,.log,.srt">
+      </form>
+    </footer>
+  </main>
+
+</div>
+
+<dialog class="dialog" id="accessDialog" aria-labelledby="accessTitle">
+  <div class="dialog-head">
+    <h2 id="accessTitle">Access: what the assistant may do</h2>
+    <button class="icon-btn" id="accessClose" type="button" aria-label="Close">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <p class="dialog-lead" id="accessLead">Everything is off until you turn it on. You can change it at any time.</p>
+  <div class="dialog-body">
+    <p class="access-note" id="accessNote" role="status" hidden></p>
+    <div id="accessList"></div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>
