@@ -46,6 +46,7 @@ ASK_VIDEO = ("These are {n} still frames taken evenly from a video of {length}, 
 free_others = None
 seer_for = None
 _cache: dict[str, str] = {}
+busy = ""  # spec 027: the model looking at pictures right now, for the Background section
 _lock = threading.Lock()
 _path = ""
 
@@ -107,8 +108,10 @@ def describe(images: list[str], seer: str, ask: str = ASK) -> str:
             return _cache[key]
     if not seer:
         raise PictureError("No model on this PC can see pictures.")
+    global busy
     if free_others:
         free_others(seer)
+    busy = seer
     try:
         res = _post("api/chat", {
             "model": seer, "stream": False, "think": False, "keep_alive": 0,
@@ -118,6 +121,8 @@ def describe(images: list[str], seer: str, ask: str = ASK) -> str:
     except Exception as exc:  # noqa: BLE001 - said to the model and the owner in words
         log.warning("picture reader %s failed: %s", seer, exc)
         raise PictureError(f"The picture reader ({seer}) did not answer: {exc}") from None
+    finally:
+        busy = ""
     text = ((res.get("message") or {}).get("content") or "").strip()
     if not text:
         raise PictureError(f"The picture reader ({seer}) gave no description.")

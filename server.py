@@ -25,6 +25,7 @@ import logging
 import logging.handlers
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -37,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import access_center
 import agent_tools
+import background
 import pictures
 import doc_search
 import models as model_roles
@@ -52,6 +54,7 @@ NUM_CTX = 16384  # measured on this PC: still fully on the GPU, same speed as Ol
 MAX_BODY = 64 * 1024 * 1024
 CHAT_PATH = re.compile(r"^/api/chats/([a-z0-9]{8,32})(/restore)?$")
 CHAT_FILE = re.compile(r"^([a-z0-9]{8,32})\.json$")
+CHAT_ID = re.compile(r"^[a-z0-9]{8,32}$")
 COMMAND_PATH = re.compile(r"^/api/command/([0-9a-f]{32})(/stop)?$")
 WEB_ASK_PATH = re.compile(r"^/api/web/([0-9a-f]{32})$")  # spec 010: the owner's answer to one web card
 DOWNLOAD_PATH = re.compile(r"^/api/download/([0-9a-f]{32})(/stop)?$")  # spec 013: one download card
@@ -1026,6 +1029,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
     }
     if data.get("pinned") is True:
         out["pinned"] = True  # spec 022: kept at the top of the chat list
+    if data.get("kind") in ("fork", "side") and isinstance(data.get("parent"), str) and CHAT_ID.match(data["parent"]):
+        # spec 028: a fork (a copy up to one message, going its own way) or a side chat (a question on the side)
+        out["kind"], out["parent"] = data["kind"], data["parent"]
     s = data.get("summary")
     if (isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip()
             and isinstance(s.get("upto"), int) and not isinstance(s["upto"], bool) and 0 < s["upto"] <= len(messages)):
@@ -1040,6 +1046,28 @@ def clean_chat(chat_id: str, data) -> dict | None:
         n = data.get(key)
         if isinstance(n, int) and not isinstance(n, bool) and 0 < n <= top:
             out[key] = n
+    return out
+
+
+def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
+    """Spec 028: a new chat with the first `upto` messages of `source` (all of them if not given).
+
+    It never ends halfway through a step: an answer that asked for tools whose results are not kept is left out.
+    The summary of the older part stays if it covers only messages that are kept. The memory count is left out:
+    it is worked out again."""
+    messages = source["messages"]
+    n = len(messages) if not isinstance(upto, int) or isinstance(upto, bool) else max(0, min(upto, len(messages)))
+    kept = [dict(m) for m in messages[:n]]
+    while kept and (kept[-1]["role"] == "tool" or (kept[-1]["role"] == "assistant" and kept[-1].get("tool_calls"))
+                    or (kept[-1]["role"] == "user" and kept[-1].get("resume"))):
+        kept.pop()  # an unfinished step, or the hidden note to continue one (spec 025)
+    title = source.get("title") or "New chat"
+    now = int(time.time() * 1000)
+    out = {"id": new_id, "title": ("Side chat: " if kind == "side" else "Fork: ") + title[:180], "model": source.get("model", ""),
+           "created": now, "updated": now, "messages": kept, "kind": kind, "parent": source["id"]}
+    s = source.get("summary")
+    if s and s["upto"] <= len(kept):
+        out["summary"] = dict(s)
     return out
 
 
@@ -1059,6 +1087,8 @@ class Store:
         meta = {k: chat.get(k) for k in ("id", "title", "model", "updated")}
         if chat.get("pinned"):
             meta["pinned"] = True  # spec 022
+        if chat.get("kind"):
+            meta["kind"], meta["parent"] = chat["kind"], chat["parent"]  # spec 028
         return meta
 
     def _load(self) -> dict[str, dict]:
@@ -1270,6 +1300,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             self.send_json(200, agent_tools.public_settings(self.remote))
             return True
+        if path == "/api/background":
+            # spec 027: what runs besides the reply on screen, in the app and on this PC
+            docs = doc_search.status()
+            self.send_json(200, {"app": {"waking": warming(), "pictures": pictures.busy,
+                                         "documents": {k: docs.get(k) for k in ("state", "file", "done", "total")}},
+                                 "pc": background.pc()})
+            return True
         if path == "/api/documents/status":
             self.send_json(200, doc_search.status())
             return True
@@ -1460,6 +1497,20 @@ class Handler(BaseHTTPRequestHandler):
                 # the message carries a picture and this model cannot see: use the everyday model
                 model, role = roles.get("everyday") or model, "everyday"
             self.send_json(200, {"model": model, "role": role, "label": model_roles.LABELS.get(role, "")})
+            return True
+        if path == "/api/fork":
+            # spec 028: fork a chat at one message, or start a side chat from all of it
+            body = self.read_dict()
+            source = STORE.get(str(body.get("chat") or "")) if CHAT_ID.match(str(body.get("chat") or "")) else None
+            if source is None:
+                self.send_json(404, {"error": "chat not found"})
+                return True
+            kind = "side" if body.get("kind") == "side" else "fork"
+            new_id = secrets.token_hex(8)
+            chat = fork_chat(source, body.get("upto"), kind, new_id)
+            STORE.put(new_id, chat)
+            agent_tools.copy_chat_folders(source["id"], new_id)
+            self.send_json(200, STORE.get(new_id))
             return True
         if path in ("/api/pick-folder", "/api/extract"):
             body = self.read_dict()

@@ -17,6 +17,8 @@
     trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5",
     copy: "M9 9h11v11H9zM5 15V4h11",
     retry: "M20 11a8 8 0 0 0-14.3-4.3L4 9M4 4v5h5M4 13a8 8 0 0 0 14.3 4.3L20 15M20 20v-5h-5",
+    branch: "M6 3v12M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6M18 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6M18 9a9 9 0 0 1-9 9",
+    side: "M4 5h16v10H10l-4 4v-4H4zM8 10h8",
     close: "M6 6l12 12M18 6L6 18",
     folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
     file: "M7 3h7l5 5v13H7zM14 3v5h5",
@@ -627,7 +629,7 @@
       tip = "The model is put away after 5 minutes without use. It wakes up as soon as you start to write.";
     }
     els.status.className = "status " + cls;
-    els.status.title = tip;
+    els.status.title = (tip ? tip + "\n" : "") + "Click to see what runs in the background";
     els.statusText.textContent = text;
   }
 
@@ -2452,7 +2454,7 @@
   // list; rename, pin, save and the This chat panel in the top bar; Settings; the command box (Ctrl+K).
   const ui = {
     search: $("chatSearch"), hideSide: $("hideSideBtn"), showSide: $("showSideBtn"), settingsBtn: $("settingsBtn"),
-    titleEdit: $("titleEdit"), renameBtn: $("renameBtn"), pinBtn: $("pinBtn"), exportBtn: $("exportBtn"),
+    titleEdit: $("titleEdit"), renameBtn: $("renameBtn"), pinBtn: $("pinBtn"), exportBtn: $("exportBtn"), sideBtn: $("sideBtn"),
     panelBtn: $("panelBtn"), cmdBtn: $("cmdBtn"), panel: $("chatPanel"), panelBody: $("chatPanelBody"),
     panelClose: $("panelClose"), settings: $("settingsDialog"), settingsClose: $("settingsClose"),
     cmd: $("cmdDialog"), cmdInput: $("cmdInput"), cmdList: $("cmdList"),
@@ -2505,6 +2507,7 @@
     if (open) btn.setAttribute("aria-current", "page");
     const name = el("span", "chat-name", c.title);
     name.dir = "auto";
+    if (c.kind) btn.append(icon(c.kind === "side" ? "side" : "branch", 13));  // spec 028
     btn.append(name);
     btn.addEventListener("click", () => openChat(c.id));
     const acts = el("div", "chat-acts");
@@ -2555,6 +2558,7 @@
     ui.renameBtn.hidden = !has || !ui.titleEdit.hidden;
     ui.pinBtn.hidden = !has;
     ui.exportBtn.hidden = !has;
+    ui.sideBtn.hidden = !has;  // spec 028
     const word = pinned ? "Unpin this chat" : "Pin this chat";
     ui.pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
     ui.pinBtn.setAttribute("aria-label", word);
@@ -2613,6 +2617,67 @@
     toast("Saved as " + name + ", in your Downloads folder.");
   }
 
+  // ---- spec 028: forks and side chats
+  // A fork is a new chat with this chat up to one message, to try another way without losing this one. A side
+  // chat is a new chat with all of this chat, for a question on the side: the main chat stays as it was. Both
+  // keep this chat's folders and open with a line that leads back to it.
+  async function forkChat(upto, kind, draft) {
+    const chat = state.chat;
+    if (!chat || !chat.messages.length) return;
+    if (state.busy) { toast("Wait until the answer is finished, or press Stop first."); return; }
+    try {
+      await saveChat(chat);
+      const made = await api("/api/fork", { method: "POST", body: { chat: chat.id, upto, kind } });
+      await loadChats();
+      await openChat(made.id);
+      if (draft) { els.input.value = draft; els.input.dispatchEvent(new Event("input")); els.input.focus(); }
+      toast(kind === "side" ? "Side chat started. The main chat stays as it was." : "Forked. The original chat stays as it was.");
+    } catch (e) {
+      toast(kind === "side" ? "The side chat could not be started." : "The chat could not be forked.");
+    }
+  }
+  const sideChat = () => forkChat(null, "side");
+  const parentOf = (chat) => chat && chat.parent && state.chats.find((c) => c.id === chat.parent);
+  function forkBanner(chat) {
+    const parent = parentOf(chat);
+    const line = el("div", "fork-line");
+    line.append(icon(chat.kind === "side" ? "side" : "branch", 15),
+      el("span", null, (chat.kind === "side" ? "Side chat of " : "Forked from ") + (parent ? parent.title : "a chat that was deleted")));
+    if (parent) {
+      const back = el("button", "cp-link", chat.kind === "side" ? "Back to the main chat" : "Open the original");
+      back.type = "button";
+      back.addEventListener("click", () => openChat(parent.id));
+      line.append(back);
+    }
+    return line;
+  }
+  function branchesSection(sec, chat) {
+    const kids = state.chats.filter((c) => c.parent === chat.id);
+    const parent = parentOf(chat);
+    const s = sec("Side chats and forks");
+    if (parent) {
+      const up = el("button", "cp-branch");
+      up.type = "button";
+      up.append(icon("up", 14), el("span", null, (chat.kind === "side" ? "Main chat: " : "Original: ") + parent.title));
+      up.addEventListener("click", () => openChat(parent.id));
+      s.append(up);
+    }
+    for (const c of kids) {
+      const b = el("button", "cp-branch");
+      b.type = "button";
+      b.title = c.title;
+      b.append(icon(c.kind === "side" ? "side" : "branch", 14), el("span", null, c.title));
+      b.addEventListener("click", () => openChat(c.id));
+      s.append(b);
+    }
+    if (!parent && !kids.length) s.append(el("p", "cp-empty", "None yet. Fork from any message, or start a side chat for a question on the side."));
+    const add = toolButton("side", "Start a side chat");
+    add.classList.add("cp-add");
+    add.addEventListener("click", sideChat);
+    s.append(add);
+    return s;
+  }
+
   // ---- a sent message: Edit (send it again) and Copy; an answer: read aloud, model and speed
   function userTools(m, art) {
     const bar = el("div", "user-tools");
@@ -2620,7 +2685,10 @@
     edit.addEventListener("click", () => editMessage(m, art));
     const copy = toolButton("copy", "Copy");
     copy.addEventListener("click", () => copyText(m.content, copy));
-    bar.append(edit, copy);
+    const fork = toolButton("branch", "Fork");  // spec 028
+    fork.title = "A new chat up to here, with this message to change and send there";
+    fork.addEventListener("click", () => { const i = state.chat ? state.chat.messages.indexOf(m) : -1; if (i >= 0) forkChat(i, "fork", m.content); });
+    bar.append(edit, copy, fork);
     return bar;
   }
 
@@ -2695,12 +2763,96 @@
     ui.panel.hidden = !open;
     ui.panelBtn.setAttribute("aria-pressed", open ? "true" : "false");
     if (remember && panelBeside()) prefs.set("panel", open ? "1" : "0");
-    if (open) renderPanel();
+    if (open) { renderPanel(); pollBackground(); } else clearTimeout(bgTimer);
   }
 
   function togglePanel() {
     setPanel(ui.panel.hidden);
     if (!ui.panel.hidden && !panelBeside()) ui.panelClose.focus();
+  }
+
+  // ---- spec 027: what runs in the background (the Background section of the This chat panel)
+  // Read from the server every 6 s while the panel is open; never while it is closed (one reading takes the
+  // server about 1.5 s of PowerShell).
+  let bgTimer = 0, bgBusy = false;
+  async function pollBackground() {
+    clearTimeout(bgTimer);
+    if (ui.panel.hidden || document.hidden) return;
+    if (!bgBusy) {
+      bgBusy = true;
+      try { state.bg = await api("/api/background"); } catch { state.bg = state.bg || null; }
+      bgBusy = false;
+      renderPanel();
+    }
+    bgTimer = setTimeout(pollBackground, 6000);
+  }
+  function showBackground() {
+    if (ui.panel.hidden) setPanel(true);
+    pollBackground();
+    const s = ui.panelBody.querySelector(".cp-bg");
+    if (s) s.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  const gb = (bytes) => (bytes / 1024 ** 3).toFixed(1) + " GB";
+
+  function backgroundSection(sec) {
+    const s = sec("Background");
+    s.classList.add("cp-bg");
+    const bg = state.bg;
+    // this app: the reply, the models kept loaded, and the app's own work
+    const rows = [];
+    if (state.busy && state.chat) rows.push(["run", "Writing a reply in " + (state.chat.title || "this chat")]);
+    for (const name of Object.keys(state.loaded || {})) {
+      const pct = (state.onCard || {})[name];
+      rows.push(["model", modelLabel(name) + " is loaded" + (typeof pct === "number"
+        ? (pct >= 100 ? ", all on the graphics card" : ", " + pct + "% on the graphics card, the rest on the processor") : "")]);
+    }
+    const app = (bg && bg.app) || {};
+    if (state.waking || app.waking) rows.push(["run", "Waking " + modelLabel(state.waking || app.waking) + " while you type"]);
+    if (app.pictures) rows.push(["run", modelLabel(app.pictures) + " is looking at a picture for the chat"]);
+    const docs = app.documents || {};
+    if (docs.state === "working") {
+      rows.push(["run", "Updating document search" + (docs.total ? " (" + docs.done + " of " + docs.total + " files)" : "")
+        + (docs.file ? ": " + docs.file : "")]);
+    }
+    s.append(el("h4", "cp-h4", "This app"));
+    if (!rows.length) s.append(el("p", "cp-empty", "Nothing is running. No model is loaded."));
+    else {
+      const list = el("ul", "cp-steps");
+      for (const [kind, text] of rows) {
+        const li = el("li", kind === "run" ? "run" : "done");
+        li.append(kind === "run" ? dots() : icon("spark", 14));
+        const t = el("span", null, text);
+        t.title = text;
+        li.append(t);
+        list.append(li);
+      }
+      s.append(list);
+    }
+    // this PC
+    s.append(el("h4", "cp-h4", "This PC"));
+    const pc = bg && bg.pc;
+    if (!pc) { s.append(el("p", "cp-empty", "Checking...")); return s; }
+    if (!pc.ok) { s.append(el("p", "cp-empty", "Could not read what runs on this PC.")); return s; }
+    const lowMem = pc.mem_total && pc.mem_free / pc.mem_total < 0.15;
+    s.append(el("p", "cp-sub cp-pc" + (pc.cpu >= 60 || lowMem ? " warn" : ""),
+      "Processor " + pc.cpu + "% busy · " + gb(pc.mem_free) + " of " + gb(pc.mem_total) + " memory free"));
+    const dl = el("dl", "cp-rows cp-progs");
+    for (const p of pc.programs || []) {
+      const d = el("div", p.model ? "model" : "");
+      const dt = el("dt", null, p.name + (p.count > 1 ? " (" + p.count + ")" : ""));
+      dt.title = p.name;
+      d.append(dt, el("dd", null, (p.cpu >= 1 ? Math.round(p.cpu) + "% · " : "") + gb(p.mem)));
+      dl.append(d);
+    }
+    s.append(dl);
+    const partly = Object.keys(state.loaded || {}).some((n) => typeof (state.onCard || {})[n] === "number" && state.onCard[n] < 100);
+    if (partly && (pc.cpu >= 60 || lowMem)) {
+      s.append(el("p", "cp-sub warn", "The model runs partly on the processor, so busy programs and low memory slow it down. "
+        + "Closing programs you are not using helps."));
+    } else {
+      s.append(el("p", "cp-sub", "The programs using the most processor and memory. Nothing here is closed by the app."));
+    }
+    return s;
   }
 
   // ---- spec 023: the assistant's plan as a checklist (the update_plan tool)
@@ -2873,6 +3025,8 @@
       fold.append(add);
     }
     parts.push(fold);
+    if (has) parts.push(branchesSection(sec, chat));  // spec 028
+    parts.push(backgroundSection(sec));  // spec 027
     if (has) {
       // what it used, and how full its memory is
       const used = sec("Used so far");
@@ -2993,6 +3147,8 @@
       has && { label: "Save this chat as a file", icon: "download", run: exportChat },
       !remote && { label: "Give this chat a folder", icon: "folder", run: pickChatFolder },
       { label: ui.panel.hidden ? "Show the This chat panel" : "Hide the This chat panel", icon: "panelR", keys: ["Ctrl", "Shift", "L"], run: togglePanel },
+      has && { label: "Start a side chat", icon: "side", hint: "A question on the side; this chat stays as it is", run: sideChat },
+      { label: "Show background tasks", icon: "spark", hint: "What the app and this PC are running", run: showBackground },
       !isNarrow() && { label: docRoot.dataset.side === "hidden" ? "Show the chat list" : "Hide the chat list", icon: "panel",
         keys: ["Ctrl", "Shift", "S"], run: toggleSide },
       { label: "Open Access", icon: "shield", hint: "What the assistant may do", run: openAccess },
@@ -3109,6 +3265,7 @@
     ui.titleEdit.addEventListener("blur", () => endRename(true));
     ui.pinBtn.addEventListener("click", () => { if (state.chat) togglePin(state.chat.id); });
     ui.exportBtn.addEventListener("click", exportChat);
+    ui.sideBtn.addEventListener("click", sideChat);
     ui.panelBtn.addEventListener("click", togglePanel);
     ui.panelClose.addEventListener("click", () => { setPanel(false); ui.panelBtn.focus(); });
     ui.cmdBtn.addEventListener("click", openCmd);
@@ -3298,6 +3455,10 @@
           read.addEventListener("click", () => readAloud(m.content));
           tools.append(read);
         }
+        const fork = toolButton("branch", "Fork");  // spec 028
+        fork.title = "A new chat with everything up to this answer";
+        fork.addEventListener("click", () => { const i = state.chat ? state.chat.messages.indexOf(m) : -1; if (i >= 0) forkChat(i + 1, "fork"); });
+        tools.append(fork);
         if (opts.last) {
           const again = toolButton("retry", "New answer");
           again.title = "Write a new answer to your last message";
@@ -3862,6 +4023,7 @@
     renderTop();    // spec 022
     renderPanel();
     els.messages.replaceChildren();
+    if (chat && chat.parent) els.messages.append(forkBanner(chat));  // spec 028
     if (!chat || !chat.messages.length) {
       els.messages.append(welcome());
       return pending;
@@ -5012,7 +5174,10 @@
     if (els.app.classList.contains("side-open")) closeSide();
     else if (state.busy) stop();
   });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshStatus(); loadSettings(); } });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshStatus(); loadSettings(); pollBackground(); } });
+  // spec 027: the status opens the Background section (Ctrl+K "Show background tasks" does the same)
+  els.status.classList.add("clickable");
+  els.status.addEventListener("click", showBackground);
 
   state.think = prefs.get("think", "1") === "1";
   wire022();

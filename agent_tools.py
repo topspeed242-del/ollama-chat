@@ -251,6 +251,17 @@ def grant_project(folder: str, kind: str) -> None:
         save_settings(settings)
 
 
+def copy_chat_folders(source: str, target: str) -> None:
+    """Spec 028: a fork or side chat gets the folders its chat already has (given there by the owner in the
+    Windows folder window); nothing new is allowed by this."""
+    with _lock:
+        settings = load_settings()
+        dirs = list(settings["chat_folders"].get(source) or [])
+        if dirs:
+            settings["chat_folders"][target] = dirs[:MAX_FOLDERS]
+            save_settings(settings)
+
+
 def save_settings(settings: dict) -> None:
     settings = {k: v for k, v in settings.items() if k not in ("chat_id", "chat_dirs")}
     tmp = _settings_path() + ".tmp"
