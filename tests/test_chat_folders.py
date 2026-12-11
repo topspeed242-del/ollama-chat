@@ -112,8 +112,8 @@ class SaveAndCommandTests(Base):
                 self.assertEqual(ran[-1], where)
 
     def test_a_command_card_carries_its_plain_purpose(self):
-        card = self.tool("run_command", {"command": "Get-PSDrive C", "purpose": "  Checks the   free space on C. "}, A)
-        self.assertEqual(card["purpose"], "Checks the free space on C.")
+        card = self.tool("run_command", {"command": "Get-ChildItem C:\\", "purpose": "  Lists what   is on drive C. "}, A)
+        self.assertEqual(card["purpose"], "Lists what is on drive C.")
         self.assertEqual(self.tool("run_command", {"command": "Get-Date"}, A)["purpose"], "")
         defs = {d["function"]["name"]: d for d in t.tool_definitions(t.load_settings())}
         self.assertIn("purpose", defs["run_command"]["function"]["parameters"]["required"])

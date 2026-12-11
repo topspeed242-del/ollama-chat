@@ -32,7 +32,18 @@ FOLLOW_UP_WORDS = 25
 #   bonsai 48K: 9.7 GB, 100% GPU, 46 tokens/s.
 # WITHOUT those settings bonsai does not fit beside the desktop's own 2 GB of video memory: 12 tokens/s at 32K
 # and 7 at 48K (15% on the CPU). If the settings are removed, put bonsai back to 32768 or less.
-CTX_BY_MODEL = {"gemma4:12b-it-qat": 32768, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152}
+#
+# Measured again 10 Dec 2026 on Ollama 0.40.21 (its engine is llama.cpp's server now), the room about 4/5 full,
+# the desktop using about 2,300 of the card's 12,227 MiB (spec 021; numbers from nvidia-smi):
+#   gemma4 64K: card at 10,540 MiB, 100% GPU, 58 tokens/s, reads 2,300 tokens/s. Its memory hardly grows with
+#     the room (7,849 MiB at 32K, 8,226 at 64K; most of its layers look at the last 1,024 tokens only), so it
+#     gets 64K.
+#   mimo 64K:   card at 9,958 MiB, 100% GPU, 83 tokens/s, reads 4,000 tokens/s.
+#   bonsai 48K: card at 11,670 MiB, 100% GPU, 47 tokens/s, reads 1,350 tokens/s. With 850 MiB more of the card
+#     in use by something else it ran just as fast; it is the tightest of the three.
+# All three found a number at the start, the middle and the end of a 37,000 to 52,000 token text.
+CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152}
+CLOUD_CTX = 128000  # a cloud model's room when Ollama does not say (the page needs one to know when a chat is long)
 
 _THINK = re.compile(
     r"\b(think (hard|deeply|carefully|it through)|reason (it )?(through|step by step)|step[- ]by[- ]step reasoning"

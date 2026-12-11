@@ -94,7 +94,7 @@ class AutoTests(unittest.TestCase):
         # measured 3 Dec 2026 with Ollama's memory-saving settings on: all 100% on the graphics card
         self.assertEqual(models.context_for(8_300_000_000, "bonsai-2:27b"), 49152)
         self.assertEqual(models.context_for(6_600_000_000, "mimo-v2.6:9b"), 65536)
-        self.assertEqual(models.context_for(7_200_000_000, "gemma4:12b-it-qat"), 32768)
+        self.assertEqual(models.context_for(7_200_000_000, "gemma4:12b-it-qat"), 65536)  # 32768 until 10 Dec 2026
 
 
 class ServerModelTests(unittest.TestCase):
@@ -138,6 +138,9 @@ class ServerModelTests(unittest.TestCase):
         self.assertEqual(st["default"], "gemma")  # not the newest or the largest
         self.assertTrue(st["auto"])
         self.assertFalse(next(m for m in st["models"] if m["name"] == "laguna")["vision"])
+        # the room each model gets, for the memory bar
+        self.assertEqual({m["name"]: m["ctx"] for m in st["models"]},
+                         {"qwen": models.BIG_MODEL_CTX, "laguna": models.BIG_MODEL_CTX, "gemma": models.DEFAULT_CTX})
 
     def test_only_one_chat_model_stays_loaded(self):
         server.free_other_models("laguna")
@@ -159,6 +162,12 @@ class ServerModelTests(unittest.TestCase):
         chat = server.clean_chat("abcdef12", {"messages": [
             {"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello", "model": "laguna"}]})
         self.assertEqual(chat["messages"][1]["model"], "laguna")
+
+    def test_saved_chat_keeps_how_full_its_memory_is(self):
+        msgs = {"messages": [{"role": "user", "content": "hi"}]}
+        self.assertEqual(server.clean_chat("abcdef12", dict(msgs, used=5120))["used"], 5120)
+        for bad in (-1, 0, True, "9", 1.5, 10**9):
+            self.assertNotIn("used", server.clean_chat("abcdef12", dict(msgs, used=bad)), bad)
 
 
 if __name__ == "__main__":

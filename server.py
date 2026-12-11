@@ -25,6 +25,7 @@ import logging
 import logging.handlers
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,6 +35,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import access_center
 import agent_tools
 import doc_search
 import models as model_roles
@@ -81,6 +83,7 @@ STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/access.css": ("access.css", "text/css; charset=utf-8"),
+    "/budget.js": ("budget.js", "text/javascript; charset=utf-8"),  # how full a chat's memory is (spec 021)
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
     # for "Add to Home Screen" on the phone
@@ -124,13 +127,61 @@ def capabilities(name: str, key: str) -> list[str]:
     return _caps[key]
 
 
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW: no console flashes up under pythonw
+SETTLE_SECONDS = 90  # how long Ollama's own files must have been still before the app starts it
+_waiting_for_install = False
+
+
+def ollama_home() -> str:
+    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama")
+
+
+def _running(image: str) -> bool:
+    """A program with this name is running (the name may end in *). False when that cannot be told."""
+    if os.name != "nt":
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + image, "/FO", "CSV", "/NH"], capture_output=True,
+                             text=True, timeout=10, creationflags=NO_WINDOW).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.lstrip().startswith('"')  # one line per program found; otherwise a sentence saying there is none
+
+
+def installing(now: float | None = None) -> bool:
+    """Ollama's own update is being installed right now.
+
+    Ollama updates itself: its installer closes it, copies about 3 GB of files for a minute and starts it
+    again. On 10 Dec 2026 this app saw Ollama gone and started it 20 seconds into that minute. Ollama came up
+    before its graphics-card files were there, found no graphics card and ran every model on the processor
+    until it was restarted. So: while the installer runs, or Ollama's files changed a moment ago, wait.
+    """
+    newest = 0.0
+    try:
+        with os.scandir(os.path.join(ollama_home(), "lib", "ollama")) as entries:
+            for entry in entries:
+                info = entry.stat()
+                newest = max(newest, info.st_mtime, info.st_ctime)
+    except OSError:
+        newest = 0.0  # no such folder: nothing of Ollama's is being copied there
+    if newest and (time.time() if now is None else now) - newest < SETTLE_SECONDS:
+        return True
+    return _running("OllamaSetup*")
+
+
 def start_ollama() -> bool:
-    """Start Ollama if it is installed. Tries at most once a minute."""
-    global _start_tried
+    """Start Ollama if it is installed. Tries at most once a minute, and never while its update installs."""
+    global _start_tried, _waiting_for_install
     now = time.monotonic()
     if _start_tried is not None and now - _start_tried < 60:
         return True
-    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama")
+    base = ollama_home()
+    if installing():
+        if not _waiting_for_install:
+            log.info("Ollama is installing an update: waiting for it instead of starting Ollama")
+        _waiting_for_install = True
+        return True  # its installer starts it; this is looked at again at the next check
+    _waiting_for_install = False
     for exe, args in ((os.path.join(base, "ollama app.exe"), []), (os.path.join(base, "ollama.exe"), ["serve"])):
         if not os.path.isfile(exe):
             continue
@@ -148,6 +199,79 @@ def start_ollama() -> bool:
     return False
 
 
+ENGINE_LOG = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Ollama", "server.log")
+_COMPUTE = re.compile(r'msg="inference compute".*?\blibrary=(\w+)')
+_card: bool | None = None
+
+
+def engine_found(path: str | None = None) -> str:
+    """What Ollama found to run models on when it started: "card", "processor", or "" while that is not known.
+
+    Read from the top of Ollama's own log: it writes one "inference compute" line for each graphics card it
+    will use, or a single one for the processor. Ollama starts a new log each time it starts.
+    """
+    try:
+        with open(path or ENGINE_LOG, "r", encoding="utf-8", errors="replace") as f:
+            head = f.read(64 * 1024)
+    except OSError:
+        return ""
+    found = _COMPUTE.findall(head)
+    if not found:
+        return ""
+    return "processor" if all(lib.lower() == "cpu" for lib in found) else "card"
+
+
+_CARD_TOTAL = re.compile(r'msg="inference compute" id=(\S+).*?\blibrary=(\w+).*?\btotal="([\d.]+) GiB"')
+
+
+def card_bytes(path: str | None = None) -> int:
+    """The memory of the graphics cards Ollama runs models on, in bytes, from the same lines of its log
+    (`total="11.9 GiB"`); 0 while that is not known. A model that needs more than this can never be on the
+    card as a whole, whatever else is running."""
+    try:
+        with open(path or ENGINE_LOG, "r", encoding="utf-8", errors="replace") as f:
+            head = f.read(64 * 1024)
+    except OSError:
+        return 0
+    cards = {card: int(float(total) * 1024 ** 3) for card, lib, total in _CARD_TOTAL.findall(head) if lib.lower() != "cpu"}
+    return sum(cards.values())  # each card once, however often the log names it
+
+
+def has_card() -> bool:
+    """This PC has an NVIDIA graphics card with its driver (the driver brings the nvidia-smi program)."""
+    global _card
+    if _card is None:
+        _card = shutil.which("nvidia-smi") is not None
+    return _card
+
+
+def card_state() -> str:
+    """"lost": the PC has a graphics card, but Ollama started without it and runs every model on the
+    processor, many times slower. "" when all is well, or when it cannot be told."""
+    return "lost" if has_card() and engine_found() == "processor" else ""
+
+
+def restart_ollama() -> dict:
+    """Stop Ollama (its window app, its server, and the models that server started) and start it again, so it
+    looks for the graphics card afresh. Another program's model server is left alone."""
+    global _start_tried
+    if os.name != "nt":
+        return {"ok": False, "error": "Restarting Ollama from the app works on Windows only."}
+    if installing():
+        return {"ok": False, "error": "Ollama is updating itself right now. Wait a minute, then try again."}
+    log.info("restarting Ollama at the owner's request")
+    for image in ("ollama app.exe", "ollama.exe"):
+        try:  # /T: with everything it started, so no model of its own stays behind in memory
+            subprocess.run(["taskkill", "/IM", image, "/F", "/T"], capture_output=True, timeout=20, creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("could not stop %s: %s", image, exc)
+    time.sleep(2)
+    _start_tried = None
+    if not start_ollama():
+        return {"ok": False, "error": "Ollama was stopped but could not be started. Open Ollama from the Start menu."}
+    return {"ok": True}
+
+
 def status() -> dict:
     try:
         version = ollama("api/version", timeout=2.5).get("version", "")
@@ -155,6 +279,9 @@ def status() -> dict:
         return {"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {}}
     models: list[dict] = []
     loaded: dict[str, int] = {}
+    on_card: dict[str, int] = {}  # each loaded chat model: how many percent of it sits on the graphics card
+    too_big: list[str] = []       # those of them that need more memory than the card has
+    card = card_bytes()
     settings = agent_tools.load_settings()
     roles = settings["model_roles"]
     try:
@@ -176,11 +303,20 @@ def status() -> dict:
                 "role": role,
                 "label": model_roles.LABELS.get(role, ""),
                 "hint": model_roles.HINTS.get(role, ""),
+                # the room this model gets for a chat: the page keeps every request inside it (spec 021)
+                "ctx": model_roles.context_for(m.get("size") or 0, name),
             })
         for m in ollama("api/ps").get("models", []):
             name = m.get("name") or m.get("model")
             if name:
                 loaded[name] = m.get("context_length") or 0
+                size = m.get("size") or 0
+                caps = capabilities(name, m.get("digest") or name)
+                if size and not (caps and "completion" not in caps):
+                    # Under 100, part of the model runs on the processor and answers come several times slower.
+                    on_card[name] = round(100 * min(m.get("size_vram") or 0, size) / size)
+                    if card and size > card:
+                        too_big.append(name)  # closing other programs would not bring it onto the card
     except (OSError, ValueError) as exc:
         log.warning("status: %s", exc)
     # The model new chats start with. Without this the newest installed model would win, even one
@@ -196,8 +332,11 @@ def status() -> dict:
             "name": cloud["model"], "vision": "vision" in cloud["caps"], "thinking": "thinking" in cloud["caps"],
             "size": "", "gb": 0, "role": model_roles.CLOUD, "label": model_roles.LABELS[model_roles.CLOUD],
             "hint": model_roles.HINTS[model_roles.CLOUD], "cloud": True, "ready": cloud["signed_in"] is True,
+            # Its room: without one the page took 4,096 and summarised a cloud chat after nearly every reply.
+            "ctx": cloud["ctx"],
         })
-    return {"engine": "up", "version": version, "models": models, "loaded": loaded, "default": default, "auto": auto}
+    return {"engine": "up", "version": version, "models": models, "loaded": loaded, "default": default, "auto": auto,
+            "card": card_state(), "on_card": on_card, "too_big": too_big}
 
 
 _sizes: dict[str, int] = {}  # model name -> bytes on disk, learned from Ollama's list
@@ -259,8 +398,12 @@ def check_cloud(settings: dict | None = None) -> dict:
                 try:
                     shown = ollama("api/show", {"model": model}, timeout=8)
                     thinking = shown.get("thinking")
+                    info = shown.get("model_info") if isinstance(shown.get("model_info"), dict) else {}
+                    rooms = [v for k, v in info.items() if k.endswith("context_length")
+                             and isinstance(v, int) and not isinstance(v, bool) and v >= 4096]
                     _cloud_models[model] = {"caps": shown.get("capabilities") or [],
-                                            "think": thinking.get("values") if isinstance(thinking, dict) else None}
+                                            "think": thinking.get("values") if isinstance(thinking, dict) else None,
+                                            "ctx": max(rooms) if rooms else 0}
                 except (OSError, ValueError):
                     pass
     finally:
@@ -282,7 +425,8 @@ def cloud_state(settings: dict | None = None) -> dict:
             threading.Thread(target=check_cloud, daemon=True).start()
         known = _cloud_models.get(model, {})
         return {"model": model, "signed_in": _signin["signed_in"] if model else None, "signin_url": _signin["url"],
-                "caps": known.get("caps", []), "think": known.get("think")}
+                "caps": known.get("caps", []), "think": known.get("think"),
+                "ctx": known.get("ctx") or model_roles.CLOUD_CTX}
 
 
 def cloud_refusal(model: str, settings: dict, messages) -> str:
@@ -296,6 +440,11 @@ def cloud_refusal(model: str, settings: dict, messages) -> str:
         return (agent_tools.CLOUD_REASONS[why] + " Pick a model that runs on this PC for it, "
                 "or start a new chat for the cloud model.")
     return ""
+
+
+def room_for(model: str) -> int:
+    """The room (context length) a request to this model on this PC gets. The page reads it from status()."""
+    return model_roles.context_for(_sizes.get(model), model)
 
 
 def free_other_models(model: str) -> None:
@@ -331,13 +480,36 @@ def _tool_calls(value) -> list[dict]:
     return calls
 
 
-def _wire_message(m) -> dict | None:
-    """One message in the form Ollama expects; None if it is not valid."""
+TRIM_KEEP = 300  # characters of a step's result the model keeps once the app took that result out of its memory
+TRIM_NOTE = ("\n[The app took the rest of this result out of your memory to make room in a long chat. "
+             "If you need it again, take the step again.]")
+
+
+def _stamp(at) -> str:
+    """'[Thursday 10 December 2026, 22:41]' for a message sent at `at` (milliseconds); '' if that is no time.
+
+    The model learns the time of day from this line on the user's messages, not from its instructions:
+    agent_tools.today_line says why. The same message always gets the same line, so the engine can keep
+    what it has already read."""
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not 1_000_000_000_000 < at < 4_000_000_000_000:
+        return ""
+    try:
+        return time.strftime("[%A %d %B %Y, %H:%M]", time.localtime(at / 1000))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _wire_message(m, whole: bool = False) -> dict | None:
+    """One message in the form Ollama expects; None if it is not valid.
+
+    A step's result that the page marked `trimmed` (spec 021) reaches the model as its first lines and a note.
+    `whole` is for the summary of a long chat, which still reads the result itself."""
     if not isinstance(m, dict) or not isinstance(m.get("content"), str):
         return None
     role = m.get("role")
     if role == "user":
-        out = {"role": "user", "content": m["content"]}
+        stamp = _stamp(m.get("at"))
+        out = {"role": "user", "content": stamp + "\n" + m["content"] if stamp else m["content"]}
         if _images(m.get("images")):
             out["images"] = m["images"]
         return out
@@ -348,7 +520,10 @@ def _wire_message(m) -> dict | None:
             out["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
         return out
     if role == "tool" and isinstance(m.get("tool_name"), str):
-        return {"role": "tool", "tool_name": m["tool_name"], "content": m["content"]}
+        content = m["content"]
+        if m.get("trimmed") is True and not whole and len(content) > TRIM_KEEP + len(TRIM_NOTE):
+            content = content[:TRIM_KEEP] + TRIM_NOTE
+        return {"role": "tool", "tool_name": m["tool_name"], "content": content}
     return None
 
 
@@ -387,7 +562,8 @@ def chat_payload(data, remote: bool = False) -> dict | None:
             raise Refused(no)
     payload = {"model": model, "messages": messages, "stream": True}
     if not cloud:
-        payload["options"] = {"num_ctx": model_roles.context_for(_sizes.get(model), model)}
+        payload["options"] = {"num_ctx": room_for(model)}
+        payload.update(WHOLE)  # too large for the room: refused with its size, never cut by the engine
     if isinstance(data.get("think"), bool):
         payload["think"] = data["think"]
         if cloud:  # a cloud model may take levels instead of on/off
@@ -413,6 +589,20 @@ def chat_payload(data, remote: bool = False) -> dict | None:
         prompt = agent_tools.plain_prompt() + summary_note(earlier["text"])
         payload["messages"] = [{"role": "system", "content": prompt}] + messages
     return payload
+
+
+def fixed_tokens(payload: dict, summary_text: str = "") -> int:
+    """About how many tokens the app's own part of a request takes: its instructions and the list of tools.
+
+    The page adds this to what the chat itself holds when the engine has not counted the chat yet (a new chat,
+    or right after a summary). Measured 10 Dec 2026 with every access on: 17,291 characters were 4,085 tokens
+    on the Everyday model, 4,215 on the Coder and 4,406 on the Thinker, so 4 characters a token is close.
+    """
+    first = payload["messages"][0] if payload.get("messages") else {}
+    chars = len(first.get("content") or "") - len(summary_note(summary_text)) if first.get("role") == "system" else 0
+    if payload.get("tools"):
+        chars += len(json.dumps(payload["tools"]))
+    return max(0, chars) // 4 + 40
 
 
 # ---------------------------------------------------------------- long chats (spec 012)
@@ -445,22 +635,88 @@ def summary_note(text: str) -> str:
               "longer have it instead of guessing.")
 
 
+SUMMARY_TOKENS = 1500  # a summary that runs on is stopped here (about 500 words are asked for)
+SUMMARY_ROUNDS = 40    # at most this many requests for one summary
+# What Ollama 0.40.21 does with a request that is larger than the model's room (measured 10 Dec 2026 with
+# eight messages of about 10,000 tokens each in a room of 65,536):
+# - left to itself, it drops the oldest messages without a word and reads the rest again from the start
+#   (answered after 29.7 s: "I do not have report 1");
+# - told "truncate": false, it refuses within 0.2 s and says the size:
+#   "request (83151 tokens) exceeds the available context size (65536 tokens), try increasing it";
+# - one message that is larger than the room by itself is refused either way:
+#   "the prompt is longer than the context length currently available to the model; ...".
+# So every request to a model on this PC carries WHOLE. A refusal goes to the page, which makes room (it
+# summarises the older part, where the engine would only have thrown it away) and asks again.
+WHOLE = {"truncate": False}
+TOO_LONG = ("longer than the context", "exceeds the available context size")
+_SIZE_SAID = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
+
+
+def too_long(reason: str) -> dict | None:
+    """What a refusal by Ollama says when the request did not fit the model's room; None for any other refusal.
+
+    "tokens" is the size of the request as the engine counted it and "room" the model's room; both are 0 when
+    the refusal gave no numbers.
+    """
+    if not any(text in reason for text in TOO_LONG):
+        return None
+    said = _SIZE_SAID.search(reason)
+    return {"tokens": int(said.group(1)), "room": int(said.group(2))} if said else {"tokens": 0, "room": 0}
+
+
 SUMMARY_PROMPT = (
-    "You keep the memory of a long conversation between a user and an assistant. Write a compact summary that "
-    "lets the assistant continue the conversation without the old messages. Include: what the user wants, facts "
-    "and decisions, names, file paths, numbers, links and settings that were mentioned, what was already done "
-    "(and the results of tool steps that matter), and open questions or tasks. Use short bullet points, at most "
-    "about 400 words, in the language of the conversation. Write only what is in the text below; never add, "
-    "guess or improve anything. Reply with the summary only.")
+    "You keep the memory of a long conversation between a user and an assistant. Write the notes that let the "
+    "assistant go on without the old messages. Use these headings. Leave a heading out when it has nothing, "
+    "and never write \"not specified\" or \"none\":\n"
+    "Goal: what the user wants.\n"
+    "Facts and decisions: names, numbers, dates, settings, choices that were made and why.\n"
+    "Files and links: each path, file name and link that was used, and what it is.\n"
+    "Done so far: what was done and what the tool steps found, only the results that matter.\n"
+    "Still open: questions without an answer, tasks not finished, what the user asked for last.\n"
+    "How the user wants answers: language, length, tone, things to avoid.\n"
+    "Short bullet points, at most about 500 words, in the language of the conversation. Copy names, paths, "
+    "numbers and code exactly. If a \"Summary so far\" comes first, keep everything in it that still matters and "
+    "work the new part into it. Write only what is in the text below; never add, guess or improve anything. "
+    "Reply with the notes only.")
+
+
+def _refusal(exc) -> str:
+    """Why Ollama refused a request, in its own words ('' when it did not say)."""
+    try:
+        return str(json.loads(exc.read().decode("utf-8")).get("error") or "")
+    except (ValueError, OSError, AttributeError):
+        return ""
+
+
+def _pieces(lines: list[str], limit: int) -> list[str]:
+    """The conversation as texts of at most `limit` characters each, cut between messages where that is possible."""
+    out, now = [], ""
+    for line in lines:
+        while len(line) > limit:  # one message is longer than a piece: it is cut
+            if now:
+                out.append(now)
+                now = ""
+            out.append(line[:limit])
+            line = line[limit:]
+        if now and len(now) + len(line) + 2 > limit:
+            out.append(now)
+            now = ""
+        now = now + "\n\n" + line if now else line
+    return out + [now] if now else out
 
 
 def compact(data) -> dict:
-    """Summarise the older part of a long chat with a model on this PC (spec 012)."""
+    """Summarise the older part of a long chat with a model on this PC (spec 012).
+
+    The model reads the text in pieces that fit its room, each one added to the summary of the pieces before
+    it (spec 021). A piece that turns out larger than the room is refused by Ollama (see WHOLE) and is then
+    read in two halves.
+    """
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
         return {"error": "bad request"}
     lines = []
     for m in data["messages"]:
-        wire = _wire_message(m)
+        wire = _wire_message(m, whole=True)
         if wire is None:
             return {"error": "bad request"}
         if wire["role"] == "tool":
@@ -472,21 +728,43 @@ def compact(data) -> dict:
     model = data.get("model") if isinstance(data.get("model"), str) else ""
     if not model or is_cloud(model) or model not in installed_chat_models():
         model = agent_tools.load_settings()["model_roles"].get("everyday", "")  # the cloud gets nothing here
+    free_other_models(model)
+    room = room_for(model)
     before = data.get("summary") if isinstance(data.get("summary"), str) else ""
-    text = ("Summary so far:\n" + before.strip()[:SUMMARY_CHARS] + "\n\nThe conversation that follows it:\n"
-            if before.strip() else "The conversation:\n") + "\n\n".join(lines)
-    payload = {"model": model, "stream": False, "keep_alive": "10m",
-               "messages": [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": text}],
-               "options": {"num_ctx": model_roles.context_for(_sizes.get(model), model)}}
-    if "thinking" in capabilities(model, model):
-        payload["think"] = False
-    try:
-        reply = ollama("api/chat", payload, timeout=600)
-    except Exception as exc:  # noqa: BLE001 - the page shows the old note instead
-        log.warning("could not summarise a long chat: %s", exc)
-        return {"error": "The summary could not be made."}
-    summary = str((reply.get("message") or {}).get("content") or "").strip()
-    return {"summary": summary[:SUMMARY_CHARS], "model": model} if summary else {"error": "The summary was empty."}
+    summary = before.strip()[:SUMMARY_CHARS]
+    # One piece may fill half the room, counted at 2.5 characters a token so that Arabic fits too. The other
+    # half is for the summary so far, these instructions and the answer.
+    todo = _pieces(lines, max(4000, int(room * 1.25)))
+    asked = 0
+    while todo:
+        piece = todo.pop(0)
+        text = ("Summary so far:\n" + summary + "\n\nThe conversation that follows it:\n" if summary
+                else "The conversation:\n") + piece
+        # A low temperature: this is a record, not an answer (the Everyday model's own setting is 1.0).
+        payload = {"model": model, "stream": False,
+                   "messages": [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": text}],
+                   "options": {"num_ctx": room, "temperature": 0.2, "num_predict": SUMMARY_TOKENS}}
+        payload.update(WHOLE)
+        if "thinking" in capabilities(model, model):
+            payload["think"] = False
+        asked += 1
+        try:
+            reply = ollama("api/chat", payload, timeout=600)
+        except Exception as exc:  # noqa: BLE001 - the page shows the old note instead
+            if (isinstance(exc, urllib.error.HTTPError) and exc.code == 400 and too_long(_refusal(exc)) is not None
+                    and len(piece) > 2000 and asked < SUMMARY_ROUNDS):
+                half = len(piece) // 2  # it did not fit after all: the same text in two halves
+                todo[:0] = [piece[:half], piece[half:]]
+                continue
+            log.warning("could not summarise a long chat: %s", exc)
+            return {"error": "The summary could not be made."}
+        new = str((reply.get("message") or {}).get("content") or "").strip()
+        if not new:
+            return {"error": "The summary was empty."}
+        summary = new[:SUMMARY_CHARS]
+    if asked > 1:
+        log.info("summarised a long chat in %d pieces with %s", asked, model)
+    return {"summary": summary, "model": model}
 
 
 # ---------------------------------------------------------------- saved chats
@@ -505,6 +783,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
         role = m.get("role")
         if role == "user":
             out = {"role": "user", "content": m["content"]}
+            if _stamp(m.get("at")):
+                out["at"] = int(m["at"])  # when it was sent: the model reads the time of day from it (spec 021)
             if _images(m.get("images")):
                 out["images"] = m["images"]
             files = [
@@ -531,6 +811,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
                    "label": str(m.get("label") or "")[:300], "ok": m.get("ok") is not False}
             if m.get("allowed") is True:
                 out["allowed"] = True  # a web step the owner allowed on its card (spec 010)
+            if m.get("trimmed") is True:
+                # spec 021: taken out of the model's memory to make room; the chat on screen still shows it all
+                out["trimmed"] = True
         else:
             return None
         messages.append(out)
@@ -548,6 +831,15 @@ def clean_chat(chat_id: str, data) -> dict | None:
             and isinstance(s.get("upto"), int) and not isinstance(s["upto"], bool) and 0 < s["upto"] <= len(messages)):
         # spec 012: the model sees this summary instead of the messages before `upto`; the screen shows them all
         out["summary"] = {"text": s["text"].strip()[:SUMMARY_CHARS], "upto": s["upto"]}
+    used = data.get("used")
+    if isinstance(used, int) and not isinstance(used, bool) and 0 < used < 10_000_000:
+        out["used"] = used  # tokens the last reply filled of the model's room: the memory bar shows it
+    # spec 021: `counted` is how many messages `used` covers (what came later is worked out and added), and
+    # `fixed` is the size of the app's own instructions and tools in this chat's requests (fixed_tokens).
+    for key, top in (("counted", len(messages)), ("fixed", 1_000_000)):
+        n = data.get(key)
+        if isinstance(n, int) and not isinstance(n, bool) and 0 < n <= top:
+            out[key] = n
     return out
 
 
@@ -781,6 +1073,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/voice/status":
             self.send_json(200, voice.status())
             return True
+        if path == "/api/gmail/status":
+            import gmail
+            state = gmail.status()
+            if self.remote:
+                state["client_file"] = ""  # a path on the PC is of no use on the phone
+            self.send_json(200, state)
+            return True
+        if path.startswith("/api/access/"):
+            # Spec 020: what the Access window shows besides the settings (the steps taken lately, the
+            # phone address as a QR code). It only reads; see access_center.py.
+            answer = access_center.answer_get(path, self.remote, STORE)
+            if answer is not None:
+                self.send_json(200, answer)
+                return True
         m = CHAT_PATH.match(path)
         if m and not m.group(2):
             chat = STORE.get(m.group(1))
@@ -836,6 +1142,13 @@ class Handler(BaseHTTPRequestHandler):
             # A long chat's older part is summarised by a model on this PC (spec 012).
             result = compact(self.read_dict())
             self.send_json(200 if "summary" in result else 400, result)
+            return True
+        if path == "/api/engine/restart":
+            # Ollama came up without the graphics card (card_state): stop it and start it again. At the PC only.
+            if self.pc_only():
+                return True
+            result = restart_ollama()
+            self.send_json(200 if result.get("ok") else 409, result)
             return True
         if path in ("/api/voice/transcribe", "/api/voice/speak"):
             # Speech is turned into text, and text into speech, on this PC (voice.py).
@@ -894,7 +1207,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, agent_tools.answer_command(m.group(1), body.get("allow") is True,
                                                            remote=self.remote, project=body.get("project") is True))
             return True
-        if path in ("/api/documents/update", "/api/pick-folder") and self.pc_only():
+        if path == "/api/access/open-folder":
+            # Spec 020: show one of the owner's own folders in Explorer. At the PC only, and only a folder
+            # that is in settings right now (access_center.open_folder); never a path the page made up.
+            if not self.pc_only():
+                try:
+                    self.send_json(200, access_center.open_folder(self.read_dict().get("path")))
+                except agent_tools.ToolError as exc:
+                    self.send_json(400, {"error": str(exc)})
+            return True
+        if path in ("/api/documents/update", "/api/pick-folder", "/api/gmail/connect", "/api/gmail/disconnect") \
+                and self.pc_only():
+            return True
+        if path in ("/api/gmail/connect", "/api/gmail/disconnect"):
+            # Spec 019: the owner connects their Gmail (read only) at the PC, in their own browser.
+            import gmail
+            try:
+                if path.endswith("/connect"):
+                    self.send_json(200, {"url": gmail.start_connect()})
+                else:
+                    gmail.disconnect()
+                    self.send_json(200, gmail.status())
+            except gmail.MailError as exc:
+                self.send_json(200, {"error": str(exc)})
             return True
         if path == "/api/documents/update":
             self.send_json(200, doc_search.start_update())
@@ -942,8 +1277,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def chat(self) -> None:
         """Pass one chat request to Ollama and stream its reply back line by line."""
+        data = self.read_json()
         try:
-            payload = chat_payload(self.read_json(), remote=self.remote)
+            payload = chat_payload(data, remote=self.remote)
         except Refused as exc:
             log.info("kept a chat on this PC: %s", exc)
             self.send_json(409, {"error": str(exc), "code": "stays_here"})
@@ -951,6 +1287,7 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             self.send_json(400, {"error": "bad request"})
             return
+        fixed = fixed_tokens(payload, earlier_part(data.get("summary"))["text"])
         cloud = is_cloud(payload["model"])
         if cloud:
             # The model on this PC stays loaded: the cloud needs no room on the graphics card.
@@ -964,10 +1301,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             upstream = OPENER.open(req, timeout=900)
         except urllib.error.HTTPError as exc:
-            try:
-                message = json.loads(exc.read().decode("utf-8")).get("error") or ""
-            except (ValueError, OSError):
-                message = ""
+            message = _refusal(exc)
+            size = too_long(message)
+            if size is not None:
+                # The chat is larger than the model's room. The page makes room and asks once more (spec 021).
+                # It gets the engine's own count of this request, and the app's own part of it as with a reply.
+                log.info("a chat did not fit %s's room: %s", payload["model"], message[:120])
+                self.send_json(413, {"error": "This chat no longer fits in the model's memory.", "code": "too_long",
+                                     "tokens": size["tokens"], "room": size["room"], "fixed": fixed})
+                return
             if cloud and exc.code == 401:
                 with _cloud_lock:
                     _signin.update(at=0.0, signed_in=False)  # ask again at the next look
@@ -986,6 +1328,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Fixed-Tokens", str(fixed))  # the app's own part of this request (fixed_tokens)
             self.end_headers()
             try:
                 while True:

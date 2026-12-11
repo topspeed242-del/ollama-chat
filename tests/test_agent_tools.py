@@ -13,6 +13,7 @@ import sys
 import time
 import unittest
 import zipfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -293,6 +294,20 @@ class WriteTests(Base):
         self.assertTrue(self.tool("edit_file", path="app.py", old_string="b = 2", new_string="b = 3", replace_all=True)["ok"])
         self.assertEqual(len(os.listdir(os.path.join(self.work, ".backup"))), 2)
 
+    @unittest.skipUnless(os.name == "nt", "reads Windows details")
+    def test_pc_info_reads_drives_and_memory_without_a_card(self):
+        t.update_settings({"access": {"commands": False}})
+        self.assertFalse(self.tool("pc_info")["ok"])  # needs the "Run commands" switch
+        t.update_settings({"access": {"commands": True}})
+        res = self.tool("pc_info")
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("approval", res)
+        self.assertRegex(res["content"], r"Drive C: [\d.]+ GB free of [\d.]+ GB")
+        self.assertRegex(res["content"], r"Memory \(RAM\): [\d.]+ GB in all")
+        self.assertIn("Page file", res["content"])
+        self.assertTrue(t.phone_block("pc_info", t.load_settings(), True))
+        self.assertIn("pc_info", t.CLOUD_CLOSED)
+
     def test_edit_file_refuses_outside_the_folder_and_new_files(self):
         self.put(self.other, "x.txt", "secret")
         for path in (os.path.join(self.other, "x.txt"), "..\\other\\x.txt", "new.txt"):
@@ -496,8 +511,16 @@ class CommandErrorTests(Base):
 
     def test_errors_count_and_good_commands_stay_ok(self):
         self.assertTrue(self.run_it("Write-Output hello")["ok"])
-        bad = self.run_it("Get-CimInstance -Namespace root\\wmi -ClassName Win32_VideoController")
+        bad = self.run_it("Get-CimInstance -ClassName Win32_NoSuchThingAtAll")
         self.assertFalse(bad["ok"])
+        self.assertIn("call pc_info", bad["content"])
+        # the wrong namespace small models add is dropped before the command is shown or run
+        self.assertEqual(t.repair_command("Get-CimInstance -Namespace root\\wmi -ClassName Win32_VideoController | Select-Object Name"),
+                         "Get-CimInstance -ClassName Win32_VideoController | Select-Object Name")
+        fixed = self.tool("run_command", command="Get-CimInstance -Namespace root\\wmi -ClassName Win32_Battery | Select-Object Name")
+        self.assertEqual(fixed["command"], "Get-CimInstance -ClassName Win32_Battery | Select-Object Name")
+        self.assertTrue(t.answer_command(fixed["approval"], True)["ok"])
+        self.assertIn("root\\wmi", t.repair_command("Get-CimInstance -Namespace root\\wmi -ClassName MSAcpi_ThermalZoneTemperature"))
         self.assertIn("reported an error", bad["label"])
         self.assertFalse(self.run_it("Get-Item C:\\no-such-folder-x; Write-Output after")["ok"])
         silenced = self.run_it("Get-Item C:\\no-such-folder-x -ErrorAction SilentlyContinue; Write-Output fine")
@@ -511,6 +534,98 @@ class CommandErrorTests(Base):
         self.assertFalse(res["ok"])
         self.assertIn("PowerShell could not read this command", res["content"])
         self.assertNotIn('Exception calling "Create"', res["content"])
+
+
+class PcReportTests(Base):
+    """3 Dec 2026, follow-up: in a long chat the model kept sending its own wrong PC look-ups and never called
+    pc_info. A command that only asks for what the PC report holds is answered with that report, without a card;
+    a command that comes back with no values gets a note from the app, and the report when it was about the PC."""
+
+    REPORT = "Windows: Test\nMemory (RAM): 31.1 GB in all, 20.0 GB free now\nDrive C: 500.0 GB free of 930.5 GB\nPage file: none"
+
+    def test_which_commands_only_ask_for_what_the_report_holds(self):
+        for command in (
+                "Get-PSDrive", "Get-PSDrive C | Select-Object FreeSpace, UsedSpace, UsedBytes, Length",
+                "Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name='Free (GB)';Expression={[math]::Round($_.Free / 1GB, 2)}}",
+                "Get-PSDrive C, E | Where-Object { $_.Free -gt 0 } | Sort-Object Free -Descending | Format-Table Name, Used, Free -AutoSize",
+                "Get-Volume | Select-Object DriveLetter, FileSystemLabel, SizeRemaining, Size",
+                "Get-CimInstance -ClassName Win32_VideoController | Select-Object -ExpandProperty \"MonitorTotalMemoryMB\"",
+                "Get-CimInstance -ClassName Win32_VideoController | Select-Object Name",
+                "Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory, FreePhysicalMemory",
+                "Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory",
+                "Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='E:'\" | Select-Object DeviceID, @{n='FreeGB';e={[math]::Round($_.FreeSpace/1GB,2)}}",
+                "Get-WmiObject -Class Win32_PageFileUsage | Format-List *", "Get-CimInstance Win32_Processor | Select-Object Name",
+                "Get-PSDrive E | Select-Object FreeSpace; Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory"):
+            self.assertTrue(t.asks_pc_facts(command), command)
+        for command in (
+                "Get-CimInstance Win32_OperatingSystem | Select-Object LastBootUpTime",   # not in the report
+                "Get-CimInstance Win32_OperatingSystem", "Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores",
+                "Get-CimInstance Win32_Processor | Select-Object L2CacheSize",
+                "Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion",
+                "Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID, FileSystem",
+                "Get-Volume | Select-Object DriveLetter, HealthStatus", "Get-CimInstance Win32_Battery", "systeminfo",
+                "Get-PSDrive C; Remove-Item x.txt", "Get-PSDrive C; Get-Date", "Get-PSDrive C | Out-File d.txt",   # more than a look-up
+                "Get-PSDrive C > d.txt", "Get-PSDrive C | ForEach-Object { $_.Free }", "(Get-PSDrive C).Free",
+                "Get-PSDrive -PSProvider Registry", "Get-CimInstance Win32_LogicalDisk -ComputerName server1",
+                "Get-CimInstance -Query \"SELECT * FROM Win32_LogicalDisk\"", "Get-ChildItem | Select-Object Name, Length",
+                "Get-Process | Sort-Object WorkingSet64 -Descending", "Get-Date", ""):
+            self.assertFalse(t.asks_pc_facts(command), command)
+
+    def test_a_pc_look_up_is_answered_with_the_report_and_no_card(self):
+        with mock.patch.object(t, "_pc_report", return_value=self.REPORT):
+            for command in ("Get-PSDrive C | Select-Object FreeSpace, UsedSpace, UsedBytes, Length",
+                            "Get-CimInstance -Namespace root\\wmi -ClassName Win32_VideoController | Select-Object -ExpandProperty \"MonitorTotalMemoryMB\""):
+                res = self.tool("run_command", command=command, purpose="Checks the PC.")
+                self.assertTrue(res["ok"], res)
+                self.assertNotIn("approval", res, command)
+                self.assertIn("Drive C: 500.0 GB free of 930.5 GB", res["content"])
+                self.assertIn("was not run", res["content"])
+                self.assertIn("instead of", res["label"])
+            self.assertEqual(t._approvals, {})
+            other = self.tool("run_command", command="Get-CimInstance Win32_OperatingSystem | Select-Object LastBootUpTime")
+            self.assertIn("approval", other)  # anything else still gets its card
+            phone = t.run_tool("run_command", {"command": "Get-PSDrive C"}, [], remote=True)
+            self.assertFalse(phone["ok"])  # the phone rule comes first
+            self.assertNotIn("Drive C", phone["content"])
+            t.update_settings({"access": {"commands": False}})
+            off = self.tool("run_command", command="Get-PSDrive C")
+            self.assertFalse(off["ok"])  # and so does the "Run commands" switch
+            self.assertNotIn("Drive C", off["content"])
+
+    def test_the_card_shows_when_the_report_cannot_be_read(self):
+        with mock.patch.object(t, "_pc_report", side_effect=t.ToolError("no", "no")):
+            self.assertIn("approval", self.tool("run_command", command="Get-PSDrive C"))
+
+    def test_output_with_names_but_no_values(self):
+        for text in ("FreeSpace : \nUsedSpace :", "FreeSpace UsedSpace UsedBytes Length\n--------- --------- --------- ------",
+                     "NoSuchName\n----------\n          \n          "):
+            self.assertTrue(t._no_values(text), text)
+        for text in ("", "Result:", "Name : C\nFree : 12", "Name Free\n---- ----\nC    12", "hello", "FreeSpace : \nName : C"):
+            self.assertFalse(t._no_values(text), text)
+
+    @unittest.skipUnless(os.name == "nt", "runs PowerShell")
+    def test_a_command_that_gives_no_values_gets_a_note(self):
+        run = lambda command: t.answer_command(self.tool("run_command", command=command)["approval"], True)  # noqa: E731
+        self.put(self.work, "a.txt", "x")
+        with mock.patch.object(t, "_pc_report", return_value=self.REPORT):
+            for command in ("Get-ChildItem | Select-Object NoSuchName",                # a table with no row
+                            "Get-ChildItem | Select-Object No1, No2, No3, No4, No5",   # five names: a list, `No1 :`
+                            "Get-ChildItem | Select-Object -ExpandProperty NoSuchName"):
+                res = run(command)
+                self.assertIn("[From the app: ", res["content"], command)
+                self.assertIn("Get-Member", res["content"], command)
+                self.assertNotIn("Drive C", res["content"], command)  # not about the PC: no report
+            self.assertIn("no values", run("Get-ChildItem | Select-Object NoSuchName")["label"])
+            for command in ("(Get-PSDrive C).FreeSpace", "Get-PSDrive C | ForEach-Object { $_ } | Select-Object FreeSpace",
+                            "Get-CimInstance -ClassName Win32_PageFileUsag"):
+                res = run(command)
+                self.assertIn("Drive C: 500.0 GB free of 930.5 GB", res["content"], command)  # about the PC: the report comes with it
+                self.assertIn("Do not send it again", res["content"], command)
+            good = run("Write-Output hello")
+            self.assertNotIn("From the app", good["content"])
+            self.assertEqual(good["label"], "Ran the command")
+            listed = run("Get-ChildItem | Select-Object Name")
+            self.assertNotIn("From the app", listed["content"])
 
 
 class AskTests(Base):
@@ -644,6 +759,22 @@ class ProjectAllowTests(Base):
         self.assertEqual(self.command(chat=self.LOOSE_CHAT)["project"], "")
         t.update_settings({"phone": {"commands": True}})
         self.assertEqual(self.command(remote=True)["project"], "")
+
+    def test_allow_in_this_chat_mode_runs_steps_without_a_card_in_that_chat_only(self):
+        # spec 018: the mode menu of one chat; no folder is needed
+        t.update_settings({"chat_allow": {"chat": self.LOOSE_CHAT, "on": True}})
+        self.assertEqual(t.load_settings()["chat_allow"], [self.LOOSE_CHAT])
+        self.assertTrue(self.command(chat=self.LOOSE_CHAT)["auto"])
+        self.assertFalse(self.command()["auto"])  # another chat still asks
+        t.update_settings({"phone": {"commands": True}})
+        self.assertFalse(self.command(chat=self.LOOSE_CHAT, remote=True)["auto"])  # the phone always asks
+        refused = self.command(chat=self.LOOSE_CHAT, command="Remove-Item C:\\Windows -Recurse -Force")
+        self.assertFalse(refused["ok"])  # dangerous commands stay refused
+        for bad in ({"chat": "../x", "on": True}, {"chat": self.CHAT, "on": "yes"}, "all", ["x"]):
+            t.update_settings({"chat_allow": bad})
+        self.assertEqual(t.load_settings()["chat_allow"], [self.LOOSE_CHAT])
+        t.update_settings({"chat_allow": {"chat": self.LOOSE_CHAT, "on": False}})
+        self.assertFalse(self.command(chat=self.LOOSE_CHAT)["auto"])
 
     def test_allow_for_this_project_makes_later_commands_run_without_a_card(self):
         first = self.command()

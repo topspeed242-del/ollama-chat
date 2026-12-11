@@ -26,13 +26,15 @@
     terminal: "M4 5h16v14H4zM7 9l3 3-3 3M12 15h5",
     ask: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.6 9.4a2.5 2.5 0 1 1 3.6 2.3c-.8.5-1.2 1-1.2 1.9M12 17h.01",
     shield: "M12 3l7 3v6c0 4.5-3 7.6-7 9-4-1.4-7-4.5-7-9V6zM9.5 12l1.8 1.8 3.4-3.6",
+    mail: "M4 6h16v12H4zM4 7l8 6 8-6",
+    phone: "M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2",
     plus: "M12 5v14M5 12h14",
     check: "M5 12.5l4.5 4.5L19 7.5",
     steps: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
   };
   const TOOL_ICON = {
     list_folder: "folder", find_files: "search", read_file: "file", web_search: "globe",
-    open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", search_documents: "search", ask_user: "ask", use_skill: "file", read_skill_file: "file",
+    open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", pc_info: "terminal", search_documents: "search", search_mail: "search", read_mail: "file", ask_user: "ask", use_skill: "file", read_skill_file: "file",
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -87,12 +89,18 @@
   // ------------------------------------------------------------ state
   const MAX_ROUNDS = 8;   // tool rounds in one reply; after that the model must answer
   const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);  // after these, a step may run again
+  const settling = new WeakMap();  // chat -> room being made after its last reply (spec 021)
+  const workedOut = new WeakSet(); // chats whose fill the app changed since the engine last counted it (spec 021)
+  const realRoom = new Map();      // model -> its room as the engine said it, when smaller than the app asked for (spec 021)
 
   const state = {
     chats: [],        // sidebar entries: {id, title, model, updated}
     chat: null,       // the open chat: {id, title, model, created, updated, messages}
     models: [],       // installed chat models: {name, vision, thinking, size}
     loaded: {},       // model name -> context length, for models in memory right now
+    onCard: {},       // model name -> percent of it on the graphics card (under 100: its answers are slow)
+    tooBig: [],       // loaded models that need more memory than the graphics card has
+    card: "",         // "lost": Ollama started without the graphics card
     engine: "unknown",// up | starting | down | offline (this app's own server is gone)
     settings: { access: {}, folders: [], work_folder: "", pdf: false },
     pick: "",         // the cloud model, when it was picked by hand for the chat on screen (never remembered)
@@ -118,7 +126,8 @@
     moreBtn: $("moreBtn"), more: $("composerMore"), accessLead: $("accessLead"),
     // spec 014: the model menu drives the hidden <select>, which stays the single source of the choice
     modelMenu: $("modelMenu"), modelBtn: $("modelBtn"), modelBtnText: $("modelBtnText"), modelList: $("modelList"),
-    sendText: $("sendText"),
+    modeWrap: $("modeWrap"), modeBtn: $("modeBtn"), modeText: $("modeText"), modeMenu: $("modeMenu"),
+    sendText: $("sendText"), ctxMeter: $("ctxMeter"), ctxFill: $("ctxFill"), ctxText: $("ctxText"),
   };
 
   const STARTERS = [
@@ -394,13 +403,26 @@
     toastTimer = setTimeout(hideToast, action ? 9000 : 5000);
   }
 
-  function showNotice(text) {
+  // `action`: {label, run, kind} adds one button; `kind` names the note so its owner can take it away again.
+  function showNotice(text, action) {
     const close = el("button", "icon-btn");
     close.type = "button";
     close.setAttribute("aria-label", "Hide this note");
     close.append(icon("close", 16));
     close.addEventListener("click", hideNotice);
-    els.notice.replaceChildren(el("span", null, text), close);
+    const parts = [el("span", null, text)];
+    if (action) {
+      const btn = el("button", "btn", action.label);
+      btn.type = "button";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try { await action.run(); } catch (e) { toast("That did not work: " + e.message); }
+        btn.disabled = false;
+      });
+      parts.push(btn);
+    }
+    els.notice.replaceChildren(...parts, close);
+    els.notice.dataset.kind = (action && action.kind) || "";
     els.notice.hidden = false;
   }
   function hideNotice() { els.notice.hidden = true; }
@@ -538,6 +560,16 @@
       tip = ready
         ? "This chat is answered on Ollama's servers. What you write in this chat is sent there."
         : "This PC is not signed in to Ollama. Open Access to sign in, or pick a model that runs on this PC.";
+    } else if (state.engine === "up" && state.card === "lost") {
+      cls = "warn"; text = "Slow: no graphics card";
+      tip = "Ollama started without the graphics card, so every answer is many times slower. Restarting Ollama fixes it.";
+    } else if (state.engine === "up" && model in state.loaded && state.onCard[model] < 100) {
+      cls = "warn"; text = "Ready, but slow";
+      tip = state.tooBig.includes(model)
+        ? "This model needs more memory than the graphics card has, so only " + state.onCard[model] + "% of it runs on the card "
+          + "and the rest on the processor, which is slower. A smaller model answers faster."
+        : "Only " + state.onCard[model] + "% of this model fits on the graphics card right now, because other programs are using the card's memory. "
+          + "The rest runs on the processor, which is slower. Closing a game or a video frees the card.";
     } else if (state.engine === "up" && model in state.loaded) {
       cls = "ok"; text = "Ready";
     } else if (state.engine === "up") {
@@ -550,6 +582,7 @@
   }
 
   function renderModelControls() {
+    renderMeter();
     const model = currentModel();
     const info = modelInfo(model);
     els.model.hidden = state.models.length < 2;
@@ -654,6 +687,9 @@
       state.engine = s.engine;
       state.models = s.models || [];
       state.loaded = s.loaded || {};
+      state.onCard = s.on_card || {};
+      state.tooBig = Array.isArray(s.too_big) ? s.too_big : [];
+      state.card = s.card || "";
       state.defaultModel = s.default || "";
       state.autoOffered = !!s.auto;
     } catch {
@@ -661,42 +697,184 @@
     }
     renderStatus();
     renderModelControls();
+    cardNote();
     statusTimer = setTimeout(refreshStatus, state.engine === "up" ? 15000 : 3000);
   }
 
+  // Ollama started without the graphics card (it did after updating itself on 10 Dec 2026): every model then
+  // runs on the processor. Said once, with the fix; the note goes away by itself when the card is back.
+  function cardNote() {
+    const lost = state.engine === "up" && state.card === "lost";
+    if (lost && !state.cardTold) {
+      state.cardTold = true;
+      const phone = !!state.settings.remote;
+      showNotice("Ollama is running without the graphics card, so answers are many times slower. "
+        + (phone ? "Restart Ollama at the PC to fix it." : "Restarting Ollama fixes it."),
+        phone ? { kind: "card" } : { kind: "card", label: "Restart Ollama", run: restartOllama });
+    } else if (!lost && state.cardTold) {
+      state.cardTold = false;
+      if (els.notice.dataset.kind === "card") hideNotice();
+    }
+  }
+
+  async function restartOllama() {
+    if (state.busy) { toast("Wait until the answer is finished, then restart Ollama."); return; }
+    await api("/api/engine/restart", { method: "POST", body: {} });
+    state.engine = "starting";
+    state.loaded = {};
+    renderStatus();
+    toast("Ollama is restarting. It is ready again in about 15 seconds.");
+    statusTimer = (clearTimeout(statusTimer), setTimeout(refreshStatus, 3000));
+  }
+
   // ------------------------------------------------------------ access: what the assistant may do
+  // Spec 020: the Access window is a list of sections on the left and the open section on the right.
+  // Icons only this window uses (same stroke as the rest).
+  Object.assign(ICONS, {
+    grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+    clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V12l3 2",
+    cloud: "M7.5 19a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18.3 9.6 4.7 4.7 0 0 1 17.5 19z",
+    book: "M6 4h11a1 1 0 0 1 1 1v15H7.5A2.5 2.5 0 0 1 5 17.5V5a1 1 0 0 1 1-1zM5 17.5A2.5 2.5 0 0 1 7.5 15H18",
+    open: "M14 4h6v6M20 4l-8.5 8.5M18 13.5V19a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5.5",
+    chevron: "M9 6l6 6-6 6",
+    qr: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14.5 19.5h.01M19.5 14.5h.01",
+    pen: "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4",
+    out: "M5 12h14M13 6l6 6-6 6",
+    chat: "M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4.5 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z",
+    alert: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V13M12 16.5h.01",
+  });
+
+  // The seven kinds of access. `facts` are what the owner reads before the switch: what it does (does),
+  // where its limit is (limit), what goes out of this PC (out), what to take care with (care).
+  // `off`: what its section says while it is off, when it has settings of its own.
   const ACCESS = [
-    { key: "read", word: "files", title: "Read my files",
+    { key: "read", word: "files", title: "Read my files", icon: "folder", tab: "files",
       short: "Reads files in folders you choose. It cannot change them.",
-      text: "The assistant can look inside the folders listed here, in every chat, and in the folders you give one chat with the folder button. It reads Word, Excel, PowerPoint and text files. It cannot change anything there." },
-    { key: "web", word: "web", title: "Search the web",
+      off: "Turn it on to choose the folders it may read.",
+      facts: [["does", "The assistant can look inside the folders listed here, in every chat, and in the folders you give one chat with the folder button."],
+        ["does", "It reads Word, Excel, PowerPoint and text files."],
+        ["limit", "It cannot change anything there."]] },
+    { key: "web", word: "web", title: "Search the web", icon: "globe", tab: "web",
       short: "Searches online and reads web pages.",
-      text: "Your search words go to a search service (Firecrawl, or DuckDuckGo if that fails) and the pages it opens are fetched from their sites. Nothing else leaves this PC." },
-    { key: "write", word: "saving", title: "Create and edit files",
+      facts: [["out", "Your search words go to a search service (Firecrawl, or DuckDuckGo if that fails)."],
+        ["out", "The pages it opens are fetched from their sites."],
+        ["limit", "Nothing else leaves this PC."]] },
+    { key: "write", word: "saving", title: "Create and edit files", icon: "pen", tab: "files",
       short: "Saves text files in the work folder, or in a chat's own folder.",
-      text: "It keeps a copy of anything it replaces, and it cannot delete. It only saves text files, never programs or Office files." },
-    { key: "commands", word: "commands", title: "Run commands",
+      off: "Turn it on to choose where it saves.",
+      facts: [["limit", "It keeps a copy of anything it replaces, and it cannot delete."],
+        ["limit", "It only saves text files, never programs or Office files."]] },
+    { key: "commands", word: "commands", title: "Run commands", icon: "terminal", tab: "commands",
       short: "Runs a command on this PC after you click Allow on it.",
-      text: "Each command is shown to you first, with a sentence about what it does. Commands run with your own Windows rights. A small local model makes mistakes: allow only what you understand." },
-    { key: "documents", word: "documents", title: "Search my documents",
+      facts: [["does", "Each command is shown to you first, with a sentence about what it does."],
+        ["care", "Commands run with your own Windows rights."],
+        ["care", "A small local model makes mistakes: allow only what you understand."]] },
+    { key: "documents", word: "documents", title: "Search my documents", icon: "book", tab: "documents",
       short: "Looks things up in a library of your documents, on this PC.",
-      text: "The library is built from folders you choose, and searched on this PC only. Answers name the files they come from." },
-    { key: "skills", word: "skills", title: "Skills",
+      off: "Turn it on to build the library from your folders.",
+      facts: [["does", "The library is built from folders you choose, and searched on this PC only."],
+        ["does", "Answers name the files they come from."]] },
+    { key: "mail", word: "mail", title: "Read my Gmail", icon: "mail", tab: "mail",
+      short: "Searches and reads your Gmail. It cannot send, reply or delete.",
+      off: "Turn it on to connect your Google account.",
+      facts: [["does", "You sign in with your own Google account, and Google is asked for one permission only: read your mail."],
+        ["limit", "The sign-in is kept on this PC, locked to your Windows user."],
+        ["limit", "Mail is read by the model on this PC; a chat that has read mail is kept away from the web and the cloud, like your files."]] },
+    { key: "skills", word: "skills", title: "Skills", icon: "steps", tab: "skills",
       short: "Follows the playbooks you built in Claude for your recurring work.",
-      text: "A skill is a step-by-step playbook. The assistant opens the one that fits and does the steps it can with files, documents and commands. Steps that need your browser, Google, Slack or Jira it cannot do here: it tells you to do those in Claude." },
+      off: "Turn it on to choose the skills it may open.",
+      facts: [["does", "A skill is a step-by-step playbook. The assistant opens the one that fits and does the steps it can with files, documents and commands."],
+        ["limit", "Steps that need your browser, Google, Slack or Jira it cannot do here: it tells you to do those in Claude."]] },
   ];
 
-  // A group title in the Access window.
-  const groupHead = (text) => el("h3", "access-group", text);
+  // The sections of the window. `group` is the caption above a section in the list.
+  const ACCESS_TABS = [
+    { id: "overview", name: "Overview", icon: "grid" },
+    { id: "files", name: "Files", icon: "folder", keys: ["read", "write"], group: "What it may do" },
+    { id: "documents", name: "Documents", icon: "book", keys: ["documents"] },
+    { id: "web", name: "Web", icon: "globe", keys: ["web"] },
+    { id: "commands", name: "Commands", icon: "terminal", keys: ["commands"] },
+    { id: "mail", name: "Gmail", icon: "mail", keys: ["mail"] },
+    { id: "skills", name: "Skills", icon: "steps", keys: ["skills"] },
+    { id: "privacy", name: "Privacy", icon: "shield", group: "Protection and reach" },
+    { id: "phone", name: "Phone and cloud", icon: "phone" },
+    { id: "activity", name: "Activity", icon: "clock", group: "What it did" },
+  ];
 
-  // One line always shown, the rest behind "More".
-  function wordsFor(title, short, more) {
-    const words = el("span", "access-words");
-    words.append(el("b", null, title), el("span", null, short));
-    if (!more) return [words, null];
-    const details = el("details", "access-more");
-    details.append(el("summary", null, "More"), el("p", null, more));
-    return [words, details];
+  // The tiles of the Overview follow the list of sections, not the order of the words on the chip.
+  const TILES = ["read", "write", "documents", "web", "commands", "mail", "skills"];
+
+  // Quick set: several switches at once. It never touches the protection, the phone or the cloud model.
+  const QUICK = [
+    { name: "Chat only", text: "Everything off: the assistant only talks.", on: [] },
+    { name: "Read only", text: "Files, documents, web, Gmail and skills on. Saving and commands off.",
+      on: ["read", "documents", "web", "mail", "skills"] },
+    { name: "Everything", text: "All seven kinds on. Each keeps its own limits.",
+      on: ["read", "web", "write", "commands", "documents", "mail", "skills"] },
+  ];
+
+  // What the find box knows: the name, its section, the part of the section to point at, other words for it,
+  // and the part to point at when the first one is not shown (its switch is off).
+  const FIND = [
+    ["Quick set: Chat only, Read only, Everything", "overview", "quick", "all off on at once switches preset"],
+    ["Read my files", "files", "read", "word excel powerpoint text"],
+    ["Folders it may read", "files", "folders", "add folder remove open explorer pdf", "read"],
+    ["Folders given to one chat", "files", "chatfolders", "project chat folder", "read"],
+    ["Create and edit files", "files", "write", "save saving write copy"],
+    ["Work folder", "files", "work", "save change open downloads", "write"],
+    ["Search my documents", "documents", "documents", "library passages"],
+    ["Folders in the library", "documents", "library", "add folder update now left out pdf", "documents"],
+    ["Try a search in your documents", "documents", "try", "test", "documents"],
+    ["Search the web", "web", "web", "internet online pages firecrawl duckduckgo"],
+    ["Try a web search", "web", "try", "test", "web"],
+    ["Run commands", "commands", "commands", "powershell allow terminal windows"],
+    ["Projects that run without asking", "commands", "projects", "allow for this project stop allowing"],
+    ["Chats that run without asking", "commands", "chats", "allow in this chat ask first mode"],
+    ["This PC's details", "commands", "try", "disk drive memory graphics card test", "commands"],
+    ["Read my Gmail", "mail", "mail", "google email connect disconnect sign in account"],
+    ["Skills it may open", "skills", "skilllist", "playbooks claude notes all on off filter", "skills"],
+    ["Keep my files away from the web and the cloud", "privacy", "private", "protection private"],
+    ["What goes out of this PC", "privacy", "out", "leaves internet sent"],
+    ["Use from my phone", "phone", "phone", "iphone tailscale address qr code copy"],
+    ["Allow commands from my phone", "phone", "phonecommands", "iphone", "phone"],
+    ["Use a cloud model", "phone", "cloud", "ollama sign in paid credits"],
+    ["What the assistant did", "activity", "", "history steps log lately"],
+  ];
+
+  // What the window shows besides the settings; kept while the app is open, so a redraw loses nothing.
+  const view = {
+    find: "",        // the text in the find box
+    skillFind: "",   // the filter above the skills
+    kind: "all",     // which section's steps Activity shows
+    tries: {},       // Try it, by name: { q, busy, ok, text, label }
+    activity: null,  // the answer of /api/access/activity; null until it was read
+    facts: {},       // what the app said last about the library and the Gmail account
+    qr: null,        // the phone address as a QR code, while it is shown
+    lastTab: "",     // the section drawn last, to keep its scroll place
+    top: null,       // the name and switch of a section's only part, shown at the top of the window
+  };
+
+  const byKey = (key) => ACCESS.find((a) => a.key === key);
+  const plural = (n, word) => n.toLocaleString() + " " + word + (n === 1 ? "" : "s");
+  const currentTab = () => ACCESS_TABS.find((t) => t.id === state.accessTab) || ACCESS_TABS[0];
+  const cloudName = (s) => (s.model_roles || {}).cloud || "";
+  const chatTitle = (id) => (state.chats.find((c) => c.id === id) || {}).title || "";
+
+  // What a section's line in the list says: On, Off, or how many of its switches are on.
+  function tabState(tab, s) {
+    if (tab.keys) {
+      const on = tab.keys.filter((k) => s.access[k]).length;
+      return on === tab.keys.length ? "On" : on ? on + " of " + tab.keys.length : "Off";
+    }
+    if (tab.id === "privacy") return s.keep_private !== false ? "On" : "Off";
+    if (tab.id === "phone") {
+      // two switches of two different things: it names the one that is on, never "On" for half of them
+      const phone = !!(s.phone || {}).on;
+      if (!cloudName(s)) return phone ? "On" : "Off";
+      const cloud = s.cloud_on !== false;
+      return phone && cloud ? "On" : phone ? "Phone" : cloud ? "Cloud" : "Off";
+    }
+    return "";
   }
 
   const anyAccess = () => ACCESS.some((a) => state.settings.access[a.key]);
@@ -708,7 +886,8 @@
   }
 
   // Which side of "keep my files away from the web" the open chat is on, from its own steps (as the server judges it).
-  const FILE_TOOLS = new Set(["list_folder", "find_files", "read_file", "search_documents", "use_skill", "read_skill_file"]);
+  const FILE_TOOLS = new Set(["list_folder", "find_files", "read_file", "search_documents", "use_skill", "read_skill_file",
+    "search_mail", "read_mail"]);
   const WEB_TOOLS = new Set(["web_search", "open_page"]);
   function chatSide() {
     let files = false, web = false;
@@ -723,7 +902,57 @@
     return { files, web };
   }
 
+  // ---- spec 018: the chat's permission mode, picked next to the message box
+  const MODES = [
+    { on: false, name: "Ask first", text: "Each command, download and web step waits for your Allow." },
+    { on: true, name: "Allow in this chat", text: "They run without asking, in this chat only. Dangerous commands are still refused." },
+  ];
+  const chatAllowed = (chat = state.chat) => !!chat && (state.settings.chat_allow || []).includes(chat.id);
+
+  function setModeMenu(open) {
+    els.modeMenu.hidden = !open;
+    els.modeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) (els.modeMenu.querySelector(".selected") || els.modeMenu.querySelector(".model-item"))?.focus();
+  }
+
+  function renderMode() {
+    const s = state.settings, a = s.access || {};
+    // the phone always asks, and with nothing switched on there is nothing to allow
+    els.modeWrap.hidden = !!s.remote || !(a.commands || a.web);
+    if (els.modeWrap.hidden) { setModeMenu(false); return; }
+    const on = chatAllowed();
+    els.modeText.textContent = on ? "Allow in this chat" : "Ask first";
+    els.modeBtn.classList.toggle("on", on);
+    els.modeBtn.title = "Permissions in this chat: " + MODES[on ? 1 : 0].name + ". " + MODES[on ? 1 : 0].text;
+    els.modeMenu.replaceChildren(el("div", "mode-head", "Permissions in this chat"), ...MODES.map((m) => {
+      const b = el("button", "model-item" + (m.on === on ? " selected" : ""));
+      b.type = "button";
+      b.setAttribute("role", "menuitemradio");
+      b.setAttribute("aria-checked", m.on === on ? "true" : "false");
+      const words = el("span", "model-words");
+      words.append(el("b", null, m.name), el("span", null, m.text));
+      b.append(words, el("span", "model-check", m.on === on ? "\u2713" : ""));
+      b.addEventListener("click", () => chooseMode(m.on));
+      return b;
+    }));
+  }
+
+  async function chooseMode(on) {
+    setModeMenu(false);
+    els.modeBtn.focus();
+    if (!state.chat && on) {  // a new chat gets its id now, as when it is given a folder
+      state.chat = { id: newId(), title: "", model: currentModel(), created: Date.now(), updated: Date.now(), messages: [] };
+    }
+    const chat = state.chat;
+    if (!chat || chatAllowed(chat) === on) return;
+    await changeSettings({ chat_allow: { chat: chat.id, on } });
+    renderMode();
+    if (chatAllowed(chat) === on) toast(on ? "This chat now runs commands, downloads and web steps without asking."
+      : "This chat asks before each step again.");
+  }
+
   function renderChip() {
+    renderMode();
     const s = state.settings, a = s.access || {};
     const on = ACCESS.filter((x) => a[x.key]).map((x) => x.word);
     els.accessChip.hidden = !on.length;
@@ -829,106 +1058,476 @@
     renderChip();
   }
 
-  function renderAccess() {
-    const s = state.settings;
-    els.accessList.replaceChildren();
-    const count = ACCESS.filter((a) => s.access[a.key]).length;
-    els.accessLead.textContent = count
-      ? count + " of " + ACCESS.length + " are on. You can change them at any time."
-      : "Everything is off. Turn on what the assistant may do.";
-    els.accessList.append(groupHead("What it may do"));
-    for (const item of ACCESS) {
-      const row = el("section", "access-row");
-      const head = el("label", "access-head");
-      const [words, more] = wordsFor(item.title, item.short, item.text);
-      const sw = el("input", "switch");
-      sw.type = "checkbox";
-      sw.setAttribute("role", "switch");
-      sw.setAttribute("aria-label", item.title);
-      sw.checked = !!s.access[item.key];
-      sw.addEventListener("change", () => changeSettings({ access: { [item.key]: sw.checked } }));
-      head.append(words, sw);
-      row.append(head);
-      if (more) row.append(more);
-      if (s.remote) { row.classList.add("view-only"); sw.disabled = true; }
+  // ---- the parts every section is built from (spec 020)
 
-      if (item.key === "read" && s.access.read) {
-        const extra = el("div", "access-extra");
-        const box = el("div", "folders");
-        for (const path of s.folders) {
-          const line = el("div", "folder");
-          const remove = el("button", "ghost", "Remove");
-          remove.type = "button";
-          remove.addEventListener("click", () => changeSettings({ remove_folder: path }));
-          line.append(icon("folder", 15), el("span", null, path), remove);
-          box.append(line);
-        }
-        if (!s.folders.length) extra.append(el("p", null, "No folder yet. Add one so the assistant has something to read."));
-        else extra.append(box);
-        const add = el("button", "btn small", "Add folder");
-        add.type = "button";
-        add.addEventListener("click", () => pickFolder("read", add));
-        extra.append(add);
-        if (!s.pdf) extra.append(el("p", "pdf-note", "Word, Excel, PowerPoint and text files can be read. PDF files cannot be read yet."));
-        row.append(extra);
-      }
-      if (item.key === "write" && s.access.write) {
-        const extra = el("div", "access-extra");
-        const line = el("div", "folder");
-        const change = el("button", "ghost", "Change");
-        change.type = "button";
-        change.addEventListener("click", () => pickFolder("work", change));
-        line.append(icon("folder", 15), el("span", null, s.work_folder), change);
-        extra.append(el("p", null, "Work folder:"), line);
-        row.append(extra);
-      }
-      if (item.key === "documents" && s.access.documents) row.append(libraryBox(s));
-      if (item.key === "skills" && s.access.skills) row.append(skillsBox(s));
-      els.accessList.append(row);
+  // A quiet button with words (and a small icon). `key` lets it get the focus back after a redraw.
+  function ghostBtn(text, run, iconName, key) {
+    const b = el("button", "ghost ac-act");
+    b.type = "button";
+    b.dataset.k = key || text;
+    if (iconName) b.append(icon(iconName, 14));
+    b.append(el("span", null, text));
+    b.addEventListener("click", () => run(b));
+    return b;
+  }
+
+  function smallBtn(text, run) {
+    const b = el("button", "btn small", text);
+    b.type = "button";
+    b.dataset.k = text;
+    b.addEventListener("click", () => run(b));
+    return b;
+  }
+
+  // Copy from inside this window. The page's own copyText falls back to a text box on the page, and a
+  // window like this one keeps the page behind it out of reach: here the text box is in the window,
+  // and the button says so when nothing was copied.
+  async function copyHere(text, btn) {
+    let done = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      done = true;
+    } catch {
+      const ta = el("textarea", "ac-copy");
+      ta.value = text;
+      ta.tabIndex = -1;
+      ta.setAttribute("aria-hidden", "true");
+      els.dialog.append(ta);
+      ta.select();
+      try { done = document.execCommand("copy"); } catch { done = false; }
+      ta.remove();
+      btn.focus();
     }
+    const label = btn.querySelector("span") || btn;
+    if (!btn.dataset.says) btn.dataset.says = label.textContent;
+    label.textContent = done ? "Copied" : "Could not copy";
+    clearTimeout(btn.saysTimer);
+    btn.saysTimer = setTimeout(() => { label.textContent = btn.dataset.says; }, 1600);
+  }
 
+  // A button for something the page cannot take back (a folder is only added again in the Windows folder
+  // window, a project only on a card): the first click asks, the second one does it. Moving on, Escape or
+  // a few seconds leave it undone.
+  function sureBtn(text, run, iconName, key) {
+    let timer = 0;
+    const b = ghostBtn(text, () => {
+      if (b.classList.contains("sure")) { calm(); run(b); return; }
+      b.classList.add("sure");
+      label.textContent = text + "?";
+      timer = setTimeout(calm, 6000);
+    }, iconName, key);
+    const label = b.querySelector("span");
+    const calm = () => {
+      clearTimeout(timer);
+      b.classList.remove("sure");
+      label.textContent = text;
+    };
+    b.addEventListener("blur", calm);
+    b.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !b.classList.contains("sure")) return;
+      e.preventDefault();  // this Escape is for the question, not for the window
+      calm();
+    });
+    return b;
+  }
+
+  // The chat that a folder belongs to, as the way into that chat.
+  function chatLink(id, title, more) {
+    const b = ghostBtn(title, () => { els.dialog.close(); openChat(id); }, "chat", "chat:" + id + ":" + (more || ""));
+    b.classList.add("ac-chatlink");
+    b.title = "Open the chat: " + title;
+    return b;
+  }
+
+  // Runs the work of a button once at a time. The button stays as it is meanwhile, so it keeps the focus.
+  async function once(btn, work) {
+    if (btn.getAttribute("aria-disabled") === "true") return;
+    btn.setAttribute("aria-disabled", "true");
+    try { await work(); } finally { btn.removeAttribute("aria-disabled"); }
+  }
+
+  const pill = (text, kind) => el("span", "ac-pill" + (kind ? " " + kind : ""), text);
+  const emptyRow = (text) => el("p", "ac-empty", text);
+
+  const FACT_ICON = { does: "check", limit: "shield", out: "out", care: "alert" };
+  function factList(facts) {
+    const list = el("ul", "ac-facts");
+    for (const [kind, text] of facts) {
+      const li = el("li", kind);
+      li.append(icon(FACT_ICON[kind] || "check", 15), el("span", null, text));
+      list.append(li);
+    }
+    return list;
+  }
+
+  // On the phone nothing can be changed here, so a switch is shown as the word it stands for.
+  function stateWord(on) {
+    const word = pill(on ? "On" : "Off", on ? "on" : "");
+    word.classList.add("ac-state");
+    return word;
+  }
+
+  // One part of a section: an icon, a title, one line, its state and its switch; under them the facts.
+  // A click on the title is a click on the switch. `top`: it is the only part of its section, so its
+  // name and its switch are the section's own, at the top of the window, and are not said twice.
+  function block(o) {
+    const remote = state.settings.remote;
+    const box = el("section", "ac-block" + (o.on ? " on" : "") + (o.top ? " solo" : ""));
+    if (o.find) box.dataset.find = o.find;
+    const ends = [o.pill, o.sw && remote ? stateWord(o.on) : o.sw].filter(Boolean);
+    if (o.top) {
+      view.top = { title: o.title, ends };
+      box.append(el("p", "ac-short", o.short));
+    } else {
+      const head = el(o.sw && !remote ? "label" : "div", "ac-head");
+      const mark = el("span", "ac-icon");
+      mark.append(icon(o.icon, 20));
+      const words = el("span", "ac-words");
+      const title = el("span", "ac-title", o.title);
+      title.setAttribute("role", "heading");
+      title.setAttribute("aria-level", "4");
+      words.append(title, el("span", "ac-short", o.short));
+      head.append(mark, words, ...ends);
+      box.append(head);
+    }
+    if (o.facts && o.facts.length) box.append(factList(o.facts));
+    if (!o.on && o.off) box.append(el("p", "ac-off", o.off));
+    return box;
+  }
+
+  // A titled set of rows. The rows share one toned ground and are divided by hairlines.
+  function group(title, o = {}) {
+    const box = el("div", "ac-group");
+    if (o.find) box.dataset.find = o.find;
+    const head = el("div", "ac-group-head");
+    head.append(el(o.h || "h5", "ac-group-title", title));
+    if (o.count != null) head.append(el("span", "ac-count", String(o.count)));
+    if (o.sub) head.append(el("span", "ac-group-sub", o.sub));
+    if (o.actions && o.actions.length) {
+      const acts = el("div", "ac-group-acts");
+      acts.append(...o.actions);
+      head.append(acts);
+    }
+    box.append(head);
+    if (o.note) box.append(el("p", "ac-group-note", o.note));
+    const list = el("div", "ac-list");
+    box.append(list);
+    return [box, list];
+  }
+
+  // One line of a group. `go`: the whole line is a button that opens a section.
+  function row(o) {
+    const line = el(o.go ? "button" : "div", "ac-row" + (o.go ? " ac-go" : "") + (o.cls ? " " + o.cls : ""));
+    if (o.go) {
+      line.type = "button";
+      line.dataset.k = "go-" + o.name;
+      line.addEventListener("click", o.go);
+    }
+    if (o.icon) line.append(icon(o.icon, 16));
+    const words = el("span", "ac-row-words");
+    const name = el("b", null, o.name);
+    if (o.title) name.title = o.title;
+    words.append(name);
+    if (o.sub) words.append(el("span", o.ltr ? "ltr" : null, o.sub));
+    line.append(words);
+    if (o.tag) line.append(o.tag);
+    if (o.actions && o.actions.length) {
+      const acts = el("span", "ac-row-acts");
+      acts.append(...o.actions);
+      line.append(acts);
+    }
+    if (o.go) line.append(icon("chevron", 15));
+    return line;
+  }
+
+  // One folder: its name, where it is, and what can be done with it. On the phone it is only shown.
+  function folderRow(path, o = {}) {
+    const acts = state.settings.remote ? [] : [
+      ghostBtn("Open", (b) => openFolder(path, b), "open", "Open:" + path),
+      ...(o.acts || []).map(([word, run, sure]) => (sure ? sureBtn : ghostBtn)(word, (b) => run(path, b), null, word + ":" + path)),
+    ];
+    return row({ icon: "folder", name: o.name || baseName(path) || path, sub: path, ltr: true, title: path,
+      tag: o.tag, actions: acts, cls: o.chat ? "ac-linked" : "" });
+  }
+
+  // Shows the folder in Windows Explorer. The app opens only a folder that is in these settings.
+  function openFolder(path, btn) {
+    return once(btn, async () => {
+      try {
+        await api("/api/access/open-folder", { method: "POST", body: { path } });
+        accessNote("");
+      } catch (e) {
+        accessNote(e.message, true);
+      }
+    });
+  }
+
+  // "12 steps in your last 9 chats": the way from a section to what the assistant did with it.
+  function usedLine(section) {
+    const a = view.activity, n = a && a.counts ? a.counts[section] || 0 : 0;
+    if (!n) return null;
+    const line = el("p", "ac-used");
+    const b = el("button", "ac-link", plural(n, "step") + " in your last " + plural(a.scanned, "chat"));
+    b.type = "button";
+    b.dataset.k = "used-" + section;
+    b.addEventListener("click", () => { view.kind = section; showTab("activity", true); });
+    line.append(icon("clock", 14), b);
+    return line;
+  }
+
+  // Try it: one real step, asked for by the owner here instead of by the model in a chat. It goes through
+  // the same door as the model's steps (/api/tool), so every switch and limit applies. At the PC only.
+  function tryBox(id, o) {
+    if (state.settings.remote) return null;
+    const t = view.tries[id] || (view.tries[id] = { q: "" });
+    const [box, list] = group(o.title, { find: "try", note: o.note });
+    const form = el("form", "ac-try-form");
+    const go = el("button", "btn small", t.busy ? o.busy : o.button);
+    go.type = "submit";
+    go.dataset.k = "try-" + id;
+    if (t.busy) go.setAttribute("aria-disabled", "true");
+    if (o.placeholder) {
+      const input = el("input", "ac-input");
+      input.id = "tryText-" + id;
+      input.type = "text";
+      input.autocomplete = "off";
+      input.maxLength = 200;
+      input.placeholder = o.placeholder;
+      input.setAttribute("aria-label", o.placeholder);
+      input.value = t.q;
+      input.addEventListener("input", () => { t.q = input.value; go.disabled = !t.q.trim(); });
+      go.disabled = !t.q.trim();
+      form.append(input);
+    }
+    form.append(go);
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!t.busy && !go.disabled) runTry(id, o);
+    });
+    const failed = !t.busy && t.text != null && !t.ok;
+    const said = el("p", "ac-try-said" + (failed ? " bad" : ""),
+      t.busy ? o.busy : t.text == null ? "" : t.ok ? o.got : t.label || "It did not work.");
+    said.setAttribute("role", "status");
+    said.hidden = !said.textContent;
+    const out = el("div", "ac-try-out");
+    out.append(said);
+    if (!t.busy && t.ok && t.text) {
+      const pre = el("pre", "step-pre", clip(t.text, 6000));
+      pre.tabIndex = 0;  // it scrolls, so the keyboard must reach it
+      pre.setAttribute("aria-label", "The result");
+      const acts = el("div", "ac-try-acts");
+      acts.append(ghostBtn("Copy", (b) => copyHere(t.text, b), "copy", "copy-" + id),
+        ghostBtn("Clear", () => { delete view.tries[id]; renderAccess(); }, "close", "clear-" + id));
+      out.append(pre, acts);
+    }
+    list.replaceWith(form, out);
+    return box;
+  }
+
+  async function runTry(id, o) {
+    const t = view.tries[id];
+    Object.assign(t, { busy: true, text: null });
+    renderAccess();
+    let res;
+    try {
+      res = await api("/api/tool", { method: "POST", body: { name: o.tool, arguments: o.args(t.q.trim()), messages: [] } });
+    } catch (e) {
+      res = { ok: false, content: e.message, label: "The app did not answer. Try again." };
+    }
+    Object.assign(t, { busy: false, ok: res.ok !== false, text: String(res.content || ""), label: String(res.label || "") });
+    renderAccess();
+  }
+
+  // One step the assistant took, as its chat shows it. `sub`: the chat it was in.
+  function didRow(st, sub) {
+    const refused = !st.ok && /^Refused/.test(st.label);
+    return row({
+      icon: refused ? "shield" : st.section === "skills" ? "steps" : TOOL_ICON[st.tool] || "file",
+      name: st.label, sub, cls: "ac-step" + (refused ? " refused" : ""),
+      tag: st.ok || refused ? null : pill("Didn't work", "bad"),
+    });
+  }
+
+  // ---- the sections
+
+  // What a tile of the Overview says while its kind is on: [the words, whether it needs the owner's eye].
+  // `brief`: the few words next to the switch in its own section, or null when the switch says it all.
+  function libraryFact(st) {
+    if (!st) return ["Checking", false];
+    if (st.state === "working") return ["Reading your documents", false];
+    if (st.state === "error") return ["The library could not be updated", true];
+    return st.passages ? [st.passages.toLocaleString() + " passages from " + plural(st.files, "document"), false]
+      : ["The library is empty", true];
+  }
+  function gmailFact(st) {
+    if (!st) return ["Checking", false];
+    return st.connected ? [st.email || "Connected", false] : ["Not connected yet", true];
+  }
+  function tileFact(key, s, brief) {
+    if (key === "read") return s.folders.length ? [plural(s.folders.length, "folder"), false] : ["No folder yet", true];
+    if (key === "skills") {
+      const list = s.skill_list || [];
+      return list.length ? [list.filter((x) => x.on).length + " of " + list.length + (brief ? " on" : " skills on"), false]
+        : ["No skills on this PC", true];
+    }
+    if (brief) return key === "commands" ? ["Asks first", false] : null;  // the switch itself says on or off
+    if (key === "write") return ["Saves in " + (baseName(s.work_folder) || s.work_folder), false];
+    if (key === "web") return [s.access.write ? "Search, pages and downloads" : "Search and pages", false];
+    if (key === "commands") {
+      const n = Object.keys(s.project_allow || {}).length, m = (s.chat_allow || []).length;
+      const free = [n ? plural(n, "project") : "", m ? plural(m, "chat") : ""].filter(Boolean).join(" and ");
+      return [free ? "Asks first, except in " + free : "Asks before each command", false];
+    }
+    return key === "documents" ? libraryFact(view.facts.library) : gmailFact(view.facts.gmail);
+  }
+
+  // The head of one kind of access: its switch and its facts.
+  function accessBlock(key) {
+    const item = byKey(key), s = state.settings, on = !!s.access[key];
+    const facts = key === "read" && !s.pdf ? [...item.facts, ["care", "PDF files cannot be read yet."]] : item.facts;
+    const fact = on ? tileFact(key, s, true) : null;
+    return block({
+      icon: item.icon, title: item.title, short: item.short, facts, on, off: item.off, find: key,
+      top: ACCESS_TABS.find((t) => t.id === item.tab).keys.length === 1,
+      pill: fact ? pill(fact[0], fact[1] ? "warn" : "on") : null,
+      sw: makeSwitch(on, item.title, (value) => changeSettings({ access: { [key]: value } })),
+    });
+  }
+
+  function filesPanel(panel, s) {
+    const read = accessBlock("read");
+    if (s.access.read) {
+      const [box, list] = group("Folders it may read", {
+        find: "folders", count: s.folders.length,
+        actions: s.remote ? [] : [smallBtn("Add folder", (b) => pickFolder("read", b))],
+      });
+      for (const path of s.folders) {
+        list.append(folderRow(path, { acts: [["Remove", (p) => changeSettings({ remove_folder: p }), true]] }));
+      }
+      if (!s.folders.length) list.append(emptyRow("No folder yet. Add one so the assistant has something to read."));
+      read.append(box);
+      // each chat's own folders, in one place: nowhere else shows them all
+      const given = Object.entries(s.chat_folders || {}).flatMap(([chat, dirs]) => dirs.map((path) => [chat, path]));
+      if (given.length) {
+        const [more, rows] = group("Folders given to one chat", {
+          find: "chatfolders", count: given.length,
+          note: "Given with the folder button next to the message box. Only that chat uses them.",
+        });
+        for (const [chat, path] of given) {
+          const title = chatTitle(chat);
+          rows.append(folderRow(path, {
+            chat: true, tag: title ? chatLink(chat, title, path) : el("span", "ac-gone", "A chat that is gone"),
+            acts: [["Remove", (p) => changeSettings({ remove_chat_folder: { chat, path: p } }), true]],
+          }));
+        }
+        read.append(more);
+      }
+    }
+    const write = accessBlock("write");
+    if (s.access.write) {
+      const [box, list] = group("Work folder", { find: "work" });
+      list.append(folderRow(s.work_folder, { acts: [["Change", (_, b) => pickFolder("work", b)]] }));
+      // downloads need the web as well (spec 013); they land in Downloads inside the folder it saves in
+      if (s.access.web) list.append(folderRow(s.work_folder.replace(/[\\/]+$/, "") + "\\Downloads", { name: "Downloads" }));
+      write.append(box);
+    }
+    panel.append(read, write);
+  }
+
+  function documentsPanel(panel, s) {
+    const b = accessBlock("documents");
+    if (s.access.documents) {
+      b.append(libraryBox(s));
+      const t = tryBox("documents", {
+        title: "Try a search", placeholder: "Words to look for in your documents", button: "Search", busy: "Searching",
+        tool: "search_documents", args: (q) => ({ query: q }), got: "What the assistant gets back:",
+        note: "The search runs on this PC. Nothing is sent anywhere.",
+      });
+      if (t) b.append(t);
+    }
+    panel.append(b);
+  }
+
+  function webPanel(panel, s) {
+    const b = accessBlock("web");
+    if (s.access.web) {
+      const t = tryBox("web", {
+        title: "Try a search", placeholder: "Words to search the web for", button: "Search", busy: "Searching",
+        tool: "web_search", args: (q) => ({ query: q }), got: "What the assistant gets back:",
+        note: "Your words go to the search service when you click Search, not before.",
+      });
+      if (t) b.append(t);
+    }
+    panel.append(b);
+  }
+
+  function commandsPanel(panel, s) {
+    const b = accessBlock("commands");
     // Spec 016: project folders where some steps run without a card, each with a way to stop it.
+    const kinds = { commands: "commands", downloads: "downloads", web: "web steps" };
     const allowed = Object.entries(s.project_allow || {});
-    if (allowed.length) {
-      els.accessList.append(groupHead("Allowed for projects"));
-      const row = el("section", "access-row");
-      const extra = el("div", "access-extra");
-      extra.append(el("p", null, "In chats with one of these folders, these steps run without asking. Commands that could harm your PC are still refused, and the phone always asks."));
-      const box = el("div", "folders");
-      const words = { commands: "commands", downloads: "downloads", web: "web steps" };
-      for (const [path, kinds] of allowed) {
-        const line = el("div", "folder");
-        line.append(icon("folder", 15), el("span", null, path + " · " + kinds.map((k) => words[k] || k).join(", ")));
-        if (!s.remote) {
-          const stop = el("button", "ghost", "Stop allowing");
-          stop.type = "button";
-          stop.addEventListener("click", () => changeSettings({ remove_project_allow: path }));
-          line.append(stop);
-        }
-        box.append(line);
-      }
-      extra.append(box);
-      row.append(extra);
-      els.accessList.append(row);
+    const [projects, rows] = group("Projects that run without asking", {
+      find: "projects", count: allowed.length,
+      note: "Set with Allow for this project on a card. Dangerous commands are still refused, and the phone always asks.",
+    });
+    for (const [path, list] of allowed) {
+      rows.append(folderRow(path, {
+        tag: pill(list.map((k) => kinds[k] || k).join(", ")),
+        acts: [["Stop allowing", (p) => changeSettings({ remove_project_allow: p }), true]],
+      }));
     }
+    if (!allowed.length) rows.append(emptyRow("None yet."));
+    // Spec 018: chats whose mode, next to the message box, is "Allow in this chat".
+    const free = s.chat_allow || [];
+    const [chats, chatRows] = group("Chats that run without asking", {
+      find: "chats", count: free.length,
+      note: "Set with Allow in this chat, next to the message box. Dangerous commands are still refused.",
+    });
+    for (const id of free) {
+      const title = chatTitle(id);
+      chatRows.append(row({
+        icon: "chat", name: title || "A chat that is gone",
+        sub: "Its commands, downloads and web steps run without asking.",
+        actions: s.remote ? [] : [
+          ...(title ? [ghostBtn("Open chat", () => { els.dialog.close(); openChat(id); }, null, "openchat:" + id)] : []),
+          ghostBtn("Ask first again", () => changeSettings({ chat_allow: { chat: id, on: false } }), null, "ask:" + id),
+        ],
+      }));
+    }
+    if (!free.length) chatRows.append(emptyRow("None. Every chat asks first."));
+    b.append(projects, chats);
+    if (s.access.commands) {
+      const t = tryBox("pc", {
+        title: "This PC's details", button: "Show this PC's details", busy: "Reading this PC",
+        tool: "pc_info", args: () => ({}), got: "What the assistant gets when it asks about this PC:",
+        note: "Windows, processor, memory, graphics cards and free space. Read by the app itself, so no command card is needed.",
+      });
+      if (t) b.append(t);
+    }
+    panel.append(b);
+  }
 
+  function mailPanel(panel, s) {
+    const b = accessBlock("mail");
+    if (s.access.mail) b.append(gmailBox());
+    panel.append(b);
+  }
+
+  function skillsPanel(panel, s) {
+    const b = accessBlock("skills");
+    if (s.access.skills) b.append(skillsBox(s));
+    panel.append(b);
+  }
+
+  function privacyPanel(panel, s) {
     // Not a kind of access but a protection: files and the web never meet in one chat.
-    els.accessList.append(groupHead("Protection"));
-    const row = el("section", "access-row protect");
-    const head = el("label", "access-head");
-    const [words, more] = wordsFor("Keep my files away from the web and the cloud",
-      "A chat that read your files can't use the web or the cloud, and the reverse.",
-      "This stops a web page from talking the assistant into sending your documents out. The cloud model never gets a chat that holds your files, an attachment or the result of a command. For both, use two chats.");
-    const sw = el("input", "switch");
-    sw.type = "checkbox";
-    sw.setAttribute("role", "switch");
-    sw.setAttribute("aria-label", "Keep my files away from the web and the cloud");
-    sw.checked = s.keep_private !== false;
-    sw.addEventListener("change", () => {
-      if (sw.checked) { changeSettings({ keep_private: true }); return; }
+    const title = "Keep my files away from the web and the cloud";
+    const on = s.keep_private !== false;
+    const sw = makeSwitch(on, title, (value) => {
+      if (value) { changeSettings({ keep_private: true }); return; }
       // Turning a protection off is asked once more, in words, before it happens.
       sw.checked = true;
-      if (row.querySelector(".confirm")) return;
+      if (b.querySelector(".confirm")) return;
       const box = el("div", "confirm");
       box.setAttribute("role", "alert");
       const off = el("button", "btn small risky", "Turn it off");
@@ -940,47 +1539,539 @@
       const actions = el("div", "approval-actions");
       actions.append(keep, off);
       box.append(el("p", null, "Turn it off? Then one chat can read your documents and use the web, and a web page could talk the assistant into sending them out."), actions);
-      row.append(box);
+      b.prepend(box);
       keep.focus();
     });
-    head.append(words, sw);
-    row.append(head);
-    if (more) row.append(more);
-    if (s.remote) { row.classList.add("view-only"); sw.disabled = true; }
-    els.accessList.append(row);
+    const b = block({
+      icon: "shield", title, on, sw, find: "private", top: true, pill: on ? null : pill("Protection off", "warn"),
+      short: "A chat that read your files asks you before each web step. A chat that used the web cannot read your files.",
+      facts: [["limit", "This stops a web page from talking the assistant into sending your documents out."],
+        ["limit", "The cloud model never gets a chat that holds your files, an attachment or the result of a command."],
+        ["does", "For both, use two chats."]],
+    });
+
+    // which side the open chat is on, in the words of the line next to the message box
+    const side = chatSide(), has = !!(state.chat && state.chat.messages.length);
+    const where = !on ? "The protection is off, so one chat can read your documents and use the web."
+      : !has ? "It is still empty, so it can go either way."
+      : side.files ? "This chat has read your files, so each web step shows you exactly what it would send and waits for you to allow it."
+      : side.web ? "This chat has used the web, so it cannot read your files. For your files, start a new chat."
+      : "It has not used your files or the web yet, so it can go either way.";
+    const [chatBox, chatRows] = group("The open chat", { find: "thischat" });
+    chatRows.append(row({ icon: "chat", name: has ? state.chat.title || "New chat" : "A new chat", sub: where }));
+    b.append(chatBox);
+
+    // what goes out of this PC, and where to: only what the sections themselves say
+    const outs = [
+      ["globe", "Web search", "Your search words go to a search service (Firecrawl, or DuckDuckGo if that fails).", s.access.web, "web", "web"],
+      ["file", "Web pages", "The pages it opens are fetched from their sites.", s.access.web, "web", "web"],
+      ["mail", "Gmail", "Your mail is read from Google with your own sign-in, by the model on this PC.", s.access.mail, "mail", "mail"],
+      ["phone", "Phone", "It goes through your private Tailscale network. The app is never on the public internet.", (s.phone || {}).on, "phone", "phone"],
+    ];
+    if (cloudName(s)) {
+      outs.splice(2, 0, ["cloud", "Cloud model", "A chat you give to Cloud is answered on Ollama's servers.", s.cloud_on !== false, "phone", "cloud"]);
+    }
+    const [outBox, outRows] = group("What goes out of this PC", { find: "out" });
+    for (const [mark, name, text, live, tab, part] of outs) {
+      outRows.append(row({ icon: mark, name, sub: text, tag: pill(live ? "On" : "Off", live ? "on" : ""),
+        go: () => showTab(tab, true, part) }));
+    }
+    b.append(outBox);
+    panel.append(b);
+  }
+
+  function phonePanel(panel, s) {
+    if (s.remote) panel.append(el("p", "ac-plain", "The phone settings are changed at the PC."));
+    else panel.append(phoneRow(s));
     const cloud = cloudRow(s);
-    if (cloud || !s.remote) els.accessList.append(groupHead("Phone and cloud"));
-    if (cloud) els.accessList.append(cloud);
+    if (cloud) panel.append(cloud);
+  }
+
+  // ---- Activity: the steps the assistant took, from the saved chats (access_center.activity)
+  let activityAsk = 0;
+  async function loadActivity() {
+    const mine = ++activityAsk;
+    let got = null;
+    try { got = await api("/api/access/activity"); } catch { /* said in the section */ }
+    if (mine !== activityAsk) return;
+    view.activity = got && Array.isArray(got.chats) ? got : { failed: true, chats: [], counts: {} };
+    renderAccess();
+  }
+
+  function activityPanel(panel) {
+    const a = view.activity;
+    const top = el("div", "ac-lead");
+    top.append(el("p", null, "The steps the assistant took with its access, read from your saved chats."),
+      ghostBtn("Refresh", (b) => once(b, loadActivity), "retry"));
+    panel.append(top);
+    if (!a) { panel.append(emptyRow("Reading your chats")); return; }
+    if (a.failed) { panel.append(emptyRow("The steps could not be read. Press Refresh to try again.")); return; }
+    const all = a.chats.flatMap((c) => c.steps);
+    if (!all.length) {
+      panel.append(emptyRow("Nothing yet. When the assistant uses its access in a chat, each step shows here."));
+      return;
+    }
+    const kinds = ACCESS_TABS.filter((t) => t.keys && (t.id === view.kind || all.some((st) => st.section === t.id)));
+    if (view.kind !== "all" && !kinds.some((t) => t.id === view.kind)) view.kind = "all";
+    const chips = el("div", "ac-chips");
+    chips.setAttribute("role", "group");
+    chips.setAttribute("aria-label", "Which steps to show");
+    const chip = (id, name, n) => {
+      const b = el("button", "ac-chip", name);
+      b.type = "button";
+      b.dataset.k = "kind-" + id;
+      b.setAttribute("aria-pressed", view.kind === id ? "true" : "false");
+      b.append(el("span", null, n.toLocaleString()));
+      b.addEventListener("click", () => { view.kind = id; renderAccess(); });
+      chips.append(b);
+    };
+    chip("all", "All", all.length);
+    for (const t of kinds) chip(t.id, t.name, all.filter((st) => st.section === t.id).length);
+    panel.append(chips);
+
+    let shown = 0;
+    for (const c of a.chats) {
+      const steps = c.steps.filter((st) => view.kind === "all" || st.section === view.kind);
+      if (!steps.length) continue;
+      shown += steps.length;
+      const [box, list] = group(c.title || "New chat", {
+        h: "h4", sub: new Date(c.updated).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }),
+        actions: [ghostBtn("Open chat", () => { els.dialog.close(); openChat(c.id); }, "chat", "openchat:" + c.id)],
+      });
+      box.classList.add("ac-chat");
+      for (const st of steps) list.append(didRow(st));
+      panel.append(box);
+    }
+    const total = view.kind === "all" ? Object.values(a.counts).reduce((x, y) => x + y, 0) : a.counts[view.kind] || 0;
+    if (!shown) panel.append(emptyRow("These steps are older than the newest " + a.steps + ". They are in their chats."));
+    panel.append(el("p", "ac-foot", shown && total > shown
+      ? "The newest " + shown + " of " + plural(total, "step") + " in your last " + plural(a.scanned, "chat") + ". Older ones are in their chats."
+      : plural(total, "step") + " in your last " + plural(a.scanned, "chat") + "."));
+  }
+
+  // ---- Overview: every kind of access as a tile, and several switches at once
+  function tile(o) {
+    const box = el("div", "ac-tile" + (o.on ? " on" : "") + (o.warn ? " warn" : ""));
+    const go = el("button", "ac-tile-open");
+    go.type = "button";
+    go.dataset.k = "tile-" + o.name;
+    const mark = el("span", "ac-icon");
+    mark.append(icon(o.icon, 18));
+    const words = el("span", "ac-tile-words");
+    const fact = el("span", "ac-tile-fact", o.fact);
+    if (o.factId) fact.id = o.factId;
+    words.append(el("b", null, o.name), fact);
+    go.append(mark, words);
+    go.addEventListener("click", () => showTab(o.tab, true, o.mark));
+    box.append(go);
+    box.append(state.settings.remote ? stateWord(o.on) : o.sw);
+    return box;
+  }
+
+  function quickBox(s) {
+    const now = QUICK.find((q) => ACCESS.every((a) => !!s.access[a.key] === q.on.includes(a.key)));
+    const box = el("div", "ac-quick");
+    box.dataset.find = "quick";
+    const seg = el("div", "ac-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Quick set");
+    for (const q of QUICK) {
+      const b = el("button", null, q.name);
+      b.type = "button";
+      b.dataset.k = "quick-" + q.name;
+      b.setAttribute("aria-pressed", q === now ? "true" : "false");
+      b.title = q.text;
+      b.addEventListener("click", () => quickSet(q));
+      seg.append(b);
+    }
+    const count = ACCESS.filter((a) => s.access[a.key]).length;
+    const words = el("div", "ac-quick-words");
+    words.append(el("b", null, "Quick set"),
+      el("span", null, now ? now.text : "Your own mix: " + count + " of " + ACCESS.length + " kinds on."));
+    box.append(words, seg);
+    return box;
+  }
+
+  async function quickSet(q) {
+    // only the switches that change are sent: the app looks through the library again each time it is
+    // told about the documents switch
+    const before = {}, access = {};
+    for (const a of ACCESS) {
+      const was = !!state.settings.access[a.key], on = q.on.includes(a.key);
+      if (was !== on) { before[a.key] = was; access[a.key] = on; }
+    }
+    const keys = Object.keys(access);
+    if (!keys.length) return;
+    await changeSettings({ access });
+    if (keys.every((k) => !!state.settings.access[k] === access[k])) {
+      snack("Set to " + q.name + ".", "Undo", () => changeSettings({ access: before }));
+    }
+  }
+
+  function overviewPanel(panel, s) {
+    if (!ACCESS.some((a) => s.access[a.key])) {
+      panel.append(el("p", "ac-intro", "What the assistant may do on this PC. Everything is off until you turn it on."));
+    }
+    if (!s.remote) panel.append(quickBox(s));
+    const tiles = el("div", "ac-tiles");
+    for (const item of TILES.map(byKey)) {
+      const on = !!s.access[item.key];
+      const [fact, warn] = on ? tileFact(item.key, s) : ["Off", false];
+      tiles.append(tile({
+        icon: item.icon, name: item.title, fact, warn, on, tab: item.tab, factId: "fact-" + item.key,
+        sw: makeSwitch(on, item.title, (value) => changeSettings({ access: { [item.key]: value } })),
+      }));
+    }
+    panel.append(tiles);
+
+    // these open a section; they are lines with a state, not tiles with a switch
+    const [reach, list] = group("Protection and reach", { h: "h4" });
+    const kept = s.keep_private !== false, phone = s.phone || {}, cloud = s.cloud_on !== false;
+    list.append(row({
+      icon: "shield", name: "Privacy", tag: pill(kept ? "On" : "Off", kept ? "on" : "warn"),
+      sub: kept ? "Files are kept away from the web and the cloud." : "Files and the web can mix in one chat.",
+      go: () => showTab("privacy", true),
+    }));
+    list.append(row({
+      icon: "phone", name: "Phone", tag: pill(phone.on ? "On" : "Off", phone.on ? "on" : ""),
+      sub: !phone.on ? "Open this app on your iPhone. This PC must be on."
+        : phone.host ? "https://" + phone.host : "Not set up on this PC yet.",
+      ltr: !!(phone.on && phone.host), go: () => showTab("phone", true, "phone"),
+    }));
+    if (cloudName(s)) {
+      list.append(row({
+        icon: "cloud", name: "Cloud model", tag: pill(cloud ? "On" : "Off", cloud ? "on" : ""),
+        sub: cloud ? cloudName(s) : "Adds Cloud to the model list for hard questions. Paid per answer.",
+        go: () => showTab("phone", true, "cloud"),
+      }));
+    }
+    panel.append(reach);
+
+    const a = view.activity;
+    const last = a ? a.chats.flatMap((c) => c.steps.map((st) => [st, c.title])).slice(0, 4) : [];
+    if (last.length) {
+      const [lately, rows] = group("Lately", {
+        h: "h4", find: "lately",
+        actions: [ghostBtn("All activity", () => { view.kind = "all"; showTab("activity", true); }, "clock")],
+      });
+      for (const [st, title] of last) rows.append(didRow(st, title || "New chat"));
+      panel.append(lately);
+    }
+  }
+
+  // The live facts on the Overview tiles (the library, the Gmail account) are filled in after it is drawn.
+  let factsAsk = 0, factsTimer = 0;
+  async function refreshFacts() {
+    clearTimeout(factsTimer);
+    const s = state.settings;
+    const library = s.access.documents && !!$("fact-documents"), gmail = s.access.mail && !!$("fact-mail");
+    if (!els.dialog.open || !(library || gmail)) return;
+    const mine = ++factsAsk, got = {};
+    await Promise.all([
+      library ? api("/api/documents/status").then((r) => { got.library = r; }, () => {}) : null,
+      gmail ? api("/api/gmail/status").then((r) => { got.gmail = r; }, () => {}) : null,
+    ]);
+    if (mine !== factsAsk) return;
+    Object.assign(view.facts, got);
+    const put = (id, fact) => {
+      const node = $(id);
+      if (!node) return;
+      node.textContent = fact[0];
+      node.closest(".ac-tile").classList.toggle("warn", fact[1]);
+    };
+    if (got.library) put("fact-documents", libraryFact(got.library));
+    if (got.gmail) put("fact-mail", gmailFact(got.gmail));
+    if (got.library && got.library.state === "working") factsTimer = setTimeout(refreshFacts, 2500);
+  }
+
+  // ---- the window itself
+  const PANELS = {
+    overview: overviewPanel, files: filesPanel, documents: documentsPanel, web: webPanel, commands: commandsPanel,
+    mail: mailPanel, skills: skillsPanel, privacy: privacyPanel, phone: phonePanel, activity: activityPanel,
+  };
+
+  // A bar at the foot of the window that says what was just done and offers to take it back.
+  // (The page's own toast is drawn under a window like this one.)
+  let snackTimer = 0;
+  function hideSnack() {
+    clearTimeout(snackTimer);
+    const bar = $("accessSnack");
+    if (bar) bar.hidden = true;
+  }
+  function snack(text, label, run) {
+    const bar = $("accessSnack");
+    if (!bar || !els.dialog.open) return;
+    clearTimeout(snackTimer);
+    const b = el("button", "ghost", label);
+    b.type = "button";
+    b.addEventListener("click", async () => { hideSnack(); await run(); });
+    bar.replaceChildren(el("span", null, text), b);
+    bar.hidden = false;
+    snackTimer = setTimeout(hideSnack, 9000);
+  }
+  els.dialog.addEventListener("close", hideSnack);
+
+  // Points at the part of the open section that the find box led to (`alt`: when that part is not shown).
+  function flash(mark, alt) {
+    const part = (m) => (m ? els.accessList.querySelector('[data-find="' + m + '"]') : null);
+    const node = part(mark) || part(alt);
+    if (!node) return;
+    node.scrollIntoView({ block: "nearest" });
+    node.classList.remove("found");
+    void node.offsetWidth;  // so the mark starts again when the same part is found twice
+    node.classList.add("found");
+    setTimeout(() => node.classList.remove("found"), 1700);
+  }
+
+  function showTab(id, focus, mark, alt) {
+    state.accessTab = id;
+    renderAccess();
+    if (focus) $("accessTab-" + id)?.focus();
+    flash(mark, alt);
+  }
+
+  // The list of sections, or what the find box found.
+  function drawNavList() {
+    const list = $("accessTabs");
+    const s = state.settings, tab = currentTab();
+    const words = view.find.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length) {
+      const hits = FIND.filter(([name, id, mark, more]) => {
+        if (mark === "cloud" && !cloudName(s)) return false;
+        const hay = (name + " " + more + " " + ACCESS_TABS.find((t) => t.id === id).name).toLowerCase();
+        return words.every((w) => hay.includes(w));
+      });
+      list.removeAttribute("role");
+      list.removeAttribute("aria-orientation");
+      list.setAttribute("aria-label", "Settings found");
+      list.replaceChildren(...hits.map(([name, id, mark, , alt]) => {
+        const b = el("button", "access-hit");
+        b.type = "button";
+        b.append(el("b", null, name), el("span", null, "In " + ACCESS_TABS.find((t) => t.id === id).name));
+        b.addEventListener("click", () => {
+          view.find = $("accessFind").value = "";
+          showTab(id, true, mark, alt);
+        });
+        return b;
+      }));
+      if (!hits.length) list.append(el("p", "access-nohit", "Nothing by that name. Try another word."));
+      return;
+    }
+    const place = [list.scrollLeft, list.scrollTop];
+    list.setAttribute("role", "tablist");
+    list.setAttribute("aria-orientation", "vertical");
+    list.setAttribute("aria-label", "Sections");
+    list.replaceChildren();
+    ACCESS_TABS.forEach((t, i) => {
+      if (t.group) {
+        const cap = el("div", "access-group", t.group);
+        cap.setAttribute("role", "presentation");
+        list.append(cap);
+      }
+      const b = el("button", "access-tab");
+      b.type = "button";
+      b.id = "accessTab-" + t.id;
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", t === tab ? "true" : "false");
+      b.setAttribute("aria-controls", "accessPanel");
+      b.tabIndex = t === tab ? 0 : -1;
+      const st = tabState(t, s);
+      b.append(icon(t.icon, 17), el("b", null, t.name));
+      if (st) b.append(el("span", "access-tab-state" + (st === "Off" ? "" : " on"), st));
+      b.addEventListener("click", () => showTab(t.id, true));
+      b.addEventListener("keydown", (e) => {
+        const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+        const to = e.key === "Home" ? 0 : e.key === "End" ? ACCESS_TABS.length - 1
+          : step ? (i + step + ACCESS_TABS.length) % ACCESS_TABS.length : -1;
+        if (to < 0) return;
+        e.preventDefault();
+        showTab(ACCESS_TABS[to].id, true);
+      });
+      list.append(b);
+    });
+    [list.scrollLeft, list.scrollTop] = place;
+    $("accessTab-" + tab.id).scrollIntoView({ block: "nearest", inline: "nearest" });  // on a phone they are a row
+  }
+
+  function drawNav() {
+    const nav = $("accessNav");
+    if (!$("accessFind")) {
+      const find = el("div", "access-find");
+      const input = el("input");
+      input.id = "accessFind";
+      input.type = "text";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.placeholder = "Find a setting";
+      input.setAttribute("aria-label", "Find a setting");
+      input.addEventListener("input", () => { view.find = input.value; drawNavList(); });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          nav.querySelector(".access-hit")?.click();
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          nav.querySelector('.access-hit, .access-tab[tabindex="0"]')?.focus();
+        } else if (e.key === "Escape" && input.value) {  // the first Escape empties the box; the next closes the window
+          e.preventDefault();
+          view.find = input.value = "";
+          drawNavList();
+        }
+      });
+      find.append(icon("search", 15), input);
+      const list = el("div", "access-tabs");
+      list.id = "accessTabs";
+      // in what the find box found, the arrow keys move from one line to the next
+      list.addEventListener("keydown", (e) => {
+        if (!e.target.classList.contains("access-hit") || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+        e.preventDefault();
+        const next = e.key === "ArrowDown" ? e.target.nextElementSibling : e.target.previousElementSibling;
+        (next || input).focus();
+      });
+      nav.replaceChildren(find, list);
+    }
+    if ($("accessFind").value !== view.find) $("accessFind").value = view.find;
+    drawNavList();
+  }
+
+  // What can take the focus back after the window is drawn again.
+  function focusKey(node) {
+    if (!node || node === els.dialog || !els.dialog.contains(node)) return "";
+    if (node.id) return "#" + CSS.escape(node.id);
+    if (node.dataset.k) return '[data-k="' + CSS.escape(node.dataset.k) + '"]';
+    const label = node.getAttribute("aria-label");
+    return label ? '[aria-label="' + CSS.escape(label) + '"]' : "";
+  }
+
+  function renderAccess() {
+    if (!els.dialog.open) return;  // it is drawn when it opens (openAccess)
+    const s = state.settings, tab = currentTab();
+    const active = document.activeElement;
+    const inside = active !== els.dialog && els.dialog.contains(active), had = focusKey(active);
+    const old = $("accessPanel"), same = view.lastTab === tab.id;
+    const scroll = old && same ? old.scrollTop : 0;
+    const count = ACCESS.filter((a) => s.access[a.key]).length;
+    els.accessLead.textContent = count ? count + " of " + ACCESS.length + " kinds on" : "Everything is off";
+    drawNav();
+
+    const panel = el("div", "access-panel" + (same ? "" : " enter"));  // it arrives softly, a redraw does not
+    panel.id = "accessPanel";
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-label", tab.name);
+    view.top = null;
+    PANELS[tab.id](panel, s);
+    const where = $("accessWhere"), top = view.top;
+    where.textContent = top ? top.title : tab.name;
+    while (where.nextSibling) where.nextSibling.remove();
+    where.parentElement.classList.toggle("solo", !!top);
+    if (top) where.parentElement.append(...top.ends);
+    panel.classList.toggle("solo", !!top);
+    if (tab.keys) {
+      const used = usedLine(tab.id);
+      if (used) panel.append(used);
+    }
+    els.accessList.replaceChildren(panel);
+    panel.scrollTop = scroll;
+    view.lastTab = tab.id;
     if (s.remote) accessNote("You are on your phone. What the assistant may do can only be changed at the PC.");
-    else els.accessList.append(phoneRow(s));
+    if (inside && !els.dialog.contains(document.activeElement)) {
+      // the control that had the focus was drawn again: give it back, or keep the focus in the window
+      ((had && els.dialog.querySelector(had)) || $("accessTab-" + tab.id) || $("accessClose")).focus();
+    }
     refreshLibrary();
     refreshCloud();
+    refreshGmail();
+    refreshFacts();
+  }
+
+  // ---- spec 019: Gmail, read only. The owner signs in at Google in their own browser tab.
+  function gmailBox() {
+    const [box, list] = group("Your Google account");
+    const wrap = el("div", "ac-status");
+    const line = el("p", "library-status", "Checking Gmail");
+    line.id = "gmailStatus";
+    line.setAttribute("role", "status");
+    const actions = el("div", "library-actions");
+    actions.id = "gmailActions";
+    wrap.append(line, actions);
+    list.replaceWith(wrap);
+    return box;
+  }
+
+  let gmailTimer = 0;
+  async function refreshGmail() {
+    clearTimeout(gmailTimer);
+    const line = $("gmailStatus"), actions = $("gmailActions");
+    if (!line || !actions || !els.dialog.open) return;
+    let st = null;
+    try { st = await api("/api/gmail/status"); } catch { /* shown below */ }
+    if (!$("gmailStatus")) return;  // the window was redrawn meanwhile
+    actions.replaceChildren();
+    const button = (text, cls, run) => {
+      const b = el("button", cls, text);
+      b.type = "button";
+      b.addEventListener("click", run);
+      actions.append(b);
+      return b;
+    };
+    if (!st) { line.textContent = "The app did not answer. Close this window and open it again."; return; }
+    if (st.connected) {
+      line.textContent = "Connected, read only" + (st.email ? ": " + st.email : "") + ".";
+      if (!state.settings.remote) button("Disconnect", "ghost", async () => {
+        await api("/api/gmail/disconnect", { method: "POST", body: {} });
+        refreshGmail();
+      });
+      return;
+    }
+    if (state.settings.remote) { line.textContent = "Gmail is not connected. That is done at the PC."; return; }
+    if (!st.client) {
+      line.textContent = "One-time setup is still needed: the app registration file from Google is not here yet. It goes in: " + st.client_file;
+      button("Check again", "btn small", refreshGmail);
+      return;
+    }
+    line.textContent = st.waiting ? "Waiting for you to finish the sign-in in the Google tab."
+      : st.error ? "Not connected: " + st.error : "Not connected yet. Sign in with your own Google account.";
+    button(st.waiting ? "Open the sign-in again" : "Connect Gmail", "btn small", async () => {
+      const tab = window.open("about:blank", "_blank");  // opened in the click itself, so it is not blocked
+      let res = null;
+      try { res = await api("/api/gmail/connect", { method: "POST", body: {} }); } catch { /* shown below */ }
+      if (res && typeof res.url === "string" && res.url.startsWith("https://accounts.google.com/")) {
+        if (tab) { tab.opener = null; tab.location.href = res.url; } else window.open(res.url, "_blank", "noopener");
+      } else {
+        if (tab) tab.close();
+        accessNote((res && res.error) || "The sign-in could not be started.", true);
+      }
+      refreshGmail();
+    });
+    if (st.waiting) gmailTimer = setTimeout(refreshGmail, 2000);
   }
 
   // The cloud model: a large model on Ollama's servers, paid per answer, for chats without the owner's files.
   function cloudRow(s) {
-    const name = (s.model_roles || {}).cloud || "";
+    const name = cloudName(s);
     if (!name) return null;
     const on = s.cloud_on !== false;
-    const row = el("section", "access-row");
-    const head = el("label", "access-head");
-    const [words, more] = wordsFor("Use a cloud model", "Adds Cloud to the model list for hard questions. Paid per answer.",
-      "A chat you give to Cloud is answered on Ollama's servers, and each answer is paid from your Ollama credits, usually a few US cents. A chat that has read your files or documents, holds an attachment or a picture, or ran a command is never sent there. New chats start on this PC as before.");
-    const sw = makeSwitch(on, "Use a cloud model", (value) => changeSettings({ cloud_on: value }).then(refreshStatus));
-    head.append(words, sw);
-    row.append(head);
-    if (more) row.append(more);
-    if (s.remote) { row.classList.add("view-only"); sw.disabled = true; }
-    if (!on) return row;
-    const extra = el("div", "access-extra");
+    const b = block({
+      icon: "cloud", title: "Use a cloud model", on, find: "cloud",
+      short: "Adds Cloud to the model list for hard questions. Paid per answer.",
+      sw: makeSwitch(on, "Use a cloud model", (value) => changeSettings({ cloud_on: value }).then(refreshStatus)),
+      facts: [["out", "A chat you give to Cloud is answered on Ollama's servers."],
+        ["care", "Each answer is paid from your Ollama credits, usually a few US cents."],
+        ["limit", "A chat that has read your files or documents, holds an attachment or a picture, or ran a command is never sent there."],
+        ["does", "New chats start on this PC as before."]],
+    });
+    if (!on) return b;
+    const [box, list] = group("Your Ollama account", { sub: "Cloud model: " + name });
+    const wrap = el("div", "ac-status");
     const line = el("p", "library-status", "Checking the sign-in");
     line.id = "cloudStatus";
     line.setAttribute("role", "status");
     const actions = el("div", "library-actions cloud-actions");
     actions.id = "cloudActions";
-    extra.append(el("p", null, "Cloud model: " + name), line, actions);
-    row.append(extra);
-    return row;
+    wrap.append(line, actions);
+    list.replaceWith(wrap);
+    b.append(box);
+    return b;
   }
 
   // Asks the app whether this PC is signed in to Ollama right now, and shows the way to sign in if not.
@@ -1029,33 +2120,70 @@
   // Shown only at the PC: reaching the app from the owner's phone through their private Tailscale network.
   function phoneRow(s) {
     const phone = s.phone || {};
-    const row = el("section", "access-row");
-    const head = el("label", "access-head");
-    const [words, more] = wordsFor("Use from my phone", "Open this app on your iPhone. This PC must be on.",
-      "It goes through your private Tailscale network. Only your own Tailscale sign-in is accepted, and the app is never on the public internet.");
-    head.append(words, makeSwitch(phone.on, "Use from my phone", (on) => changeSettings({ phone: { on } })));
-    row.append(head);
-    if (more) row.append(more);
-    if (!phone.on) return row;
-    const extra = el("div", "access-extra");
+    const b = block({
+      icon: "phone", title: "Use from my phone", on: !!phone.on, find: "phone",
+      short: "Open this app on your iPhone. This PC must be on.",
+      sw: makeSwitch(phone.on, "Use from my phone", (on) => changeSettings({ phone: { on } })),
+      facts: [["out", "It goes through your private Tailscale network."],
+        ["limit", "Only your own Tailscale sign-in is accepted, and the app is never on the public internet."]],
+    });
+    if (!phone.on) { view.qr = null; return b; }
+    const [box, list] = group("Address to open on the phone");
     if (phone.host) {
-      const line = el("div", "folder");
-      const copy = el("button", "ghost", "Copy");
-      copy.type = "button";
-      copy.addEventListener("click", () => copyText("https://" + phone.host, copy));
-      line.append(el("span", "address", "https://" + phone.host), copy);
-      extra.append(el("p", null, "Address to open on the phone:"), line);
+      const address = "https://" + phone.host;
+      list.append(row({
+        icon: "globe", name: address, cls: "ac-address",
+        actions: [ghostBtn("Copy", (btn) => copyHere(address, btn), "copy", "copy-address"),
+          ghostBtn(view.qr ? "Hide QR code" : "Show QR code", toggleQr, "qr", "qr")],
+      }));
+      if (view.qr) list.append(qrBox(view.qr));
     } else {
-      extra.append(el("p", null, "Not set up on this PC yet."));
+      list.append(emptyRow("Not set up on this PC yet."));
     }
-    const sub = el("label", "access-head");
-    const subWords = el("span", "access-words");
-    subWords.append(el("b", null, "Allow commands from my phone"), el("span", null,
+    const [more, rows] = group("Commands on the phone", { find: "phonecommands" });
+    const line = el("label", "ac-row");
+    const words = el("span", "ac-row-words");
+    words.append(el("b", null, "Allow commands from my phone"), el("span", null,
       "Off: the assistant cannot run commands in chats on the phone. On: each command still needs a tap on its card there."));
-    sub.append(subWords, makeSwitch(phone.commands, "Allow commands from my phone", (commands) => changeSettings({ phone: { commands } })));
-    extra.append(sub);
-    row.append(extra);
-    return row;
+    line.append(icon("terminal", 16), words,
+      makeSwitch(phone.commands, "Allow commands from my phone", (commands) => changeSettings({ phone: { commands } })));
+    rows.append(line);
+    b.append(box, more);
+    return b;
+  }
+
+  // The phone's address as a QR code, to scan with the phone's camera. The app draws it (access_center.py);
+  // nothing is asked from the internet for it.
+  function toggleQr(btn) {
+    if (view.qr) { view.qr = null; renderAccess(); return null; }
+    return once(btn, async () => {
+      let got = null;
+      try { got = await api("/api/access/phone-code"); } catch { /* said below */ }
+      if (got && Array.isArray(got.rows) && got.rows.length) view.qr = got;
+      else accessNote("The QR code could not be made. Copy the address instead.", true);
+      renderAccess();
+      els.accessList.querySelector(".ac-qr")?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  function qrBox(code) {
+    const edge = 4, size = code.rows.length + edge * 2;  // a code needs four quiet squares around it
+    const svg = document.createElementNS(SVG_NS, "svg");
+    for (const [k, v] of Object.entries({ viewBox: "0 0 " + size + " " + size, role: "img",
+      "aria-label": "QR code for " + code.text, "shape-rendering": "crispEdges" })) svg.setAttribute(k, v);
+    const ground = document.createElementNS(SVG_NS, "rect");
+    for (const [k, v] of Object.entries({ width: size, height: size, fill: "#fff" })) ground.setAttribute(k, v);
+    let d = "";
+    code.rows.forEach((line, y) => {
+      for (let x = 0; x < line.length; x++) if (line[x] === "1") d += "M" + (x + edge) + " " + (y + edge) + "h1v1h-1z";
+    });
+    const dark = document.createElementNS(SVG_NS, "path");
+    dark.setAttribute("d", d);
+    dark.setAttribute("fill", "#000");
+    svg.append(ground, dark);
+    const box = el("div", "ac-qr");
+    box.append(svg, el("p", null, "Point the phone's camera at the code. It opens the address above."));
+    return box;
   }
 
   // ---- the document library inside the Access window
@@ -1063,26 +2191,50 @@
 
   // The skills the assistant may open: a tick list, saved as it is changed.
   function skillsBox(s) {
-    const extra = el("div", "access-extra");
     const list = s.skill_list || [];
+    const notes = new Set((s.extra_skills || []).map((x) => x.name));
+    // All on, All off: one save, and a way back to the ticks as they were.
+    const setAll = async (on) => {
+      const before = list.filter((x) => x.on).map((x) => x.name);
+      if (before.length === (on ? list.length : 0)) return;
+      await changeSettings({ skills: on ? list.map((x) => x.name) : [] });
+      const now = (state.settings.skill_list || []).filter((x) => x.on).length;
+      if (now === (on ? list.length : 0)) {
+        snack(on ? "All skills are on." : "All skills are off.", "Undo", () => changeSettings({ skills: before }));
+      }
+    };
+    const [box, rows] = group("Skills it may open", {
+      find: "skilllist", sub: list.length ? list.filter((x) => x.on).length + " of " + list.length + " on" : "",
+      actions: s.remote || !list.length ? []
+        : [ghostBtn("All on", () => setAll(true)), ghostBtn("All off", () => setAll(false))],
+    });
     if (!list.length) {
-      extra.append(el("p", null, "No skills were found on this PC."));
-      return extra;
+      rows.append(emptyRow("No skills were found on this PC."));
+      return box;
     }
-    // Spec 015: the list folds behind one line; each skill shows a readable title (its file name on hover).
-    const more = el("details", "access-more skill-more");
-    more.append(el("summary", null, list.filter((x) => x.on).length + " of " + list.length + " skills are on · Manage"));
-    const box = el("div", "skill-list");
+    const find = el("div", "ac-filter");
+    const input = el("input");
+    input.id = "skillFind";
+    input.type = "text";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = "Filter skills";
+    input.setAttribute("aria-label", "Filter skills");
+    input.value = view.skillFind;
+    find.append(icon("search", 15), input);
+    const lines = [];
+    // Spec 015: each skill shows a readable title (its file name on hover).
     for (const skill of list) {
-      const line = el("label", "skill");
+      const line = el("label", "ac-row skill");
       const tick = el("input");
       tick.type = "checkbox";
+      tick.dataset.k = "skill:" + skill.name;
       tick.checked = !!skill.on;
       tick.disabled = !!s.remote;
       tick.addEventListener("change", () => {
         changeSettings({ skills: list.filter((x) => (x.name === skill.name ? tick.checked : x.on)).map((x) => x.name) });
       });
-      const words = el("span", "skill-words");
+      const words = el("span", "ac-row-words");
       const title = skill.name.replace(/[-_]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
       const name = el("b", null, title);
       name.title = skill.name;
@@ -1090,46 +2242,51 @@
       about.title = skill.description || "";  // shown in full on hover; two lines in the list
       words.append(name, about);
       line.append(tick, words);
-      box.append(line);
+      if (notes.has(skill.name)) line.append(pill("Your notes"));  // a file of the owner's, offered as a skill
+      rows.append(line);
+      lines.push([line, (title + " " + skill.name + " " + (skill.description || "")).toLowerCase()]);
     }
-    more.append(box);
-    extra.append(more);
-    return extra;
+    const none = emptyRow("No skill by that name.");
+    rows.append(none);
+    const filter = () => {
+      const words = view.skillFind.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const [line, hay] of lines) {
+        line.hidden = !words.every((w) => hay.includes(w));
+        if (!line.hidden) shown++;
+      }
+      none.hidden = shown > 0;
+    };
+    input.addEventListener("input", () => { view.skillFind = input.value; filter(); });
+    filter();
+    rows.before(find);
+    return box;
   }
 
   function libraryBox(s) {
-    const extra = el("div", "access-extra");
-    const box = el("div", "folders");
-    for (const path of s.doc_folders || []) {
-      const line = el("div", "folder");
-      const remove = el("button", "ghost", "Remove");
-      remove.type = "button";
-      remove.addEventListener("click", () => changeSettings({ remove_doc_folder: path }));
-      line.append(icon("folder", 15), el("span", null, path), remove);
-      box.append(line);
-    }
-    if ((s.doc_folders || []).length) extra.append(box);
-    else extra.append(el("p", null, "No folder yet. Add the folders that hold your documents."));
-    const actions = el("div", "library-actions");
-    const add = el("button", "btn small", "Add folder");
-    add.type = "button";
-    add.addEventListener("click", () => pickFolder("documents", add));
-    const update = el("button", "btn small", "Update now");
-    update.type = "button";
-    update.addEventListener("click", async () => {
-      update.disabled = true;
+    const folders = s.doc_folders || [];
+    const update = smallBtn("Update now", (b) => once(b, async () => {
       try { await api("/api/documents/update", { method: "POST", body: {} }); } catch (e) { accessNote(e.message, true); }
-      refreshLibrary();
+      await refreshLibrary();
+    }));
+    const [box, list] = group("Folders in the library", {
+      find: "library", count: folders.length,
+      actions: s.remote ? [] : [smallBtn("Add folder", (b) => pickFolder("documents", b)), update],
     });
-    actions.append(add, update);
+    for (const path of folders) {
+      list.append(folderRow(path, { acts: [["Remove", (p) => changeSettings({ remove_doc_folder: p }), true]] }));
+    }
+    if (!folders.length) list.append(emptyRow("No folder yet. Add the folders that hold your documents."));
+    const wrap = el("div", "ac-status");
     const line = el("p", "library-status", "Checking your library");
     line.id = "libraryStatus";
     line.setAttribute("role", "status");
     const skipped = el("details", "library-skipped");
     skipped.id = "librarySkipped";
     skipped.hidden = true;
-    extra.append(actions, line, skipped);
-    return extra;
+    wrap.append(line, skipped);
+    box.append(wrap);
+    return box;
   }
 
   // Shows what the library holds; keeps looking while it is being built.
@@ -1165,8 +2322,17 @@
     closeSide();
     accessNote("");
     await loadSettings();
-    if (!els.dialog.open) els.dialog.showModal();
+    if (!els.dialog.open) {
+      // it opens on the Overview, with the find box empty; the sections are one click away
+      state.accessTab = view.lastTab = "overview";
+      view.find = "";
+      view.qr = null;
+      els.accessList.replaceChildren();
+      els.dialog.showModal();
+    }
     renderAccess();
+    $("accessTab-" + currentTab().id)?.focus();
+    loadActivity();
   }
 
   // ------------------------------------------------------------ chat list
@@ -1392,9 +2558,12 @@
       }
       case "write_file": return "Saving " + baseName(a.path);
       case "edit_file": return "Changing " + baseName(a.path);
+      case "pc_info": return "Reading this PC's details";
       case "run_command": return "Wants to run a command";
       case "download_file": return "Wants to download " + (a.name || baseName(String(a.url || "").split("?")[0]) || "a file");
       case "search_documents": return 'Searching your documents: "' + (a.query || "") + '"';
+      case "search_mail": return a.query ? 'Searching your mail: "' + a.query + '"' : "Looking at your newest mail";
+      case "read_mail": return "Reading a mail";
       case "ask_user": return "Has a question for you";
       case "use_skill": return "Opening the skill " + (a.name || "");
       case "read_skill_file": return "Reading " + baseName(a.path) + " of the skill " + (a.name || "");
@@ -1473,6 +2642,9 @@
           if (what) body.append(el("div", "step-cap", String(what)));
         }
         body.append(el("div", "step-cap", m.ok === false ? "What happened" : "Result"), preBlock(clip(m.content || "", 4000)));
+        if (m.trimmed) {  // spec 021: said here, so the owner knows why the model may take the step again
+          body.append(el("div", "step-cap", "To make room in this long chat, the model now keeps only the first lines of this result."));
+        }
       },
     };
   }
@@ -1492,6 +2664,8 @@
     find_files: ["searched for files once", "searched for files # times"],
     web_search: ["searched the web once", "searched the web # times"], open_page: ["opened 1 page", "opened # pages"],
     search_documents: ["searched your documents once", "searched your documents # times"],
+    search_mail: ["searched your mail once", "searched your mail # times"], read_mail: ["read 1 mail", "read # mails"],
+    pc_info: ["read this PC's details", "read this PC's details # times"],
     run_command: ["ran 1 command", "ran # commands"], write_file: ["saved 1 file", "saved # files"],
     edit_file: ["changed a file once", "changed files # times"],
     download_file: ["downloaded 1 file", "downloaded # files"], use_skill: ["opened 1 skill", "opened # skills"],
@@ -1755,8 +2929,9 @@
       }
       // Spec 016: `auto` means this kind of step is allowed for the chat's project, so no card is shown.
       const auto = res.auto === true, where = res.project ? baseName(res.project) : "";
+      const allowedBy = chatAllowed(chat) ? "Allowed in this chat" : "Allowed for " + where;  // spec 018, else 016
       const byProject = (r) => {  // the history says it ran because of the project, not a click
-        if (auto && r && typeof r.label === "string") r.label = r.label.replace(/^You allowed/, "Allowed for " + where);
+        if (auto && r && typeof r.label === "string") r.label = r.label.replace(/^You allowed/, allowedBy);
         return r;
       };
       const granted = (answer) => { if (answer === "project") loadSettings(); };  // Access and the chip show it
@@ -1821,7 +2996,7 @@
         // The history keeps who decided, and what the command was for.
         const purpose = res.purpose || (call.arguments && call.arguments.purpose) || "";
         if (allow && res.label) {
-          const who = auto ? "Allowed for " + where : "You allowed";
+          const who = auto ? allowedBy : "You allowed";
           res.label = purpose ? who + ": " + purpose.replace(/\.$/, "") + (res.ok ? "" : " (it reported an error)")
             : who + " · " + res.label;
         } else if (!allow && purpose) {
@@ -1847,6 +3022,8 @@
 
   // Draws the open chat. Returns the step rows that have no result yet (the last message's tool calls).
   function renderThread(opts = {}) {
+    renderMeter();
+    renderMode();
     const chat = state.chat;
     const top = els.thread.scrollTop, stick = nearEnd();
     let pending = [];
@@ -1897,6 +3074,11 @@
       return "Ollama is not running. It is being started now. Try again in a few seconds.";
     }
     if (e instanceof TypeError) return unreachableText();
+    if (e.code === "too_long") {
+      return e.alone
+        ? "Your last message is larger than this model's whole memory. Send it in smaller parts, or pick a model with more room."
+        : "This chat no longer fits in this model's memory, even after room was made. Start a new chat, or pick a model with more room.";
+    }
     if (e.status === 409) return e.message;  // the app kept this chat on this PC, and says why
     return "The model could not answer: " + e.message;
   }
@@ -1913,7 +3095,11 @@
 
   // A saved message in the form the server passes to the model. Attached documents travel inside the text.
   function wire(m) {
-    if (m.role === "tool") return { role: "tool", tool_name: m.tool_name, content: m.content, ok: m.ok !== false, allowed: m.allowed === true };
+    if (m.role === "tool") {
+      const out = { role: "tool", tool_name: m.tool_name, content: m.content, ok: m.ok !== false, allowed: m.allowed === true };
+      if (m.trimmed === true) out.trimmed = true;  // spec 021: the server gives the model only its first lines
+      return out;
+    }
     if (m.role === "assistant") {
       return m.tool_calls && m.tool_calls.length
         ? { role: "assistant", content: m.content, tool_calls: m.tool_calls }
@@ -1924,6 +3110,7 @@
       content += "\n\n[Attached document: " + f.name + (f.cut ? " (only its first part)" : "") + "]\n" + f.text + "\n[End of " + f.name + "]";
     }
     const out = { role: "user", content };
+    if (m.at) out.at = m.at;  // when it was sent: the server puts the time before it for the model (spec 021)
     if (m.images && m.images.length) out.images = m.images;
     if (m.files && m.files.length) out.attached = true;  // tells the server this chat holds the owner's files
     return out;
@@ -1931,7 +3118,7 @@
 
   // One request to the model, written into `msg` as it arrives. tools: false | true | "finish".
   async function streamReply(chat, msg, view, signal, tools) {
-    const out = { failed: null, aborted: false, used: 0 };
+    const out = { failed: null, aborted: false, used: 0, reply: 0, fixed: 0, cut: false };
     let queued = false;
     const paint = () => { queued = false; const stick = nearEnd(); view.render(); if (stick) scrollToEnd(); };
     const queue = () => { if (!queued) { queued = true; requestAnimationFrame(paint); } };
@@ -1948,12 +3135,17 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
       });
       if (!res.ok) {
-        let message = "error " + res.status;
-        try { message = (await res.json()).error || message; } catch { /* not JSON */ }
+        let message = "error " + res.status, code = "", told = {};
+        try { told = (await res.json()) || {}; message = told.error || message; code = told.code || ""; } catch { /* not JSON */ }
         const err = new Error(message);
         err.status = res.status;
+        err.code = code;  // "too_long": the chat did not fit in the model's room
+        // With that: the engine's own count of the request and its room when it said them (0 if not), and
+        // the app's own part of the request.
+        for (const key of ["tokens", "room", "fixed"]) err[key] = Number.isInteger(told[key]) && told[key] > 0 ? told[key] : 0;
         throw err;
       }
+      out.fixed = parseInt(res.headers.get("X-Fixed-Tokens"), 10) || 0;  // the app's own part of this request
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -1968,7 +3160,17 @@
           if (!line) continue;
           let part;
           try { part = JSON.parse(line); } catch { continue; }
-          if (part.error) throw new Error(part.error);
+          if (part.error) {
+            const err = new Error(part.error);
+            const said = String(part.error);  // Ollama's own words; the server reads the same two (too_long)
+            if (said.includes("longer than the context") || said.includes("exceeds the available context size")) {
+              err.code = "too_long";
+              const size = /request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/.exec(said);
+              err.tokens = size ? parseInt(size[1], 10) : 0;
+              err.room = size ? parseInt(size[2], 10) : 0;
+            }
+            throw err;
+          }
           const m = part.message || {};
           if (m.thinking) msg.thinking = (msg.thinking || "") + m.thinking;
           if (m.content) { msg.content += m.content; speaker.feed(msg.content, false); }
@@ -1979,7 +3181,11 @@
             if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
             (msg.tool_calls = msg.tool_calls || []).push({ name: c.function.name, arguments: args });
           }
-          if (part.done) out.used = (part.prompt_eval_count || 0) + (part.eval_count || 0);
+          if (part.done) {
+            out.used = (part.prompt_eval_count || 0) + (part.eval_count || 0);
+            out.reply = part.eval_count || 0;         // thinking and answer together
+            out.cut = part.done_reason === "length";  // the reply reached the end of the model's room
+          }
           queue();
         }
       }
@@ -2015,7 +3221,15 @@
       showNotice("Cloud is answering this chat: what you write in it is sent to Ollama's servers. Your files, documents and commands stay closed to it.");
     }
     const tools = anyAccess();
-    let failed = null, used = 0, answered = false, retried = 0;
+    let room = roomFor(model);
+    if (settling.has(chat)) {
+      // Room is still being made after the last reply (its older part is being summarised): wait for that,
+      // or the same part would be summarised twice.
+      setPhase("summarising");
+      await settling.get(chat);
+      setPhase("replying");
+    }
+    let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false;
     const done = new Set();  // steps already taken in this reply (name + arguments)
 
     for (let round = 0; ; round++) {
@@ -2023,6 +3237,12 @@
       // The first round shows the new message; later rounds (after tool steps) keep the owner's place if they
       // scrolled up to read (bug thinking-autoscroll).
       renderThread(round > 0 ? { keepScroll: true } : {});
+      // Spec 021: the request has to fit in the model's room, or the engine refuses it. If the chat is still
+      // too large after room was made, this is the last round: no more steps, an answer with what there is.
+      const full = await makeRoom(chat, model, room, ctrl.signal);
+      if (ctrl.signal.aborted) break;
+      // On the last round ("finish") tools are not offered; a step the model asks for anyway is not run.
+      const mode = !tools ? false : round < MAX_ROUNDS && !full ? true : "finish";
       const msg = { role: "assistant", content: "", model };
       const view = botView(msg, {
         live: true,
@@ -2034,14 +3254,56 @@
       els.messages.append(view.node);
       if (round === 0 || nearEnd()) scrollToEnd();
       speaker.begin();
-      const r = await streamReply(chat, msg, view, ctrl.signal, !tools ? false : round < MAX_ROUNDS ? true : "finish");
+      const r = await streamReply(chat, msg, view, ctrl.signal, mode);
       if (r.aborted) speaker.stop(); else speaker.feed(msg.content, true);  // read the last sentence too
-      used = r.used || used;
       failed = r.failed;
-      // On the last round ("finish") tools are not offered; a step the model asks for anyway is not run.
-      const mode = !tools ? false : round < MAX_ROUNDS ? true : "finish";
+      if (failed && failed.code === "too_long" && room && squeezed < 2) {
+        // The engine counted more than the app had worked out, and refused. Its count is the true one. For a
+        // whole chat it says the number (a last round goes out without the tool list, so that is added back,
+        // as below); without a number the chat is taken as full. If its room is smaller than the one the app
+        // asked for, that is the room from here on. Room is made at the top of the loop, and the model is
+        // asked again.
+        squeezed++;
+        if (failed.room > 0 && failed.room < room) { realRoom.set(model, failed.room); room = failed.room; }
+        const sent = failed.fixed || r.fixed;
+        const exact = Budget.refused(chat, failed.tokens, room, fixedCost(chat),
+          mode === "finish" && sent && chat.fixed > sent ? chat.fixed - sent : 0);
+        if (exact) workedOut.delete(chat); else workedOut.add(chat);
+        failed = null;
+        round--;
+        continue;
+      }
+      if (failed && failed.code === "too_long") {
+        // Given up. If the owner's last message is larger than the room by itself, the error says that:
+        // a new chat would not help. Worked out from the text, so only the wording depends on it.
+        const asked = chat.messages[chat.messages.length - 1];
+        failed.alone = !!room && !!asked && asked.role === "user" && Budget.messageTokens(asked) + fixedCost(chat) > room;
+      }
       const calls = mode !== "finish" && !r.aborted && !r.failed && msg.tool_calls && msg.tool_calls.length ? msg.tool_calls : null;
-      if (!calls && !msg.content && !r.aborted && !r.failed && retried < 1) {
+      if (r.used) {
+        // What the engine counted: this request and this reply. The reply's thinking is taken off again, since
+        // the next request does not carry it (Budget.kept), unless the reply ran into the end of the room:
+        // then the room counts as full, so that room is made. A last round goes out without the tool list,
+        // so that is added back: the number stands for the next ordinary request.
+        chat.used = (r.cut ? r.used : Budget.kept(r.used, r.reply, msg.thinking))
+          + (mode === "finish" && r.fixed && chat.fixed > r.fixed ? chat.fixed - r.fixed : 0);
+        workedOut.delete(chat);
+        chat.counted = chat.messages.length + (calls || msg.content ? 1 : 0);  // the reply is added to the chat below
+        if (r.fixed && mode !== "finish") chat.fixed = r.fixed;
+        if (state.chat === chat) renderMeter();
+      }
+      cut = r.cut;
+      const silent = !calls && !msg.content && !r.aborted && !r.failed;
+      if (silent && r.cut && room && !recut) {
+        // The room was full before the model had written a word of its answer: it was still thinking
+        // (measured 11 Dec 2026: the engine stops exactly at the end of the room, also in the middle of
+        // thinking). Asking again as it is would end the same way. The engine's count above says the room is
+        // full, so room is made at the top of the loop, and the model is asked once more.
+        recut = true;
+        round--;
+        continue;
+      }
+      if (silent && !r.cut && retried < 1) {
         retried++;  // the model said nothing at all: ask it once more
         round--;
         continue;
@@ -2082,53 +3344,135 @@
     chat.updated = Date.now();
     setBusy(false);
     await saveChat(chat);
+    const error = failed && !answered ? friendlyError(failed) : "";
     if (state.chat === chat) {
-      renderThread({ keepScroll: true, error: failed && !answered ? friendlyError(failed) : "" });
+      renderThread({ keepScroll: true, error });
       if (failed && answered) toast(friendlyError(failed));
     }
     await refreshStatus();
-    const room = state.loaded[model] || 4096;
-    if (used > room * 0.7 && !(await compactChat(chat, model, room)) && state.chat === chat && !cloud && used > room * 0.8) {
-      showNotice("This chat is getting long, so the model starts to forget its beginning. For a new topic, start a new chat.");
+    const job = settle(chat, model, room, error);
+    settling.set(chat, job);  // a message sent meanwhile waits for it (see the top of generate)
+    const smaller = await job;
+    if (settling.get(chat) === job) settling.delete(chat);
+    if (state.chat !== chat) return;
+    if (cut && answered) {
+      showNotice(smaller ? "The answer stopped early because this chat's memory was full. Room has been made now: ask the model to continue."
+        : "The answer stopped early because this chat's memory is full. Start a new chat to go on.");
+    } else if (cut) {  // the room ran out while the model was still thinking, twice: there is no answer to continue
+      showNotice(smaller ? "This chat's memory was full before the model could answer. Room has been made now: press Try again."
+        : "This chat's memory is full, so the model could not answer. Start a new chat to go on.");
+    } else if (!smaller && !cloud && !(failed && failed.alone) && Budget.estimate(chat, fixedCost(chat)) > room * 0.8) {
+      // (not when the last message alone is larger than the room: the error line says that, and there is no
+      // older part to summarise)
+      showNotice("This chat is long, and its older part could not be summarised. For a new topic, start a new chat.");
     }
   }
 
-  // ---- long chats (spec 012): the older part is summarised so the model keeps it in mind
+  // ---- long chats (spec 012, 021): the chat is kept inside the model's room. The counting is in budget.js.
 
   // Where the messages the model sees start: after the summary, if the chat has a usable one.
-  function summaryStart(chat) {
-    const s = chat.summary;
-    return s && typeof s.text === "string" && s.text && Number.isInteger(s.upto) && s.upto > 0 && s.upto < chat.messages.length
-      ? s.upto : 0;
+  function summaryStart(chat) { return Budget.summaryStart(chat); }
+
+  // The room a model gets for a chat: what the app asks Ollama for (the server says it for every model).
+  function roomFor(model) {
+    const info = modelInfo(model);
+    const asked = (info && info.ctx) || state.loaded[model] || 0;
+    const real = realRoom.get(model);  // the engine's own word, when it refused a chat with a smaller room
+    return real && real < asked ? real : asked;
   }
 
-  const roughTokens = (m) => Math.ceil(String(m.content || "").length / 3.5) + 12
-    + (m.images ? m.images.length * 800 : 0)
-    + (m.files || []).reduce((n, f) => n + Math.ceil(String(f.text || "").length / 3.5), 0);
+  // The app's own part of every request (its instructions and tool list), in tokens. The server says it with
+  // each reply; until the first one, a number measured on 10 Dec 2026 with every access on.
+  function fixedCost(chat) {
+    return Number.isInteger(chat.fixed) && chat.fixed > 0 ? chat.fixed : anyAccess() ? 4300 : 200;
+  }
+
+  // Results of earlier steps leave the model's memory until `need` tokens are free. The chat keeps showing
+  // them; the model keeps their first lines and can take a step again. Returns how many left.
+  function takeOut(chat, need, fresh, error) {
+    const n = Budget.trim(chat, need, fresh);
+    if (!n) return 0;
+    workedOut.add(chat);
+    saveChat(chat);
+    if (state.chat === chat) {
+      // Drawn again, so that those steps say what happened to them (stepRow) and the memory bar follows. No
+      // reply is being drawn at this point. `error`: the line that says why the last reply failed stays.
+      renderThread({ keepScroll: true, error: error || "" });
+      toast("To make room, the model now keeps only the first lines of "
+        + (n === 1 ? "one earlier step result." : n + " earlier step results."));
+    }
+    return n;
+  }
+
+  // Before a request: makes it fit in the model's room. Results of earlier steps go first, then the older part
+  // is summarised, then every result but the newest goes. True if the chat is still too large.
+  async function makeRoom(chat, model, room, signal) {
+    if (!room) return false;
+    const base = fixedCost(chat);
+    const over = () => Budget.estimate(chat, base) > room * Budget.BEFORE_SEND;
+    if (!over()) return false;
+    takeOut(chat, Budget.estimate(chat, base) - room * Budget.TRIM_TO);
+    if (over()) await compactChat(chat, model, room, signal);
+    if (over()) takeOut(chat, Budget.estimate(chat, base) - room * Budget.TRIM_TO, 1);
+    return over();
+  }
+
+  // After a reply that left the room more than 70% full: the same, so the next message has room. True if the
+  // chat is under that line again (or was).
+  async function settle(chat, model, room, error) {
+    if (!room) return true;
+    const base = fixedCost(chat);
+    const over = () => Budget.estimate(chat, base) > room * Budget.AFTER_REPLY;
+    if (!over()) return true;
+    takeOut(chat, Budget.estimate(chat, base) - room * Budget.TRIM_TO, undefined, error);
+    if (over()) await compactChat(chat, model, room, undefined, error);
+    return !over();
+  }
+
+  // ---- the memory bar: how full the model's room is for this chat
+  function renderMeter() {
+    const chat = state.chat;
+    const model = chat && (chat.model || currentModel());
+    const info = model && modelInfo(model);
+    const room = model ? roomFor(model) : 0;
+    if (!chat || !chat.messages.length || !room || (info && info.cloud)) { els.ctxMeter.hidden = true; return; }
+    // Exact right after a reply; otherwise the engine's last count plus what was added since, worked out.
+    const measured = Budget.measured(chat) && Budget.counted(chat) === chat.messages.length && !workedOut.has(chat);
+    const used = Budget.estimate(chat, fixedCost(chat));
+    const pct = Math.max(1, Math.min(100, Math.round(used / room * 100)));
+    els.ctxMeter.hidden = false;
+    els.ctxMeter.classList.toggle("warn", pct >= 70 && pct < 90);
+    els.ctxMeter.classList.toggle("full", pct >= 90);
+    els.ctxFill.style.width = pct + "%";
+    els.ctxText.textContent = pct + "%";
+    els.ctxMeter.setAttribute("aria-valuenow", String(pct));
+    els.ctxMeter.setAttribute("aria-valuetext", pct + "% of this chat's memory used");
+    els.ctxMeter.title = "Chat memory: " + (measured ? "" : "about ") + used.toLocaleString() + " of " + room.toLocaleString()
+      + " tokens used (" + pct + "%).\nAt 70% the app makes room: results of earlier steps leave the model's memory first, "
+      + "then the older part is summarised.";
+  }
 
   // Keeps the newest messages that fit in about a third of the room (starting at one the owner wrote) and has
   // a model on this PC summarise everything before them, together with any earlier summary.
-  async function compactChat(chat, model, room) {
+  async function compactChat(chat, model, room, signal, error) {
     const from = summaryStart(chat);
-    let keep = chat.messages.length, size = 0;
-    while (keep > from && size + roughTokens(chat.messages[keep - 1]) < room * 0.35) size += roughTokens(chat.messages[--keep]);
-    while (keep < chat.messages.length && chat.messages[keep].role !== "user") keep++;
-    if (keep >= chat.messages.length) {
-      // the newest exchange alone is big: keep it whole, from the owner's last message
-      keep = chat.messages.map((m) => m.role).lastIndexOf("user");
-    }
-    if (keep <= from) return false;  // nothing old enough to summarise
+    const keep = Budget.pickKeep(chat, room);
+    if (keep < 0) return false;  // nothing old enough to summarise
     const sameChat = () => state.chat === chat;
     if (sameChat()) setPhase("summarising");
     try {
-      const res = await api("/api/compact", { method: "POST", body: {
+      const res = await api("/api/compact", { method: "POST", signal, body: {
         model, summary: from ? chat.summary.text : "", messages: chat.messages.slice(from, keep).map(wire),
       } });
       if (!res.summary) return false;
       chat.summary = { text: res.summary, upto: keep };
+      // the room is emptier now: worked out from the text until the next reply is counted by the engine
+      chat.used = Budget.rough(chat, fixedCost(chat));
+      chat.counted = chat.messages.length;
+      workedOut.add(chat);
       await saveChat(chat);
       if (sameChat()) {
-        renderThread({ keepScroll: true });
+        renderThread({ keepScroll: true, error: error || "" });
         toast("The older part of this chat was summarised, so the model keeps it in mind.");
       }
       return true;
@@ -2177,7 +3521,8 @@
       chat = state.chat = { id: newId(), title: "", model, created: Date.now(), updated: Date.now(), messages: [] };
     }
     chat.model = model;
-    const msg = { role: "user", content: text || (files.length ? "Summarize the attached document." : "What is in this picture?") };
+    const msg = { role: "user", content: text || (files.length ? "Summarize the attached document." : "What is in this picture?"),
+      at: Date.now() };  // the model reads the time of day from it (spec 021)
     if (images.length) msg.images = images;
     if (files.length) msg.files = files;
     chat.messages.push(msg);
@@ -2644,6 +3989,18 @@
   els.scrim.addEventListener("click", closeSide);
   els.accessBtn.addEventListener("click", openAccess);
   els.accessChip.addEventListener("click", openAccess);
+  els.modeBtn.addEventListener("click", () => setModeMenu(els.modeMenu.hidden));
+  document.addEventListener("click", (e) => { if (!els.modeWrap.contains(e.target)) setModeMenu(false); });
+  els.modeWrap.addEventListener("keydown", (e) => {
+    if (els.modeMenu.hidden) return;
+    if (e.key === "Escape") { e.stopPropagation(); setModeMenu(false); els.modeBtn.focus(); }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const items = [...els.modeMenu.querySelectorAll(".model-item")];
+      e.preventDefault();
+      const i = items.indexOf(document.activeElement);
+      items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+    }
+  });
   $("accessClose").addEventListener("click", () => els.dialog.close());
   els.dialog.addEventListener("click", (e) => { if (e.target === els.dialog) els.dialog.close(); });
   document.addEventListener("keydown", (e) => {

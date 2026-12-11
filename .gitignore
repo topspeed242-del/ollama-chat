@@ -1,6 +1,9 @@
 # Private to this PC: never on GitHub
 settings.json
 settings.json.tmp
+google_client.json
+gmail_token.bin
+gmail_token.bin.tmp
 chats/
 backups/
 index/

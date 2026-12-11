@@ -174,6 +174,8 @@ class LongChatTests(Base):
         sent = {}
 
         def fake(path, payload=None, timeout=5.0):
+            if path != "api/chat":
+                return {"models": []}  # the look at what is loaded, before the summary is asked for
             sent.update(payload)
             return {"message": {"content": "- summary"}}
         with mock.patch.object(server, "ollama", fake), mock.patch.object(server, "capabilities", lambda *a: ["thinking"]):

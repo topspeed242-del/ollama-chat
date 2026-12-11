@@ -16,6 +16,7 @@
 <meta name="theme-color" content="#171614" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/access.css">
+<script src="/budget.js" defer></script>
 <script src="/app.js" defer></script>
 </head>
 <body>
@@ -91,7 +92,21 @@
             </label>
             <button class="ghost chip" id="accessChip" type="button" title="What the assistant may do in this chat. Click to change." hidden></button>
           </div>
+          <!-- spec 018: this chat's permission mode, in the row and not in Access (owner's wish, 3 Dec 2026) -->
+          <div class="mode-wrap" id="modeWrap" hidden>
+            <button class="ghost mode-btn" id="modeBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="modeMenu">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>
+              <span class="mode-text" id="modeText">Ask first</span>
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+            </button>
+            <div class="mode-menu" id="modeMenu" role="menu" aria-label="Permissions in this chat" hidden></div>
+          </div>
           <span class="hint">Shift+Enter for a new line</span>
+          <!-- how full the model's memory of this chat is; drawn by renderMeter -->
+          <span class="ctx-meter" id="ctxMeter" role="meter" aria-label="Chat memory used" aria-valuemin="0" aria-valuemax="100" tabindex="0" hidden>
+            <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
+            <span class="ctx-text" id="ctxText"></span>
+          </span>
           <button class="btn primary send" id="sendBtn" type="submit" aria-label="Send" disabled>
             <span class="send-text" id="sendText">Send</span>
             <svg class="send-go" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
@@ -106,18 +121,29 @@
 
 </div>
 
+<!-- spec 020: the sections on the left, the open one on the right; app.js draws both -->
 <dialog class="dialog" id="accessDialog" aria-labelledby="accessTitle">
-  <div class="dialog-head">
-    <h2 id="accessTitle">Access: what the assistant may do</h2>
-    <button class="icon-btn" id="accessClose" type="button" aria-label="Close">
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
-    </button>
+  <div class="access-rail">
+    <div class="access-rail-head">
+      <span class="access-mark">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>
+      </span>
+      <div>
+        <h2 id="accessTitle">Access</h2>
+        <p id="accessLead">What the assistant may do</p>
+      </div>
+    </div>
+    <div class="access-nav" id="accessNav"></div>
   </div>
-  <p class="dialog-lead" id="accessLead">Everything is off until you turn it on. You can change it at any time.</p>
-  <div class="dialog-body">
+  <div class="access-main">
+    <div class="access-top"><h3 id="accessWhere">Overview</h3></div>
     <p class="access-note" id="accessNote" role="status" hidden></p>
     <div id="accessList"></div>
+    <div class="access-snack" id="accessSnack" role="status" hidden></div>
   </div>
+  <button class="icon-btn" id="accessClose" type="button" aria-label="Close">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
 </dialog>
 
 <div class="toast" id="toast" role="status" hidden></div>

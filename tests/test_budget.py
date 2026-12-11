@@ -1,0 +1,39 @@
+"""Runs the page's memory counter tests (tests/budget_test.js for web/budget.js, spec 021) with node.
+
+Run from the app folder:  python -m unittest discover -s tests
+Skipped on a PC without node: the page itself does not need it.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import server  # noqa: E402
+
+
+def node(*args):
+    return subprocess.run([shutil.which("node"), os.path.join(HERE, "budget_test.js"), *args], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=120)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class BudgetTests(unittest.TestCase):
+    def test_the_memory_counter(self):
+        done = node()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(" passed", done.stdout)
+
+    def test_the_page_counts_what_the_server_keeps_of_a_result(self):
+        """The page works out what a result costs once it was taken out; the server decides what is sent."""
+        done = node("constants")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"TRIM_KEEP": server.TRIM_KEEP, "TRIM_NOTE": len(server.TRIM_NOTE)})
+
+
+if __name__ == "__main__":
+    unittest.main()
