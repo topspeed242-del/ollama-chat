@@ -480,12 +480,18 @@ _warm_state = {"model": "", "stop": None}
 _replying = 0  # chat and summary requests running right now
 
 
-def warm_payload(data) -> dict | None:
-    """The request that wakes the model: the chat's next request with the owner's message still empty, which
-    writes one token and is not streamed. None if `data` is not a valid chat."""
+def warm_payload(data, blank: bool = False) -> dict | None:
+    """The request that wakes the model: the chat's next request up to where the owner's new message will
+    start, which writes one token and is not streamed. None if `data` is not a valid chat.
+
+    Nothing follows the chat so far. Some models (Qwen4, Big thinker) can only go back to points the engine
+    saved now and then, the last one just before the end of what it read; an empty message of the owner at the
+    end made the real request start before that point and read up to 2,048 tokens again (measured 11 Dec
+    2026: 9.6 s on Qwen4). `blank`: with an empty message of the owner after all, for a new chat of a model
+    that refuses a chat without one ("no user query found")."""
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
         return None
-    ask = dict(data, messages=data["messages"] + [{"role": "user", "content": ""}])
+    ask = dict(data, messages=data["messages"] + ([{"role": "user", "content": ""}] if blank else []))
     ask["tools"] = data.get("tools") is True
     try:
         payload = chat_payload(ask)
@@ -498,9 +504,9 @@ def warm_payload(data) -> dict | None:
     return payload
 
 
-def _warm_call(payload: dict, stop: threading.Event) -> None:
+def _warm_call(payload: dict, stop: threading.Event) -> bool:
     """Send the wake-up to Ollama and wait for it; given up as soon as `stop` is set (closing the connection
-    makes Ollama stop reading)."""
+    makes Ollama stop reading). True if Ollama answered it."""
     conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=600)
     try:
         conn.request("POST", "/api/chat", json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json"})
@@ -508,7 +514,7 @@ def _warm_call(payload: dict, stop: threading.Event) -> None:
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             if stop.is_set():
-                return
+                return False
             try:
                 res = conn.getresponse()
             except socket.timeout:
@@ -516,11 +522,12 @@ def _warm_call(payload: dict, stop: threading.Event) -> None:
             res.read()
             if res.status != 200:
                 log.info("waking %s: Ollama answered %s", payload["model"], res.status)
-            return
+            return res.status == 200
     except (OSError, http.client.HTTPException) as exc:
         log.info("could not wake %s: %s", payload["model"], exc)
     finally:
         conn.close()
+    return False
 
 
 def warming() -> str:
@@ -573,8 +580,10 @@ def warm(data) -> dict:
     def run():
         try:
             free_other_models(model)
-            if not stop.is_set():
-                _warm_call(payload, stop)
+            if not stop.is_set() and not _warm_call(payload, stop) and not data["messages"] and not stop.is_set():
+                again = warm_payload(data, blank=True)  # a new chat this model refuses without a message
+                if again is not None:
+                    _warm_call(again, stop)
         finally:
             with _warm_lock:
                 if _warm_state["stop"] is stop:

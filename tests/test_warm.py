@@ -100,14 +100,15 @@ class Base(unittest.TestCase):
 
 
 class WarmRequestTests(Base):
-    def test_it_is_the_next_request_with_the_owners_message_still_empty(self):
+    def test_it_is_the_next_request_without_the_owners_message(self):
         data = self.chat()
         payload = server.warm_payload(data)
         ask = dict(data, messages=data["messages"] + [{"role": "user", "content": "what now?"}])
         real = server.chat_payload(ask)
-        # Everything before the new message is the same, so the engine keeps what the wake-up read.
-        self.assertEqual(payload["messages"][:-1], real["messages"][:-1])
-        self.assertEqual(payload["messages"][-1], {"role": "user", "content": ""})
+        # Everything before the new message is the same, so the engine keeps what the wake-up read. Nothing
+        # comes after it: an empty message of the owner there made Qwen4 and Big thinker (models that can only
+        # go back to saved points) read up to 2,048 tokens again (measured 11 Dec 2026: 9.6 s on Qwen4).
+        self.assertEqual(payload["messages"], real["messages"][:-1])
         self.assertEqual(payload.get("tools"), real.get("tools"))
         self.assertEqual(payload["options"]["num_ctx"], real["options"]["num_ctx"])
         self.assertIs(payload["truncate"], False)
@@ -117,8 +118,10 @@ class WarmRequestTests(Base):
 
     def test_a_new_chat_is_woken_with_the_instructions_alone(self):
         payload = server.warm_payload({"model": "m", "messages": []})
-        self.assertEqual(payload["messages"][0]["role"], "system")
-        self.assertEqual(payload["messages"][1:], [{"role": "user", "content": ""}])
+        self.assertEqual([m["role"] for m in payload["messages"]], ["system"])
+        # Some models refuse a chat without a message of the user ("no user query found"): then an empty one.
+        blank = server.warm_payload({"model": "m", "messages": []}, blank=True)
+        self.assertEqual(blank["messages"][1:], [{"role": "user", "content": ""}])
 
     def test_nonsense_is_not_sent(self):
         for data in (None, [], {"model": 3}, {"model": "m", "messages": "x"}, {"model": "m", "messages": [{"role": "x"}]}):
@@ -136,6 +139,20 @@ class WarmTests(Base):
         while server.warming() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(server.warming(), "")
+
+    def test_a_new_chat_the_model_refuses_is_woken_again_with_an_empty_message(self):
+        sent = []
+
+        def engine(payload, stop):
+            sent.append([m["role"] for m in payload["messages"]])
+            return len(sent) > 1  # the first one is refused
+
+        with mock.patch.object(server, "_warm_call", engine):
+            server.warm({"model": "m", "messages": []})
+            deadline = time.monotonic() + 2
+            while server.warming() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(sent, [["system"], ["system", "user"]])
 
     def test_the_cloud_model_is_never_woken(self):
         with mock.patch.object(server, "is_cloud", return_value=True):
