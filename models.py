@@ -42,7 +42,14 @@ FOLLOW_UP_WORDS = 25
 #   bonsai 48K: card at 11,670 MiB, 100% GPU, 47 tokens/s, reads 1,350 tokens/s. With 850 MiB more of the card
 #     in use by something else it ran just as fast; it is the tightest of the three.
 # All three found a number at the start, the middle and the end of a 37,000 to 52,000 token text.
-CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152}
+#
+# qwen4-uncensored:35b (30 GB, no role; measured 11 Dec 2026 on Ollama 0.40.21): larger than the card at any
+# room, about 31% of it on the card and the rest on the processor. That split and its speed do not depend on
+# the room: at 64K with 47,300 tokens in it, it read 1,500 tokens/s and wrote 43/s (48 to 52 at 16K), with the
+# card at 11.6 GB and about 6 GB of the PC's 31 GB of memory left free. With 16K the app's own instructions
+# (4,400 tokens for it) took a quarter of the room, so it gets 64K. Its own Modelfile sets the read batch.
+CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152,
+                "qwen4-uncensored:35b": 65536}
 CLOUD_CTX = 128000  # a cloud model's room when Ollama does not say (the page needs one to know when a chat is long)
 
 _THINK = re.compile(

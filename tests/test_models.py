@@ -95,6 +95,9 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(models.context_for(8_300_000_000, "bonsai-2:27b"), 49152)
         self.assertEqual(models.context_for(6_600_000_000, "mimo-v2.6:9b"), 65536)
         self.assertEqual(models.context_for(7_200_000_000, "gemma4:12b-it-qat"), 65536)  # 32768 until 10 Dec 2026
+        # a model larger than the card with a room of its own (measured 11 Dec 2026); another such model gets 16K
+        self.assertEqual(models.context_for(30_000_000_000, "qwen4-uncensored:35b"), 65536)
+        self.assertEqual(models.context_for(30_000_000_000, "some-other:35b"), models.BIG_MODEL_CTX)
 
 
 class ServerModelTests(unittest.TestCase):
