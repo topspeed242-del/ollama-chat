@@ -235,6 +235,13 @@ button.ac-row:focus-visible { outline-offset: -2px; }
   background: var(--surface); font-size: var(--fs-sm);
 }
 .pool-key:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* spec 034: a rule being written or changed */
+.ac-rule-edit { gap: 8px; }
+.rule-field {
+  flex: 1 1 220px; min-width: 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-sm);
+}
+.rule-field:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .library-skipped { flex-basis: 100%; font-size: var(--fs-xs); color: var(--muted); }
 .library-skipped summary { display: inline-flex; align-items: center; gap: 6px; border-radius: 6px; cursor: pointer; list-style: none; }
 .library-skipped summary::-webkit-details-marker { display: none; }

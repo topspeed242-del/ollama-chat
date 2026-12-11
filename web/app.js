@@ -51,6 +51,8 @@
     open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", pc_info: "terminal", search_documents: "search", search_mail: "search", read_mail: "file", ask_user: "ask", update_plan: "steps", use_skill: "file", read_skill_file: "file",
     ask_helper: "spark",  // spec 031: a helper model does a side task
     ask_free_model: "cloud",  // spec 032: one question to a free cloud model
+    calculate: "calc", query_table: "grid",  // spec 033: exact sums, and questions to a spreadsheet
+    save_lesson: "pen", find_examples: "book",  // spec 034: a rule for every chat, and solved examples
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -822,6 +824,7 @@
     out: "M5 12h14M13 6l6 6-6 6",
     chat: "M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4.5 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z",
     alert: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5V13M12 16.5h.01",
+    calc: "M6 3h12a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM8 6.5h8v3.5H8zM8.5 13.5h.01M12 13.5h.01M15.5 13.5h.01M8.5 17h.01M12 17h.01M15.5 17h.01",
   });
 
   // The seven kinds of access. `facts` are what the owner reads before the switch: what it does (does),
@@ -879,6 +882,7 @@
     { id: "privacy", name: "Privacy", icon: "shield", group: "Protection and reach" },
     { id: "phone", name: "Phone and cloud", icon: "phone" },
     { id: "activity", name: "Activity", icon: "clock", group: "What it did" },
+    { id: "learned", name: "What it learned", icon: "pen" },  // spec 034
   ];
 
   // The tiles of the Overview follow the list of sections, not the order of the words on the chip.
@@ -919,6 +923,8 @@
     ["Allow commands from my phone", "phone", "phonecommands", "iphone", "phone"],
     ["Use a cloud model", "phone", "cloud", "ollama sign in paid credits"],
     ["What the assistant did", "activity", "", "history steps log lately"],
+    ["Rules it follows", "learned", "rules", "lessons mistakes corrections remember journal"],
+    ["Solved examples", "learned", "examples", "playbook kept free cloud answers"],
   ];
 
   // What the window shows besides the settings; kept while the app is open, so a redraw loses nothing.
@@ -932,6 +938,9 @@
     qr: null,        // the phone address as a QR code, while it is shown
     lastTab: "",     // the section drawn last, to keep its scroll place
     top: null,       // the name and switch of a section's only part, shown at the top of the window
+    learned: null,   // spec 034: the answer of /api/learned; null until it was read
+    editing: "",     // spec 034: the rule being changed
+    ruleDraft: "",   // spec 034: a new rule being written
   };
 
   const byKey = (key) => ACCESS.find((a) => a.key === key);
@@ -968,14 +977,14 @@
   }
 
   // Which side of "keep my files away from the web" the open chat is on, from its own steps (as the server judges it).
-  const FILE_TOOLS = new Set(["list_folder", "find_files", "read_file", "search_documents", "use_skill", "read_skill_file",
-    "search_mail", "read_mail"]);
+  const FILE_TOOLS = new Set(["list_folder", "find_files", "read_file", "look_at_file", "search_documents", "use_skill",
+    "read_skill_file", "search_mail", "read_mail", "ask_helper", "query_table"]);
   const WEB_TOOLS = new Set(["web_search", "open_page"]);
   function chatSide() {
     let files = false, web = false;
     for (const m of state.chat ? state.chat.messages : []) {
       if (m.role === "tool" && m.ok !== false) {
-        files = files || FILE_TOOLS.has(m.tool_name);
+        files = files || FILE_TOOLS.has(m.tool_name) || (m.tool_name === "find_examples" && m.private === true);
         web = web || (WEB_TOOLS.has(m.tool_name) && m.allowed !== true);  // allowed on its card: files stay open
       } else if (m.role === "user" && m.files && m.files.length) {
         files = true;
@@ -1674,6 +1683,111 @@
     panel.append(poolRow(s));  // spec 032
   }
 
+  // ---- spec 034: what the assistant learned on this PC (learned.py): rules from corrections, and solved examples
+  let learnedAsk = 0;
+  async function loadLearned() {
+    const mine = ++learnedAsk;
+    let got = null;
+    try { got = await api("/api/learned"); } catch { /* said in the section */ }
+    if (mine !== learnedAsk) return;
+    view.learned = got && Array.isArray(got.lessons) ? got : { failed: true, lessons: [], examples: [], most: {} };
+    renderAccess();
+  }
+
+  async function changeLearned(body, said, after) {
+    accessNote("");
+    try {
+      view.learned = await api("/api/learned", { method: "POST", body });
+    } catch (e) {
+      accessNote(e.message, true);
+      return;
+    }
+    if (after) after();
+    renderAccess();
+    accessNote(said);
+  }
+
+  function ruleField(r) {
+    const most = (view.learned.most || {}).rule || 300;
+    const line = el("div", "ac-row ac-rule-edit");
+    const field = el("input", "rule-field");
+    field.type = "text";
+    field.maxLength = most;
+    field.value = r ? r.text : view.ruleDraft;
+    field.placeholder = r ? "" : "A new rule, e.g. Answer shop owners in Arabic";
+    field.setAttribute("aria-label", r ? "Change the rule" : "A new rule");
+    field.dataset.k = r ? "rule:" + r.id : "rule:new";
+    field.dir = "auto";
+    if (!r) field.addEventListener("input", () => { view.ruleDraft = field.value; });
+    const save = ghostBtn(r ? "Save" : "Add", (b) => once(b, async () => {
+      const text = field.value.trim();
+      if (!text) { field.focus(); return; }
+      await changeLearned(r ? { do: "edit_lesson", id: r.id, text } : { do: "add_lesson", text },
+        r ? "Rule changed." : "Rule added. It is read from the next message on.",
+        () => { if (r) view.editing = ""; else view.ruleDraft = ""; });
+    }), r ? "check" : "plus", r ? "saveRule:" + r.id : "addRule");
+    const acts = el("span", "ac-row-acts");
+    acts.append(save);
+    if (r) acts.append(ghostBtn("Cancel", () => { view.editing = ""; renderAccess(); }, null, "cancelRule:" + r.id));
+    field.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); save.click(); }
+      else if (e.key === "Escape" && r) { e.preventDefault(); view.editing = ""; renderAccess(); }
+    });
+    line.append(field, acts);
+    return line;
+  }
+
+  function learnedPanel(panel, s) {
+    const got = view.learned;
+    if (!got) {
+      panel.append(el("p", "ac-plain", "Reading what it learned."));
+      loadLearned();
+      return;
+    }
+    if (got.failed) panel.append(el("p", "ac-plain", "What it learned could not be read just now."));
+    const remote = !!s.remote, most = got.most || {};
+    const rules = got.lessons || [], examples = got.examples || [];
+    const b = block({
+      icon: "pen", title: "Rules it follows", on: rules.length > 0, find: "rules",
+      short: rules.length ? plural(rules.length, "rule") + ", read before every answer in every chat." : "No rules yet.",
+      facts: [["does", "When you correct the assistant, it can offer to save a rule. You see the exact words and decide."],
+        ["limit", "Only the models on this PC read them. The cloud model and free cloud help never get them."],
+        ["does", "At most " + (most.lessons || 40) + " rules of " + (most.rule || 300) + " characters each."]],
+    });
+    const [box, list] = group("Saved rules", { find: "rulelist", count: rules.length,
+      note: remote ? "Rules are added and changed at the PC." : "" });
+    for (const r of rules) {
+      if (!remote && view.editing === r.id) { list.append(ruleField(r)); continue; }
+      list.append(row({ icon: "check", name: r.text, cls: "ac-rule", actions: remote ? [] : [
+        ghostBtn("Change", () => { view.editing = r.id; renderAccess(); $("accessPanel")?.querySelector('[data-k="rule:' + r.id + '"]')?.focus(); }, null, "edit:" + r.id),
+        sureBtn("Remove", () => changeLearned({ do: "remove_lesson", id: r.id }, "Rule removed."), null, "remove:" + r.id)] }));
+    }
+    if (!rules.length && remote) list.append(emptyRow("No rules yet."));
+    if (!remote) list.append(ruleField(null));
+    b.append(box);
+    panel.append(b);
+
+    const e = block({
+      icon: "book", title: "Solved examples", on: examples.length > 0, find: "examples",
+      short: examples.length ? plural(examples.length, "example") + " the models on this PC can look up before a hard task."
+        : "None yet.",
+      facts: [["does", "Kept here: answers from free cloud help to questions you sent, and answers you keep with Keep as example."],
+        ["does", "Before a hard task, a model on this PC can look up the closest ones and follow their method."],
+        ["limit", "An example from a chat that read your files is never given to a chat that used the web."]],
+    });
+    const [ebox, elist] = group("Kept examples", { find: "examplelist", count: examples.length });
+    for (const x of examples.slice(0, 50)) {
+      const who = x.source === "free" ? "Free cloud help" + (x.who ? ": " + x.who : "") : "You kept it" + (x.who ? " · " + x.who : "");
+      elist.append(row({ icon: x.source === "free" ? "cloud" : "check", name: x.question,
+        sub: who + (x.created ? " · " + whenShort(x.created) : ""), tag: x.private ? pill("From your files") : null,
+        actions: remote ? [] : [sureBtn("Remove", () => changeLearned({ do: "remove_example", id: x.id }, "Example removed."), null, "rmx:" + x.id)] }));
+    }
+    if (examples.length > 50) elist.append(emptyRow("The newest 50 are shown."));
+    if (!examples.length) elist.append(emptyRow("None yet. Use Keep as example under an answer you liked."));
+    e.append(ebox);
+    panel.append(e);
+  }
+
   // ---- Activity: the steps the assistant took, from the saved chats (access_center.activity)
   let activityAsk = 0;
   async function loadActivity() {
@@ -1875,6 +1989,7 @@
   const PANELS = {
     overview: overviewPanel, files: filesPanel, documents: documentsPanel, web: webPanel, commands: commandsPanel,
     mail: mailPanel, skills: skillsPanel, privacy: privacyPanel, phone: phonePanel, activity: activityPanel,
+    learned: learnedPanel,
   };
 
   // A bar at the foot of the window that says what was just done and offers to take it back.
@@ -3627,6 +3742,13 @@
           read.addEventListener("click", () => readAloud(m.content));
           tools.append(read);
         }
+        if (!state.settings.remote && m.content && !m.content.startsWith("Answer from a free cloud model")) {
+          // spec 034: the question before this answer and the answer itself, kept for the models on this PC
+          const keep = toolButton("book", "Keep as example");
+          keep.title = "Keep your question and this answer, so the models on this PC can follow it for similar tasks";
+          keep.addEventListener("click", () => keepExample(m, keep));
+          tools.append(keep);
+        }
         const fork = toolButton("branch", "Fork");  // spec 028
         fork.title = "A new chat with everything up to this answer";
         fork.addEventListener("click", () => { const i = state.chat ? state.chat.messages.indexOf(m) : -1; if (i >= 0) forkChat(i + 1, "fork"); });
@@ -3643,6 +3765,25 @@
     }
     render();
     return view;
+  }
+
+  async function keepExample(m, btn) {
+    const chat = state.chat;
+    const i = chat ? chat.messages.indexOf(m) : -1;
+    if (i < 0) return;
+    const asked = chat.messages.slice(0, i).reverse().find((x) => x.role === "user" && !x.resume);
+    if (!asked) { toast("There is no question before this answer to keep with it."); return; }
+    btn.disabled = true;
+    try {
+      await api("/api/learned", { method: "POST", body: { do: "keep_example", question: asked.content, answer: m.content,
+        model: m.model ? modelLabel(m.model) : "", messages: chat.messages.slice(0, i + 1).map(outline) } });
+      view.learned = null;
+      toast("Kept as an example. The models on this PC can look it up for similar tasks.");
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   // ---- steps: one row for each thing the assistant did with a tool
@@ -3678,6 +3819,16 @@
         const question = String(a.question || "").replace(/\s+/g, " ").trim();
         return "Free cloud model: " + (question.length > 90 ? question.slice(0, 87) + "..." : question || "a question");
       }
+      case "calculate": {  // spec 033
+        const sum = String(a.expression || "").replace(/\s+/g, " ").trim();
+        return "Calculating " + (sum.length > 70 ? sum.slice(0, 67) + "..." : sum);
+      }
+      case "query_table": return (a.sql ? "Querying " : "Looking at the tables in ") + baseName(a.path);
+      case "save_lesson": {  // spec 034
+        const rule = String(a.rule || "").replace(/\s+/g, " ").trim();
+        return "Rule to save: " + (rule.length > 90 ? rule.slice(0, 87) + "..." : rule);
+      }
+      case "find_examples": return 'Looking for past examples: "' + (a.task || "") + '"';
       default: return "Using " + call.name;
     }
   }
@@ -3794,6 +3945,8 @@
     update_plan: ["updated the plan once", "updated the plan # times"],
     ask_helper: ["asked a helper once", "asked helpers # times"],  // spec 031
     ask_free_model: ["asked a free cloud model once", "asked a free cloud model # times"],  // spec 032
+    calculate: ["calculated once", "calculated # times"], query_table: ["queried a table once", "queried tables # times"],
+    save_lesson: ["offered a rule", "offered # rules"], find_examples: ["looked at past examples", "looked at past examples # times"],
   };
 
   function stepsSummary(rows) {
@@ -4017,6 +4170,41 @@
     });
   }
 
+  // Spec 034: the model wants to save a rule for every chat. Shows the exact rule; Save or Don't save, and
+  // nothing is saved without the click.
+  function askLesson(row, offer, signal) {
+    return new Promise((resolve, reject) => {
+      const card = el("div", "approval");
+      const save = el("button", "btn", "Save the rule");
+      save.type = "button";
+      const deny = el("button", "btn", "Don't save");
+      deny.type = "button";
+      const actions = el("div", "approval-actions");
+      actions.append(save, deny);
+      const lead = el("p", "approval-lead", "The assistant wants to save this rule for all your chats:");
+      const note = el("p", "risk reads");
+      note.append(icon("pen", 15), el("span", null, "It is read before every answer by the models on this PC. "
+        + "You can change or remove it in Access, What it learned."));
+      card.append(lead, preBlock(offer.rule), note, actions);
+      row.pause();
+      row.node.classList.add("asking");
+      row.node.open = true;
+      row.body.replaceChildren(card);
+      setPhase("waiting");
+      card.scrollIntoView({ block: "nearest" });
+      deny.focus();
+      const done = (settle, value) => {
+        signal.removeEventListener("abort", onAbort);
+        actions.remove();
+        settle(value);
+      };
+      const onAbort = () => done(reject, Object.assign(new Error("stopped"), { name: "AbortError" }));
+      signal.addEventListener("abort", onAbort);
+      save.addEventListener("click", () => done(resolve, true));
+      deny.addEventListener("click", () => done(resolve, false));
+    });
+  }
+
   // Spec 013: the assistant wants to download a file. Shows the exact address, the name and the folder, warns
   // for programs and archives, and waits for Allow / Don't allow (the safe answer has the focus).
   function askDownload(row, offer, signal) {
@@ -4075,7 +4263,7 @@
     .filter((m) => m.role === "user" || m.role === "tool")
     .map((m) => (m.role === "tool"
       ? { role: "tool", tool_name: m.tool_name, ok: m.ok !== false, allowed: m.allowed === true,
-        content: m.tool_name === "web_search" || all ? m.content : "" }
+        content: m.tool_name === "web_search" || all ? m.content : "", ...(m.private === true ? { private: true } : {}) }
       : { role: "user", content: m.content, attached: !!(m.files && m.files.length),
         ...(all && m.files && m.files.length ? { read: m.files.map((f) => f.text || "") } : {}) }));
 
@@ -4091,6 +4279,20 @@
       if (res.ask) {
         const answer = await askQuestion(row, res, signal);
         return { ok: true, content: "The user answered: " + answer, label: "You answered: " + answer };
+      }
+      if (res.lesson_ask) {  // spec 034: always a card; a rule changes every chat
+        let allow = false;
+        try {
+          allow = await askLesson(row, res, signal);
+        } catch (e) {
+          api("/api/lesson/" + res.lesson_ask, { method: "POST", body: { allow: false } }).catch(() => {});
+          throw e;
+        }
+        row.working(allow ? "Saving the rule" : "Not saving it");
+        setPhase("working");
+        const out = await api("/api/lesson/" + res.lesson_ask, { method: "POST", body: { allow }, signal });
+        if (out.ok) view.learned = null;  // Access reads the rules again
+        return out;
       }
       if (res.pool_ask) {  // spec 032: always a card, also in "Allow in this chat"
         let allow = false;
@@ -4309,10 +4511,112 @@
       els.messages.append(retryRow(opts.error || (last.role === "user" && !last.mid ? "No reply yet." : "This reply was not finished."),
         !!opts.error, resumable));
     }
+    if (!state.busy && chat.stuck && chat.stuck.n === n && stuckOptions(chat).length) els.messages.append(stuckCard(chat));
     foldSteps();
     renderPlan();
     els.thread.scrollTop = opts.keepScroll && !stick ? top : els.thread.scrollHeight;
     return pending;
+  }
+
+  // ---- spec 035: a reply that looks stuck. Signs: two steps or more failed, it used all its steps, or it said it
+  // was not sure. The card offers the Big thinker (on this PC), then free cloud help with the exact text, which the
+  // owner can change before pressing Send. Nothing happens by itself.
+  const UNSURE = /\b(?:i[’']?m not (?:sure|certain)|i am not (?:sure|certain)|i (?:don[’']?t|do not) know|i (?:couldn[’']?t|could not|can[’']?t|cannot|was unable to|am unable to) (?:find|determine|work out|figure out|solve|answer|tell|be sure)|i[’']?m unable to)\b|لست متأكد|لا أعرف|لم أتمكن/i;
+  const STUCK_WORDS = { steps: "several of its steps failed", limit: "it used all its steps", unsure: "it said it was not sure" };
+  const bigThinker = () => state.models.find((m) => m.role === "thinker" && !m.cloud);
+  const poolKeyed = () => ((state.settings.pool || {}).services || []).filter((x) => x.key && !x.refused);
+
+  function stuckOptions(chat) {
+    const opts = [];
+    const thinker = bigThinker();
+    if (thinker && thinker.name !== chat.model) opts.push("thinker");
+    if (poolKeyed().length) opts.push("cloud");
+    return opts;
+  }
+
+  function stuckCard(chat) {
+    const opts = stuckOptions(chat);
+    const box = el("section", "stuck");
+    box.setAttribute("aria-label", "This answer may need help");
+    const lead = el("p", "stuck-lead");
+    lead.append(icon("alert", 16), el("span", null, "This answer may not be right: "
+      + chat.stuck.why.map((w) => STUCK_WORDS[w]).filter(Boolean).join(", and ") + "."));
+    const acts = el("div", "stuck-acts");
+    if (opts.includes("thinker")) {
+      const thinker = bigThinker();
+      const b = el("button", "btn", "Try with " + modelLabel(thinker.name));
+      b.type = "button";
+      b.title = "Answer your last message again with " + thinker.name + ", on this PC";
+      b.addEventListener("click", () => { delete chat.stuck; chat.once = thinker.name; regenerate(); });
+      acts.append(b);
+    }
+    if (opts.includes("cloud")) {
+      const b = el("button", "btn", "Ask free cloud help");
+      b.type = "button";
+      b.title = "See the exact text first; it is sent only when you press Send";
+      b.addEventListener("click", () => { acts.remove(); box.append(stuckAsk(chat)); });
+      acts.append(b);
+    }
+    const no = el("button", "ghost", "Not now");
+    no.type = "button";
+    no.addEventListener("click", () => { delete chat.stuck; saveChat(chat); renderThread({ keepScroll: true }); });
+    acts.append(no);
+    box.append(lead, acts);
+    return box;
+  }
+
+  function stuckAsk(chat) {
+    const part = el("div", "stuck-ask");
+    const asked = chat.messages.slice().reverse().find((m) => m.role === "user" && !m.resume);
+    const field = el("textarea", "stuck-text");
+    field.value = asked ? asked.content : "";
+    field.rows = 4;
+    field.dir = "auto";
+    field.setAttribute("aria-label", "The text to send to a free cloud model");
+    const to = poolKeyed().map((x) => x.name).join(", then ");
+    const note = el("p", "risk reads");
+    note.append(icon("cloud", 15), el("span", null, "Only this text leaves your PC, and only when you press Send. "
+      + "Take out anything private first. It goes to " + to + " (the first that answers). Free services may keep what they receive."));
+    const send = el("button", "btn", "Send");
+    send.type = "button";
+    const cancel = el("button", "btn", "Don't send");
+    cancel.type = "button";
+    const actions = el("div", "approval-actions");
+    actions.append(send, cancel);
+    const said = el("p", "stuck-said");
+    said.setAttribute("role", "status");
+    said.hidden = true;
+    const lock = (on) => { send.disabled = cancel.disabled = field.disabled = on; };
+    send.addEventListener("click", async () => {
+      const question = field.value.trim();
+      if (!question) { field.focus(); return; }
+      lock(true);
+      said.hidden = false;
+      said.classList.remove("bad");
+      said.textContent = "Asking a free cloud model. This can take up to two minutes.";
+      let res;
+      try {
+        res = await api("/api/pool/direct", { method: "POST", body: { chat: chat.id, question, messages: linkContext(chat, true) } });
+      } catch (e) {
+        res = { ok: false, content: e.message };
+      }
+      if (!res.ok) {
+        said.textContent = res.content || res.label || "No free service answered.";
+        said.classList.add("bad");
+        lock(false);
+        return;
+      }
+      delete chat.stuck;
+      chat.messages.push({ role: "assistant", content: res.content, model: res.service + " · " + res.model });
+      chat.updated = Date.now();
+      await saveChat(chat);
+      view.learned = null;  // the answer is kept as an example (spec 034)
+      if (state.chat === chat) renderThread();
+    });
+    cancel.addEventListener("click", () => renderThread({ keepScroll: true }));
+    part.append(note, field, actions, said);
+    setTimeout(() => field.focus());
+    return part;
   }
 
   function friendlyError(e) {
@@ -4334,7 +4638,7 @@
   function outline(m) {
     if (m.role === "tool") {
       return { role: "tool", tool_name: m.tool_name, ok: m.ok !== false, allowed: m.allowed === true,
-        content: m.ok === false ? String(m.content || "").slice(0, 200) : "" };
+        content: m.ok === false ? String(m.content || "").slice(0, 200) : "", ...(m.private === true ? { private: true } : {}) };
     }
     return { role: m.role, attached: !!(m.files && m.files.length), images: !!(m.images && m.images.length) };
   }
@@ -4344,6 +4648,7 @@
     if (m.role === "tool") {
       const out = { role: "tool", tool_name: m.tool_name, content: m.content, ok: m.ok !== false, allowed: m.allowed === true };
       if (m.trimmed === true) out.trimmed = true;  // spec 021: the server gives the model only its first lines
+      if (m.private === true) out.private = true;  // spec 034: the privacy rules count it as your material
       return out;
     }
     if (m.role === "assistant") {
@@ -4456,7 +4761,13 @@
     setBusy(true);
     setPhase("replying");
     await Promise.all([loadSettings(), refreshStatus()]);  // the switches and the loaded model as they are right now
-    if (isAuto()) {
+    const once = chat.once;  // spec 035: "Try with Big thinker" picks the model for this one reply
+    delete chat.once;
+    delete chat.stuck;       // spec 035: a new reply; the old offer is gone
+    if (once && modelInfo(once)) {
+      chat.model = once;
+      renderModelControls();
+    } else if (isAuto()) {
       const asked = chat.messages.slice().reverse().find((m) => m.role === "user");
       try {
         const route = await api("/api/route", { method: "POST", body: {
@@ -4483,6 +4794,7 @@
       setPhase("replying");
     }
     let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false;
+    let failedSteps = 0, ranOut = false, escalated = false;  // spec 035: signs that the model is stuck
     const done = new Set();  // steps already taken in this reply (name + arguments)
 
     for (let round = 0; ; round++) {
@@ -4499,6 +4811,7 @@
       // without the tool list ("final"). A chat too full for more steps goes "final" straight away.
       const limit = newestPlan(chat) ? PLAN_ROUNDS : MAX_ROUNDS;
       const mode = !tools ? false : full || hard ? "final" : round < limit ? true : "finish";
+      if (mode === "finish") ranOut = true;
       const msg = { role: "assistant", content: "", model };
       live = { chat, msg };  // spec 025: saved if the window closes while it writes
       const view = botView(msg, {
@@ -4595,6 +4908,9 @@
         if (res.cancelled) cancelled = true;
         const step = { role: "tool", tool_name: calls[i].name, content: String(res.content || ""), label: String(res.label || ""), ok: res.ok === true };
         if (res.allowed === true) step.allowed = true;  // a web step the owner allowed on its card (spec 010)
+        if (res.private === true) step.private = true;  // spec 034: an example from a chat that read your files
+        if (step.tool_name === "ask_free_model" && res.allowed === true) escalated = true;  // spec 035
+        else if (!step.ok && !res.cancelled && !/^(You did not|Refused|Stopped|The approval ran out)/.test(step.label)) failedSteps++;
         if (Array.isArray(res.plan)) step.plan = res.plan;  // spec 023: the checklist above the message box
         else if (!newestPlan(chat) && stepsThisTask(chat) === 1) {
           // Spec 023: small models often skip the plan (measured 11 Dec 2026: mimo-v2.6 never called it). At the
@@ -4614,6 +4930,17 @@
 
     state.abort = null;
     chat.updated = Date.now();
+    // Spec 035: the reply looks stuck. The card under it offers the Big thinker, or free cloud help with the
+    // exact text to send; nothing happens without the owner's click. Once per message, not after the owner
+    // stopped it, not for the cloud model, not when the model already asked a free cloud model itself.
+    const why = [];
+    if (!ctrl.signal.aborted && !cloud && !escalated) {
+      if (failedSteps >= 2) why.push("steps");
+      if (ranOut) why.push("limit");
+      const last = chat.messages[chat.messages.length - 1];
+      if (answered && last && last.role === "assistant" && UNSURE.test(last.content || "")) why.push("unsure");
+    }
+    if (why.length && stuckOptions(chat).length) chat.stuck = { why, n: chat.messages.length };
     setBusy(false);
     await saveChat(chat);
     const error = failed && !answered ? friendlyError(failed) : "";

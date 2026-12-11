@@ -276,6 +276,23 @@ button { cursor: pointer; }
 }
 .retry-row.error { background: color-mix(in srgb, var(--bad) 12%, transparent); }
 .retry-row span { flex: 1; min-width: 180px; }
+/* spec 035: under a reply that looks stuck: the Big thinker, or free cloud help with the exact text */
+.stuck {
+  display: grid; gap: 10px; padding: 12px 14px; border-radius: var(--r-md);
+  background: var(--surface); box-shadow: 0 0 0 1px var(--line); font-size: var(--fs-sm);
+}
+.stuck-lead { display: flex; align-items: flex-start; gap: 8px; margin: 0; }
+.stuck-lead svg { flex: none; margin-top: 2px; color: var(--warn); }
+.stuck-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.stuck-ask { display: grid; gap: 8px; }
+.stuck-ask .risk { margin: 0; }
+.stuck-text {
+  width: 100%; min-height: 84px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: var(--r-sm); background: var(--bg); color: var(--text); font: inherit; line-height: 1.5;
+}
+.stuck-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.stuck-said { margin: 0; color: var(--muted); }
+.stuck-said.bad { color: var(--bad); }
 
 /* ---------- welcome */
 .welcome { margin: auto 0; padding: 24px 0 40px; }

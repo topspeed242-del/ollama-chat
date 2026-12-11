@@ -6,6 +6,8 @@ gmail_token.bin
 gmail_token.bin.tmp
 free_keys.dat
 free_keys.dat.tmp
+learned.json
+learned.json.tmp
 chats/
 backups/
 index/

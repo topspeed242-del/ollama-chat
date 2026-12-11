@@ -136,7 +136,8 @@ class SettingsTests(Base):
     def test_only_enabled_tools_are_offered(self):
         t.update_settings({"access": {"read": False, "web": True, "write": False, "commands": False}})
         names = [d["function"]["name"] for d in t.tool_definitions(t.load_settings())]
-        self.assertEqual(names, ["web_search", "open_page", "ask_user", "update_plan"])
+        # spec 034: save_lesson at the PC; spec 033: calculate whenever there are tools
+        self.assertEqual(names, ["web_search", "open_page", "save_lesson", "calculate", "ask_user", "update_plan"])
         t.update_settings({"access": {"web": False}})
         self.assertEqual(t.tool_definitions(t.load_settings()), [])
         self.assertFalse(self.tool("web_search", query="x")["ok"])

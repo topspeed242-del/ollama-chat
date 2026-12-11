@@ -43,6 +43,7 @@ import background
 import pictures
 import doc_search
 import free_pool
+import learned
 import helpers
 import models as model_roles
 import voice
@@ -60,6 +61,7 @@ CHAT_FILE = re.compile(r"^([a-z0-9]{8,32})\.json$")
 CHAT_ID = re.compile(r"^[a-z0-9]{8,32}$")
 COMMAND_PATH = re.compile(r"^/api/command/([0-9a-f]{32})(/stop)?$")
 WEB_ASK_PATH = re.compile(r"^/api/web/([0-9a-f]{32})$")
+LESSON_ASK_PATH = re.compile(r"^/api/lesson/([0-9a-f]{32})$")  # spec 034: Save / Don't save on a rule card
 POOL_ASK_PATH = re.compile(r"^/api/pool/([0-9a-f]{32})$")  # spec 032: Send / Don't send on a free cloud card  # spec 010: the owner's answer to one web card
 DOWNLOAD_PATH = re.compile(r"^/api/download/([0-9a-f]{32})(/stop)?$")  # spec 013: one download card
 
@@ -879,7 +881,7 @@ def chat_payload(data, remote: bool = False) -> dict | None:
                 payload["messages"].append({"role": "user", "content": FINISH_NUDGE})
     if payload["messages"] is messages:
         # No tools in this chat: it still gets the honesty rules (spec 011: "not sure" beats a wrong answer).
-        prompt = agent_tools.plain_prompt() + summary_note(earlier["text"])
+        prompt = agent_tools.plain_prompt(cloud) + summary_note(earlier["text"])
         payload["messages"] = [{"role": "system", "content": prompt}] + messages
     return payload
 
@@ -901,7 +903,7 @@ def fixed_tokens(payload: dict, summary_text: str = "") -> int:
 # ---------------------------------------------------------------- long chats (spec 012)
 
 SUMMARY_CHARS = 8000
-OUTLINE_KEYS = ("tool_name", "ok", "allowed", "attached", "images")
+OUTLINE_KEYS = ("tool_name", "ok", "allowed", "attached", "images", "private")  # private: spec 034
 
 
 def earlier_part(summary) -> dict:
@@ -1068,6 +1070,9 @@ def _number(value, default: int) -> int:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
 
 
+STUCK_WHY = ("steps", "limit", "unsure")  # spec 035: steps failed, ran out of steps, said it was not sure
+
+
 def clean_chat(chat_id: str, data) -> dict | None:
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
         return None
@@ -1116,6 +1121,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
             if m.get("trimmed") is True:
                 # spec 021: taken out of the model's memory to make room; the chat on screen still shows it all
                 out["trimmed"] = True
+            if m.get("private") is True:
+                out["private"] = True  # spec 034: an example kept from a chat that read the owner's files
             plan = [
                 {"step": str(s["step"])[:agent_tools.PLAN_TEXT], "status": s["status"]}
                 for s in (m.get("plan") if isinstance(m.get("plan"), list) else [])
@@ -1145,6 +1152,13 @@ def clean_chat(chat_id: str, data) -> dict | None:
             and isinstance(s.get("upto"), int) and not isinstance(s["upto"], bool) and 0 < s["upto"] <= len(messages)):
         # spec 012: the model sees this summary instead of the messages before `upto`; the screen shows them all
         out["summary"] = {"text": s["text"].strip()[:SUMMARY_CHARS], "upto": s["upto"]}
+    stuck = data.get("stuck")
+    if (isinstance(stuck, dict) and isinstance(stuck.get("why"), list) and isinstance(stuck.get("n"), int)
+            and not isinstance(stuck["n"], bool) and 0 < stuck["n"] <= len(messages)):
+        # spec 035: the reply looked stuck; the card offering the Thinker or free cloud help stays until used
+        why = [w for w in stuck["why"] if w in STUCK_WHY][:3]
+        if why:
+            out["stuck"] = {"why": why, "n": stuck["n"]}
     used = data.get("used")
     if isinstance(used, int) and not isinstance(used, bool) and 0 < used < 10_000_000:
         out["used"] = used  # tokens the last reply filled of the model's room: the memory bar shows it
@@ -1155,6 +1169,27 @@ def clean_chat(chat_id: str, data) -> dict | None:
         if isinstance(n, int) and not isinstance(n, bool) and 0 < n <= top:
             out[key] = n
     return out
+
+
+def learn_change(body: dict) -> dict:
+    """Spec 034: one change to what the assistant learned, from Access or Keep as example."""
+    do = body.get("do")
+    if do == "add_lesson":
+        learned.add_lesson(body.get("text"))
+    elif do == "edit_lesson":
+        learned.edit_lesson(body.get("id"), body.get("text"))
+    elif do == "remove_lesson":
+        learned.remove_lesson(body.get("id"))
+    elif do == "keep_example":
+        # The owner's question and the answer they kept. The outline of the chat says whether it read the
+        # owner's files: then the example is private (never given to a chat that used the web).
+        private = agent_tools.chat_kind(body.get("messages") if isinstance(body.get("messages"), list) else [])[0]
+        learned.add_example(body.get("question"), body.get("answer"), "kept", str(body.get("model") or ""), private)
+    elif do == "remove_example":
+        learned.remove_example(body.get("id"))
+    else:
+        raise learned.LearnError("Unknown change.")
+    return learned.public()
 
 
 def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
@@ -1408,6 +1443,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             self.send_json(200, agent_tools.public_settings(self.remote))
             return True
+        if path == "/api/learned":
+            self.send_json(200, learned.public(self.remote))  # spec 034: rules and examples, for Access
+            return True
         if path == "/api/background":
             # spec 027: what runs besides the reply on screen, in the app and on this PC
             docs = doc_search.status()
@@ -1566,6 +1604,26 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_dict()
             self.send_json(200, free_pool.answer(m.group(1), body.get("allow") is True,
                                                  gone=lambda: page_gone(self.connection)))
+            return True
+        if path == "/api/pool/direct":
+            # Spec 035: Send on the card offered when a model on this PC seems stuck; the owner wrote the text.
+            body = self.read_dict()
+            self.send_json(200, free_pool.direct(body.get("question"), body.get("messages"),
+                                                 gone=lambda: page_gone(self.connection)))
+            return True
+        m = LESSON_ASK_PATH.match(path)
+        if m:
+            # Spec 034: Save / Don't save on a rule the model proposed. Rules change at the PC only.
+            if not self.pc_only():
+                self.send_json(200, learned.answer(m.group(1), self.read_dict().get("allow") is True))
+            return True
+        if path == "/api/learned":
+            # Spec 034: the owner adds, changes or removes a rule, keeps an answer as an example or removes one.
+            if not self.pc_only():
+                try:
+                    self.send_json(200, learn_change(self.read_dict()))
+                except learned.LearnError as exc:
+                    self.send_json(400, {"error": str(exc)})
             return True
         if path in ("/api/pool/key", "/api/pool/check"):
             # Spec 032: the owner pastes a key, or checks one, at the PC only. A key is never sent back.

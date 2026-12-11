@@ -82,7 +82,7 @@ class ToolsTests(Base):
 
     def test_a_helper_gets_only_what_access_allows(self):
         names = [d["function"]["name"] for d in helpers.tools_for(self.allow(commands=True), [])]
-        self.assertEqual(names, ["pc_info"])
+        self.assertEqual(names, ["pc_info", "calculate"])  # spec 033: the calculator looks at nothing
 
 
 class RunTests(Base):

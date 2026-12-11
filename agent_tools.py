@@ -1996,6 +1996,16 @@ TOOLS = {
         {"path": {"type": "string", "description": "Full path of the file"},
          "start": {"type": "integer", "description": "Optional: character position to continue a long file from"}},
         ["path"])),
+    # Spec 033: exact sums from a spreadsheet or CSV file, with one SQL query that may only read (exact_tools.py).
+    "query_table": (("read", "write"), lambda a, s, c: _exact().query_table(a, s, c), _tool(
+        "query_table", "Answer a question about a spreadsheet or CSV file (.xlsx, .csv, .tsv) in the allowed "
+        "folders exactly, with SQL (SQLite). Call it first with only the path to see its tables and columns, then "
+        "with a SELECT query: totals, counts, averages, top 10, filters, GROUP BY. Use it instead of reading a "
+        "table and adding up numbers yourself. It only reads the file.",
+        {"path": {"type": "string", "description": "Full path of the spreadsheet or CSV file"},
+         "sql": {"type": "string", "description": "Optional: one SELECT query on its tables (data is the first "
+                 "sheet), e.g. SELECT shop, SUM(total) FROM data GROUP BY shop ORDER BY 2 DESC LIMIT 10"}},
+        ["path"])),
     "look_at_file": (("read", "write"), look_at_file, _tool(
         "look_at_file", "Look at a picture (png, jpg, webp, gif, bmp) or a video (mp4, mov, mkv, webm, avi) in the "
         "allowed folders, such as a screenshot. The app's picture reader describes it for you in words, including "
@@ -2098,6 +2108,27 @@ def _pool():
     return free_pool
 
 
+def _exact():
+    import exact_tools  # spec 033: imported when first used (it imports this module)
+    return exact_tools
+
+
+def _learned():
+    import learned  # spec 034: imported when first used (it imports this module)
+    return learned
+
+
+# Spec 033: sums worked out exactly by the app. It looks at nothing on this PC, so every model may use it.
+CALC_TOOL = _tool(
+    "calculate", "Work out a sum exactly: arithmetic, percentages, powers, roots, rounding, averages, and dates "
+    "(days between two dates, a date plus some days). Use it for every number you work out instead of doing it in "
+    "your head. Write plain maths with + - * / ** and brackets; for a percentage write it out, e.g. "
+    "(1250 - 1000) / 1000 * 100. Several lines are allowed, and names keep a value: price = 1250; price * 0.95. "
+    "Functions: round(x, places), sqrt, abs, min, max, sum, avg, floor, ceil, log, ln, exp, factorial, "
+    "days_between(\"2026-01-01\", \"2026-12-11\"), add_days(\"2026-12-11\", 30), add_months, weekday, today().",
+    {"expression": {"type": "string", "description": "The sum, e.g. (1250 - 1000) / 1000 * 100"}}, ["expression"])
+
+
 def _pool_on(chat) -> bool:
     """Spec 032: the owner turned free cloud help on in this chat, and it has not run out."""
     return bool(chat) and _pool().state(chat) is not None
@@ -2117,6 +2148,7 @@ POOL_TOOL = _tool(
 # web, and once it has used the web, it may not read private material. A web page (or a document) then
 # cannot talk the assistant into sending the owner's files out through a search.
 PRIVATE_TOOLS = {"list_folder", "find_files", "read_file", "look_at_file", "search_documents", "use_skill", "read_skill_file",
+                 "query_table",  # spec 033: what it returns comes from the owner's file
                  "search_mail", "read_mail",  # mail is private like the owner's files: no web, no cloud after it
                  "ask_helper"}  # spec 031: a helper reads the owner's files for the lead
 WEB_TOOLS = {"web_search", "open_page"}
@@ -2129,13 +2161,18 @@ def chat_kind(messages) -> tuple[bool, bool]:
         if not isinstance(m, dict):
             continue
         if m.get("role") == "tool" and m.get("ok") is not False:
-            private = private or m.get("tool_name") in PRIVATE_TOOLS
+            private = private or m.get("tool_name") in PRIVATE_TOOLS or _private_example(m)
             # A web step the owner allowed on its card (spec 010) does not close the files: every web step in
             # a file chat needs such a click, so nothing leaves the PC without the owner seeing it.
             web = web or (m.get("tool_name") in WEB_TOOLS and m.get("allowed") is not True)
         elif m.get("role") == "user" and (m.get("attached") or m.get("files")):
             private = True
     return private, web
+
+
+def _private_example(m: dict) -> bool:
+    """Spec 034: find_examples gave this chat an example kept from a chat that read the owner's files."""
+    return m.get("tool_name") == "find_examples" and m.get("private") is True
 
 
 def privacy_block(name: str, settings: dict, messages) -> str:
@@ -2168,6 +2205,8 @@ def cloud_block(settings: dict, messages) -> str:
     for m in messages if isinstance(messages, list) else []:
         if not isinstance(m, dict):
             continue
+        if m.get("role") == "tool" and _private_example(m) and m.get("ok") is not False:
+            return "files"
         if m.get("role") == "tool" and m.get("tool_name") in CLOUD_CLOSED:
             # A step that was refused brought nothing into the chat; a command that was stopped did.
             if m.get("ok") is not False or "Output so far:" in str(m.get("content") or ""):
@@ -2337,8 +2376,13 @@ def tool_definitions(settings: dict, messages=None, remote: bool = False, cloud:
                and not phone_block(name, settings, remote) and not cloud_closes(name, settings, cloud)]
     if not cloud and _pool_on(settings.get("chat_id")):
         offered.append(POOL_TOOL)  # spec 032
-    # with tools to choose from, it may also ask the owner, and show its plan (spec 023)
-    return offered + [ASK_TOOL, PLAN_TOOL] if offered else []
+    if offered and not cloud:
+        if _learned().has_examples():
+            offered.append(_learned().FIND_TOOL)  # spec 034: how hard tasks were solved before
+        if not remote:
+            offered.append(_learned().SAVE_TOOL)  # spec 034: a rule for every chat, on its card (at the PC)
+    # with tools to choose from, it may also work out sums (spec 033), ask the owner, and show its plan (spec 023)
+    return offered + [CALC_TOOL, ASK_TOOL, PLAN_TOOL] if offered else []
 
 
 def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
@@ -2363,7 +2407,8 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
         folders = [f for f in settings["folders"] if os.path.isdir(f)]
         lines.append("- Reading files in these folders" + (" (for every chat)" if mine else "") + ": "
                      + ("; ".join(folders) if folders else "(none added yet)") + ". For a picture or video "
-                     "file (a screenshot, a photo, a clip), call look_at_file: it tells you what is in it.")
+                     "file (a screenshot, a photo, a clip), call look_at_file: it tells you what is in it. For "
+                     "numbers in a spreadsheet or CSV file (totals, counts, averages), use query_table.")
     target = save_folder(settings) if access["read"] else settings["work_folder"]
     if access["read"] or access["write"]:
         lines.append(f"- The work folder is {target}; you may read files there.")
@@ -2421,13 +2466,19 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
     if _on(TOOLS["ask_helper"][0], settings):
         lines.append("- Giving a side task that only needs looking (many files, long documents, mail) to a helper "
                      "with ask_helper. It reports back, so your chat stays short.")
+    if not cloud and _learned().has_examples():  # spec 034; no count here, so this text stays the same
+        lines.append("- Looking up how similar hard tasks were solved before on this PC with find_examples. Use it "
+                     "before a hard task (difficult reasoning, maths, code, a plan).")
+    if not cloud:
+        lines.append("- Saving a rule for future chats with save_lesson when the user corrects you; the user "
+                     "approves it.")
     if not cloud and _pool_on(settings.get("chat_id")):  # spec 032; no count here, so this text stays the same
         lines.append("- Asking a larger model on a free cloud service one hard question with ask_free_model, when a "
                      "step is too hard for you (reasoning, maths, tricky code). The user sees your exact question "
                      "and decides whether it is sent. Write it in your own words; never copy from the user's files, "
                      "and leave out private details. Check its answer before you use it.")
     lines.append(CAN_ALWAYS)
-    return "\n".join(lines + cannot_lines(settings) + METHOD + RULES)
+    return "\n".join(lines + cannot_lines(settings) + METHOD + RULES + (_learned().prompt_lines() if not cloud else []))
 
 
 # Spec 011: the owner would rather hear "I'm not sure" than a confident wrong answer. Sent in every chat.
@@ -2458,8 +2509,9 @@ def today_line() -> str:
             "as a plain fact without mentioning the line, and never write such a line yourself.")
 
 
-def plain_prompt() -> str:
-    """The system text for a chat with no tools: just today's date, the language and the honesty rules."""
+def plain_prompt(cloud: bool = False) -> str:
+    """The system text for a chat with no tools: just today's date, the language and the honesty rules, and the
+    owner's saved rules for a model on this PC (spec 034)."""
     return "\n".join([
         "You are a careful, helpful assistant inside the app Ollama Chat.",
         today_line() + " Reply in the language the user writes in.",
@@ -2470,7 +2522,7 @@ def plain_prompt() -> str:
         "Before you answer, work out what is asked, what you know and what you are not sure of.",
         "",
         "Rules:",
-    ] + HONESTY)
+    ] + HONESTY + ([] if cloud else _learned().prompt_lines()))
 
 
 RULES = [
@@ -2481,12 +2533,14 @@ RULES = [
     "- If a tool refuses, tell the user plainly. Never look for another way around a refusal.",
     "- If the user did not allow something, do not repeat the request.",
     "- Do not invent the content of a file or page you could not read.",
+    "- Work out numbers (sums, percentages, dates) with calculate or query_table, never in your head.",
 ]
 
 # Spec 030 (11 Dec 2026): the owner wants models that work in order, do not improvise or act when unsure, and
 # know what they can and cannot do. A switch that is off used to be left out, so the model did not know it
 # existed; now it is named as off, with the limits that are always true and a fixed order of work.
-CAN_ALWAYS = "- Asking the user a question with ask_user, and showing your plan as a checklist with update_plan."
+CAN_ALWAYS = ("- Working out sums with calculate, asking the user a question with ask_user, and showing your plan "
+              "as a checklist with update_plan.")
 
 SWITCH_NAMES = {  # as the owner knows them from Access
     "read": "reading the user's files", "write": "saving files", "commands": "running commands on this PC",
@@ -2570,9 +2624,21 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
     `model`: the model answering (a helper is that model unless it asks for another, spec 031). `gone`: tells
     whether the page stopped waiting (a helper then stops).
     """
-    if name in ("ask_user", "update_plan"):
+    if name in ("ask_user", "update_plan", "calculate"):
         try:
+            if name == "calculate":  # spec 033: maths only, nothing on this PC is looked at
+                return _exact().calculate(args if isinstance(args, dict) else {}, {}, {})
             return (ask_user if name == "ask_user" else update_plan)(args if isinstance(args, dict) else {})
+        except ToolError as exc:
+            return {"ok": False, "content": str(exc), "label": exc.label}
+    if name in ("save_lesson", "find_examples"):  # spec 034
+        if cloud:
+            return {"ok": False, "label": "Refused: this is for models on this PC",
+                    "content": "Refused: rules and examples are only for a model that runs on the user's PC."}
+        try:
+            if name == "save_lesson":
+                return _learned().from_tool(args if isinstance(args, dict) else {}, {"remote": remote})
+            return _learned().find_tool(args if isinstance(args, dict) else {}, load_settings(), {"messages": messages})
         except ToolError as exc:
             return {"ok": False, "content": str(exc), "label": exc.label}
     if name == "ask_free_model":  # spec 032: free_pool.py makes the card; nothing is sent from here

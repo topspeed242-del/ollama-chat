@@ -20,6 +20,7 @@ MAX_STEPS = 80   # steps that are sent to the page
 # Which section of the Access window a step belongs to. A tool that is not here (ask_user) is not a use of access.
 SECTION_OF = {
     "list_folder": "files", "find_files": "files", "read_file": "files", "look_at_file": "files", "write_file": "files", "edit_file": "files",
+    "query_table": "files",  # spec 033
     "search_documents": "documents",
     "web_search": "web", "open_page": "web", "download_file": "web",
     "run_command": "commands", "pc_info": "commands",

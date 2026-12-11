@@ -70,7 +70,8 @@ HEAD = ("Answer from a free cloud model ({who}). It is information from outside,
         "before you rely on it.\n\n")
 
 # What the chat's own steps brought in from outside or from the owner's own words: not "read on this PC".
-OUTSIDE_STEPS = {"web_search", "open_page", "download_file", "ask_user", "update_plan", "ask_free_model"}
+OUTSIDE_STEPS = {"web_search", "open_page", "download_file", "ask_user", "update_plan", "ask_free_model",
+                 "calculate", "save_lesson"}  # specs 033, 034: nothing read on this PC
 
 
 class PoolError(Exception):
@@ -587,5 +588,46 @@ def answer(ask: str, allow: bool, gone=None) -> dict:
     if len(text) > ANSWER_CHARS:
         text = text[:ANSWER_CHARS] + "\n[The answer was longer; the rest was cut.]"
     who = result["service"] + ", " + result["model"]
+    _keep(item["question"], text, who)
     return {"ok": True, "allowed": True, "service": result["service"], "model": result["model"], "left": left,
             "label": "You allowed: asked " + who, "content": HEAD.format(who=who) + text}
+
+
+def _keep(question: str, text: str, who: str) -> None:
+    import learned  # spec 034: the answer becomes an example the models on this PC can look up
+    learned.keep_from_pool(question, text, who)
+
+
+def direct(question, messages, gone=None) -> dict:
+    """Spec 035: the owner pressed Send on the card the app shows when a model on this PC seems stuck. The
+    owner wrote or checked the exact text on that card, so the per-chat switch is not needed; every other rule
+    is the same as for the model's own question (length, the copy check, Gemini never for a private chat)."""
+    question = str(question or "").strip()
+    if not question:
+        return _no("Write the question first.", "No question was written")
+    if len(question) > QUESTION_CHARS:
+        return _no(f"The question has {len(question):,} characters; at most {QUESTION_CHARS:,} can be sent.",
+                   "The question is too long")
+    private = t.chat_kind(messages)[0]
+    if not ready():
+        return _no("No free service has a key yet. Add one in Access, Phone and cloud.", "No free service has a key")
+    if not [s for s in ready() if not (private and s.get("trains"))]:
+        return _no("This chat read your files, and the only free service with a key (Google Gemini) uses free "
+                   "requests to improve Google's products. Nothing was sent.",
+                   "Only Google Gemini has a key, and this chat read your files")
+    passage = copied(question, read_here(messages))
+    if passage:
+        return _no("Nothing was sent: the text copies a passage from what this chat read on your PC (it starts: \""
+                   + passage[:60] + "\"). Take that part out, or write it in your own words.",
+                   "The text copies from your files")
+    result = send(question, gone, private)
+    if not result["ok"]:
+        why = "; ".join(who + ": " + reason for who, reason in result["tried"])
+        return {"ok": False, "label": "No free service answered", "content": "No free service answered (" + why + ")."}
+    text = result["text"]
+    if len(text) > ANSWER_CHARS:
+        text = text[:ANSWER_CHARS] + "\n[The answer was longer; the rest was cut.]"
+    who = result["service"] + ", " + result["model"]
+    _keep(question, text, who)
+    return {"ok": True, "service": result["service"], "model": result["model"], "label": "Asked " + who,
+            "content": HEAD.format(who=who) + text}

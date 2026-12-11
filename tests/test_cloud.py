@@ -145,7 +145,9 @@ class RuleTests(Base):
     def test_the_cloud_model_gets_no_tool_that_reads_this_pc(self):
         s = t.load_settings()
         names = [d["function"]["name"] for d in t.tool_definitions(s, [said("hi")], cloud=True)]
-        self.assertEqual(names, ["web_search", "open_page", "download_file", "write_file", "ask_user", "update_plan"])
+        # spec 033: the calculator reads nothing on this PC, so the cloud model gets it; no rules or examples (034)
+        self.assertEqual(names, ["web_search", "open_page", "download_file", "write_file", "calculate", "ask_user",
+                                 "update_plan"])
         here = [d["function"]["name"] for d in t.tool_definitions(s, [said("hi")])]
         self.assertTrue({"read_file", "list_folder", "find_files", "search_documents", "run_command"} <= set(here))
         for name in ("read_file", "list_folder", "find_files", "search_documents", "run_command"):
@@ -225,7 +227,7 @@ class ServerTests(Base):
         self.assertNotIn("options", payload)  # the context size is for the graphics card here
         self.assertEqual(payload["think"], "high")
         self.assertIs(server.chat_payload(self.ask([said("hello")], think=False))["think"], False)
-        self.assertEqual([d["function"]["name"] for d in payload["tools"]], ["web_search", "open_page", "download_file", "write_file", "ask_user", "update_plan"])
+        self.assertEqual([d["function"]["name"] for d in payload["tools"]], ["web_search", "open_page", "download_file", "write_file", "calculate", "ask_user", "update_plan"])
         self.assertNotIn(self.root, payload["messages"][0]["content"])
         local = server.chat_payload(self.ask([said("hello")], model="gemma", think=True))
         self.assertEqual(local["options"], {"num_ctx": models.DEFAULT_CTX})
