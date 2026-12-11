@@ -40,11 +40,13 @@
     sliders: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
     chat: "M5 5h14v10H10l-5 4z",
     speak: "M5 9h3l5-4v14l-5-4H5zM16.5 8.5a5 5 0 0 1 0 7",
+    up: "M6 15l6-6 6 6",  // spec 023
+    down: "M6 9l6 6 6-6",
     spark: "M12 4c.6 4.6 3.4 7.4 8 8-4.6.6-7.4 3.4-8 8-.6-4.6-3.4-7.4-8-8 4.6-.6 7.4-3.4 8-8z",
   };
   const TOOL_ICON = {
     list_folder: "folder", find_files: "search", read_file: "file", web_search: "globe",
-    open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", pc_info: "terminal", search_documents: "search", search_mail: "search", read_mail: "file", ask_user: "ask", use_skill: "file", read_skill_file: "file",
+    open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", pc_info: "terminal", search_documents: "search", search_mail: "search", read_mail: "file", ask_user: "ask", update_plan: "steps", use_skill: "file", read_skill_file: "file",
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -126,7 +128,7 @@
   const els = {
     app: $("app"), list: $("chatList"), sideFoot: $("sideFoot"), scrim: $("scrim"),
     title: $("chatTitle"), model: $("modelPick"), status: $("status"), statusText: $("statusText"),
-    thread: $("thread"), messages: $("messages"), notice: $("notice"),
+    thread: $("thread"), messages: $("messages"), notice: $("notice"), planCard: $("planCard"),
     form: $("composer"), input: $("input"), send: $("sendBtn"), attach: $("attachBtn"), file: $("fileInput"),
     folderBtn: $("folderBtn"), chatFolders: $("chatFolders"),
     pending: $("attachments"), thinkWrap: $("thinkWrap"), think: $("thinkToggle"), toast: $("toast"),
@@ -496,8 +498,10 @@
       return;
     }
     const answering = !!state.pendingAnswer && !!els.input.value.trim();
-    say(answering ? "Answer" : state.busy ? "Stop" : "Send");
-    els.send.classList.toggle("stop", state.busy && !answering);
+    // Spec 024: while it works, words in the box make the button "Send": the message joins at the next step.
+    const adding = state.busy && !answering && (!!els.input.value.trim() || !!state.pending.length || !!state.pendingFiles.length);
+    say(answering ? "Answer" : adding ? "Send" : state.busy ? "Stop" : "Send");
+    els.send.classList.toggle("stop", state.busy && !answering && !adding);
     els.send.disabled = !state.busy && !els.input.value.trim() && !state.pending.length && !state.pendingFiles.length;
   }
 
@@ -517,6 +521,7 @@
     updateSend();
     renderStatus();
     renderPanel();
+    renderPlan();  // spec 023: open while it works, folded when it is done
   }
 
   function setPhase(phase) {
@@ -2680,10 +2685,73 @@
     if (!ui.panel.hidden && !panelBeside()) ui.panelClose.focus();
   }
 
+  // ---- spec 023: the assistant's plan as a checklist (the update_plan tool)
+  // The newest plan of the newest task: after the owner's last message, so a new message clears it.
+  function newestPlan(chat) {
+    for (let i = chat.messages.length - 1; i >= 0; i--) {
+      const m = chat.messages[i];
+      if (m.role === "user" && !m.mid) return null;
+      if (m.role === "tool" && Array.isArray(m.plan) && m.plan.length) return m.plan;
+    }
+    return null;
+  }
+  // the steps taken since the owner's last message
+  function stepsThisTask(chat) {
+    let n = 0;
+    for (let i = chat.messages.length - 1; i >= 0 && !(chat.messages[i].role === "user" && !chat.messages[i].mid); i--) {
+      if (chat.messages[i].role === "tool") n++;
+    }
+    return n;
+  }
+  const planCount = (plan) => plan.filter((s) => s.status === "done").length + " of " + plan.length + " done";
+  // done: a tick; now: moving dots while it works (else a ring); to do: an empty ring
+  function planList(plan, live) {
+    const list = el("ul", "cp-steps plan-list");
+    for (const s of plan) {
+      const kind = s.status === "done" ? "done" : s.status === "now" ? (live ? "run" : "now") : "next";
+      const li = el("li", kind);
+      if (kind === "done") li.append(icon("check", 14));
+      else if (kind === "run") li.append(dots());
+      else li.append(el("i", "cp-ring"));
+      const t = el("span", null, s.step);
+      t.dir = "auto";
+      t.title = s.step;
+      li.append(t);
+      list.append(li);
+    }
+    return list;
+  }
+  // Pinned above the message box. Open while the assistant works, folded once it is done; the owner's own
+  // click wins until the next task.
+  let planOpen = null, planTask = null;
+  function renderPlan() {
+    const card = els.planCard;
+    if (!card) return;
+    const chat = state.chat, plan = chat && hasChat() ? newestPlan(chat) : null;
+    // a task is the owner's last message: a click to fold or open holds until the next one
+    const task = chat ? chat.id + ":" + chat.messages.filter((m) => m.role === "user" && !m.mid).length : null;
+    if (task !== planTask) { planTask = task; planOpen = null; }
+    if (!plan) { card.hidden = true; return; }
+    const live = state.busy && state.chat === chat;
+    const open = planOpen === null ? live : planOpen;
+    const head = el("button", "plan-head");
+    head.type = "button";
+    head.setAttribute("aria-expanded", open ? "true" : "false");
+    head.append(icon("steps", 15), el("b", null, "Plan"), el("span", "plan-count", planCount(plan)));
+    const now = plan.find((s) => s.status === "now");
+    const t = el("span", "plan-now", !open && now && live ? now.step : "");
+    t.dir = "auto";
+    head.append(t, icon(open ? "down" : "up", 14));
+    head.addEventListener("click", () => { planOpen = !open; renderPlan(); });
+    card.replaceChildren(head);
+    if (open) card.append(planList(plan, live));
+    card.hidden = false;
+  }
+
   // The steps of the newest answer (after the owner's last message): done, refused, failed, running, waiting.
   function newestRun(chat) {
     let start = chat.messages.length - 1;
-    while (start >= 0 && chat.messages[start].role !== "user") start--;
+    while (start >= 0 && !(chat.messages[start].role === "user" && !chat.messages[start].mid)) start--;
     const rows = [];
     let pending = [];
     for (let i = start + 1; i < chat.messages.length; i++) {
@@ -2723,6 +2791,12 @@
     const chat = state.chat, has = hasChat(), remote = !!state.settings.remote;
     const sec = (title) => { const s = el("section", "cp-sec"); s.append(el("h3", null, title)); return s; };
     const parts = [];
+    const plan = has ? newestPlan(chat) : null;
+    if (plan) {  // spec 023
+      const s = sec("Plan · " + planCount(plan));
+      s.append(planList(plan, state.busy && state.chat === chat));
+      parts.push(s);
+    }
     // what the assistant is doing, or did for the newest answer
     if (!has) {
       const s = sec("Working now");
@@ -3236,12 +3310,13 @@
       case "write_file": return "Saving " + baseName(a.path);
       case "edit_file": return "Changing " + baseName(a.path);
       case "pc_info": return "Reading this PC's details";
-      case "run_command": return "Wants to run a command";
+      case "run_command": return a.purpose ? "Command: " + String(a.purpose).replace(/\s+/g, " ").trim().replace(/\.$/, "") : "Wants to run a command";
       case "download_file": return "Wants to download " + (a.name || baseName(String(a.url || "").split("?")[0]) || "a file");
       case "search_documents": return 'Searching your documents: "' + (a.query || "") + '"';
       case "search_mail": return a.query ? 'Searching your mail: "' + a.query + '"' : "Looking at your newest mail";
       case "read_mail": return "Reading a mail";
       case "ask_user": return "Has a question for you";
+      case "update_plan": return "Writing the plan";
       case "use_skill": return "Opening the skill " + (a.name || "");
       case "read_skill_file": return "Reading " + baseName(a.path) + " of the skill " + (a.name || "");
       default: return "Using " + call.name;
@@ -3266,13 +3341,18 @@
     const body = el("div", "step-body");
     box.append(head, body);
     const args = call.arguments || {};
+    // The command is shown from the start, not only when it has finished: with "Allow in this chat" no card
+    // shows it, and the owner wants to see what runs while it runs. setResult replaces this with the result.
+    const shown = call.name === "run_command" && args.command;
+    if (shown) body.append(el("div", "step-cap", "Command"), preBlock(String(args.command), true));
     let timer = 0;
     return {
       node: box, body,
       // In progress: dots and, after two seconds, how long it has been running.
       working(text) {
         box.classList.add("working");
-        if (text) label.textContent = text;
+        if (shown) box.open = true;
+        if (text) label.textContent = text + (shown && args.purpose ? ": " + String(args.purpose).replace(/\.$/, "") : "");
         const started = Date.now();
         const clock = el("span", "step-clock");
         flag.replaceChildren(dots(), clock);
@@ -3292,6 +3372,7 @@
         clearInterval(timer);
         box.classList.remove("working", "asking");
         box.classList.add("done");
+        if (shown) box.open = false;  // opened while it ran; finished steps stay folded as before
         // A refusal is the app protecting the owner, not something broken: shown calm, with a shield.
         const blocked = m.ok === false && /^Refused/.test(m.label || "");
         box.classList.toggle("failed", m.ok === false && !blocked);
@@ -3310,6 +3391,10 @@
           requestAnimationFrame(() => { if (action && box.isConnected) box.after(action); });
         }
         body.replaceChildren();
+        if (Array.isArray(m.plan)) {  // spec 023: the plan as it was at this step
+          body.append(planList(m.plan, false));
+          return;
+        }
         if (call.name === "run_command" && args.command) {
           body.append(el("div", "step-cap", "Command"), preBlock(String(args.command), true));
         } else if (call.name === "write_file" && typeof args.content === "string") {
@@ -3347,6 +3432,7 @@
     edit_file: ["changed a file once", "changed files # times"],
     download_file: ["downloaded 1 file", "downloaded # files"], use_skill: ["opened 1 skill", "opened # skills"],
     read_skill_file: ["read 1 skill file", "read # skill files"], ask_user: ["asked you 1 question", "asked you # questions"],
+    update_plan: ["updated the plan once", "updated the plan # times"],
   };
 
   function stepsSummary(rows) {
@@ -3738,12 +3824,24 @@
         });
       }
     });
+    for (const q of queued.filter((x) => x.chat === chat.id)) {  // spec 024
+      const node = userNode(q.msg);
+      node.classList.add("queued");
+      const note = el("div", "queued-note");
+      const cancel = el("button", "cp-link", "Cancel");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => cancelQueued(q));
+      note.append(el("span", null, "Sends at the next step"), cancel);
+      node.append(note);
+      els.messages.append(node);
+    }
     const last = chat.messages[n - 1];
     const unfinished = last.role !== "assistant" || (last.tool_calls && last.tool_calls.length);
     if (!state.busy && unfinished) {
       els.messages.append(retryRow(opts.error || (last.role === "user" ? "No reply yet." : "This reply was not finished."), !!opts.error));
     }
     foldSteps();
+    renderPlan();
     els.thread.scrollTop = opts.keepScroll && !stick ? top : els.thread.scrollHeight;
     return pending;
   }
@@ -3787,6 +3885,11 @@
     let content = m.content;
     for (const f of m.files || []) {
       content += "\n\n[Attached document: " + f.name + (f.cut ? " (only its first part)" : "") + "]\n" + f.text + "\n[End of " + f.name + "]";
+    }
+    if (m.mid) {
+      // Spec 024: written while the model worked. Without this, a small model answered only this and dropped
+      // the task it was on (measured 11 Dec 2026, gemma4).
+      content = "[Written while you were working. Take it into account, and still finish everything asked above.]\n" + content;
     }
     const out = { role: "user", content };
     if (m.at) out.at = m.at;  // when it was sent: the server puts the time before it for the model (spec 021)
@@ -4012,10 +4115,18 @@
         if (res.cancelled) cancelled = true;
         const step = { role: "tool", tool_name: calls[i].name, content: String(res.content || ""), label: String(res.label || ""), ok: res.ok === true };
         if (res.allowed === true) step.allowed = true;  // a web step the owner allowed on its card (spec 010)
+        if (Array.isArray(res.plan)) step.plan = res.plan;  // spec 023: the checklist above the message box
+        else if (!newestPlan(chat) && stepsThisTask(chat) === 1) {
+          // Spec 023: small models often skip the plan (measured 11 Dec 2026: mimo-v2.6 never called it). At the
+          // second step of a task with no plan, its result reminds the model once.
+          step.content += "\n\n[From the app: this task has several steps. If more are coming, call update_plan "
+            + "now with your plan, so the user can follow it.]";
+        }
         chat.messages.push(step);
         if (rows[i]) rows[i].setResult(step);
-        if (state.chat === chat) renderChip();
+        if (state.chat === chat) { renderChip(); if (step.plan) { renderPlan(); renderPanel(); } }
       }
+      if (!cancelled && !ctrl.signal.aborted && joinQueued(chat)) done.clear();  // spec 024: read before going on
       chat.updated = Date.now();
       saveChat(chat);
       if (cancelled || ctrl.signal.aborted) break;
@@ -4231,7 +4342,11 @@
   }
 
   function startReply(chat) {
-    state.gen = generate(chat).finally(() => { state.gen = null; });
+    const gen = generate(chat).finally(() => {
+      if (state.gen === gen) state.gen = null;
+      sendQueued();  // spec 024
+    });
+    state.gen = gen;
   }
 
   async function stop() {
@@ -4240,14 +4355,83 @@
     if (state.gen) await state.gen;
   }
 
+  // Spec 024: the owner's messages written while the assistant works. Shown at once under the steps; they join
+  // the chat at the next step, so the model reads them before it goes on. Any left when it is done (or
+  // stopped) are sent then as a new message.
+  const queued = [];  // { chat: id, msg }
+  function takeBox() {
+    const text = els.input.value.trim();
+    const images = state.pending.slice();
+    const files = state.pendingFiles.slice();
+    if (!text && !images.length && !files.length) return null;
+    const msg = { role: "user", content: text || (files.length ? "Summarize the attached document." : "What is in this picture?"),
+      at: Date.now() };  // the model reads the time of day from it (spec 021)
+    if (images.length) msg.images = images;
+    if (files.length) msg.files = files;
+    els.input.value = "";
+    state.pending = [];
+    state.pendingFiles = [];
+    renderPending();
+    autoGrow();
+    return { msg, text, files };
+  }
+  function queueMessage() {
+    if (!state.busy || !state.chat || recorder.active) return false;
+    const taken = takeBox();
+    if (!taken) return false;
+    queued.push({ chat: state.chat.id, msg: taken.msg });
+    renderThread({ keepScroll: true });
+    updateSend();
+    return true;
+  }
+  // At the end of a step: the waiting messages of this chat join it (marked, so the task and its plan go on).
+  function joinQueued(chat) {
+    let joined = false;
+    for (let i = 0; i < queued.length; i++) {
+      if (queued[i].chat !== chat.id) continue;
+      chat.messages.push(Object.assign(queued[i].msg, { mid: true }));
+      queued.splice(i--, 1);
+      joined = true;
+    }
+    return joined;
+  }
+  // The reply is over: what still waits for the open chat is sent now; for another chat it is put back in the box.
+  function sendQueued() {
+    const chat = state.chat, mine = chat ? queued.filter((q) => q.chat === chat.id) : [];
+    const lost = queued.filter((q) => !chat || q.chat !== chat.id);
+    queued.length = 0;
+    if (lost.length && !els.input.value.trim()) {
+      els.input.value = lost.map((q) => q.msg.content).join("\n\n");
+      autoGrow();
+      toast("Your message was not sent: the chat changed. It is back in the message box.");
+    }
+    if (!mine.length || state.busy) { updateSend(); return; }
+    for (const q of mine) chat.messages.push(q.msg);
+    chat.updated = Date.now();
+    saveChat(chat);
+    startReply(chat);
+  }
+  function dropQueued() {
+    if (!queued.length) return;
+    const words = queued.map((q) => q.msg.content).join("\n\n");
+    queued.length = 0;
+    if (!els.input.value.trim()) { els.input.value = words; autoGrow(); }
+    updateSend();
+  }
+  function cancelQueued(q) {
+    const i = queued.indexOf(q);
+    if (i < 0) return;
+    queued.splice(i, 1);
+    if (!els.input.value.trim()) { els.input.value = q.msg.content; autoGrow(); els.input.focus(); }
+    renderThread({ keepScroll: true });
+    updateSend();
+  }
+
   function send() {
     if (state.busy) return;
     speaker.stop();   // a new message ends the reading of the last reply
     unlockSound();    // sound may only start after a tap or a key press; this is one
-    const text = els.input.value.trim();
-    const images = state.pending.slice();
-    const files = state.pendingFiles.slice();
-    if (!text && !images.length && !files.length) return;
+    if (!els.input.value.trim() && !state.pending.length && !state.pendingFiles.length) return;
     clearTimeout(warmTimer);  // the message itself wakes the model now
     const model = currentModel();
     if (!model) {
@@ -4259,18 +4443,10 @@
       chat = state.chat = { id: newId(), title: "", model, created: Date.now(), updated: Date.now(), messages: [] };
     }
     chat.model = model;
-    const msg = { role: "user", content: text || (files.length ? "Summarize the attached document." : "What is in this picture?"),
-      at: Date.now() };  // the model reads the time of day from it (spec 021)
-    if (images.length) msg.images = images;
-    if (files.length) msg.files = files;
+    const { msg, text, files } = takeBox();
     chat.messages.push(msg);
     if (!chat.title) chat.title = makeTitle(text) || (files.length ? files[0].name : "Picture");
     chat.updated = Date.now();
-    els.input.value = "";
-    state.pending = [];
-    state.pendingFiles = [];
-    renderPending();
-    autoGrow();
     hideNotice();
     saveChat(chat);
     startReply(chat);
@@ -4294,6 +4470,7 @@
   }
 
   async function openChat(id) {
+    dropQueued();  // spec 024: not sent into the chat being left
     await stop();
     state.pick = "";
     try {
@@ -4337,6 +4514,7 @@
   }
 
   async function newChat() {
+    dropQueued();  // spec 024: not sent into the chat being left
     await stop();
     state.pick = "";
     state.chat = null;
@@ -4352,7 +4530,7 @@
 
   async function deleteChat(c) {
     const wasOpen = !!state.chat && state.chat.id === c.id;
-    if (wasOpen) await stop();
+    if (wasOpen) { dropQueued(); await stop(); }
     try {
       await api("/api/chats/" + c.id, { method: "DELETE" });
     } catch (e) {
@@ -4662,14 +4840,14 @@
     e.preventDefault();
     if (recorder.active) { recorder.finish(true); return; }
     if (answerFromBox()) return;
-    if (state.busy) stop(); else send();
+    if (state.busy) { if (!queueMessage()) stop(); } else send();
   });
   els.input.addEventListener("input", () => { autoGrow(); updateSend(); wakeSoon(); });
   els.input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       if (answerFromBox()) return;
-      if (!state.busy) send();
+      if (!state.busy) send(); else queueMessage();
     }
   });
   els.input.addEventListener("paste", (e) => {

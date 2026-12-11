@@ -2138,6 +2138,53 @@ def ask_user(args: dict) -> dict:
     return {"ask": True, "question": question, "options": options[:4], "recommended": recommended, "why": why}
 
 
+# Spec 023: the assistant's plan, shown to the owner as a checklist that ticks off. It changes nothing on the PC.
+PLAN_TOOL = _tool(
+    "update_plan", "Show the user your plan as a checklist. For a task of 3 or more steps, call it first with all "
+    "the steps, then again each time a step is finished, and once more before your final answer with every "
+    "finished step done, so the user sees your progress. Send the whole list every time. Do not use it for a "
+    "simple question.",
+    {"steps": {"type": "array", "description": "The whole plan, in order, at most 10 steps",
+               "items": {"type": "object", "properties": {
+                   "step": {"type": "string", "description": "A few words, in the user's language"},
+                   "status": {"type": "string", "enum": ["done", "now", "todo"],
+                              "description": "done, now (the one you are doing) or todo"}},
+                   "required": ["step", "status"]}}},
+    ["steps"])
+
+PLAN_STEPS, PLAN_TEXT = 10, 120
+
+
+def update_plan(args: dict) -> dict:
+    """The plan as the page shows it. Only one step is "now": the first so marked."""
+    raw = args.get("steps")
+    if not isinstance(raw, list):
+        raise ToolError("Give the plan as a list of steps.", "No plan was given")
+    plan: list[dict] = []
+    for item in raw:
+        if isinstance(item, str):  # some models send plain text steps
+            item = {"step": item, "status": "todo"}
+        if not isinstance(item, dict):
+            continue
+        text = " ".join(str(item.get("step") or item.get("text") or "").split())[:PLAN_TEXT]
+        status = str(item.get("status") or "todo").strip().lower()
+        status = {"in_progress": "now", "doing": "now", "completed": "done", "pending": "todo"}.get(status, status)
+        if text:
+            plan.append({"step": text, "status": status if status in ("done", "now", "todo") else "todo"})
+    plan = plan[:PLAN_STEPS]
+    if not plan:
+        raise ToolError("Give at least one step, each with a few words.", "The plan had no steps")
+    now = next((i for i, s in enumerate(plan) if s["status"] == "now"), None)
+    for i, s in enumerate(plan):
+        if s["status"] == "now" and i != now:
+            s["status"] = "todo"
+    done = sum(s["status"] == "done" for s in plan)
+    doing = plan[now]["step"] if now is not None else ""
+    return {"ok": True, "plan": plan, "label": f"Plan: {done} of {len(plan)} done",
+            "content": f"The user sees your plan: {done} of {len(plan)} steps done"
+                       + (f", now: {doing}." if doing else ".") + " Call update_plan again when a step is finished."}
+
+
 # ---------------------------------------------------------------- web steps in a chat that read the owner's files
 
 _web_asks: dict[str, dict] = {}  # spec 010: one card per web step, answered once, within APPROVAL_SECONDS
@@ -2204,7 +2251,8 @@ def tool_definitions(settings: dict, messages=None, remote: bool = False, cloud:
     offered = [definition for name, (needs, _, definition) in TOOLS.items()
                if _on(needs, settings) and privacy_block(name, settings, messages) != "files"  # web: asks first
                and not phone_block(name, settings, remote) and not cloud_closes(name, settings, cloud)]
-    return offered + [ASK_TOOL] if offered else []  # with tools to choose from, it may also ask the owner
+    # with tools to choose from, it may also ask the owner, and show its plan (spec 023)
+    return offered + [ASK_TOOL, PLAN_TOOL] if offered else []
 
 
 def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
@@ -2252,7 +2300,11 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
                      "permission in words: the app itself shows your command to the user and asks them to allow "
                      "it. Say in one short sentence what the command does. Prefer commands that only look things "
                      "up. The folder limits above are for the file tools only; they do not stop a command the "
-                     "user allows.")
+                     "user allows. Commands reach whatever a program on this PC can reach: other programs, their "
+                     "own tools (for example adb for an Android emulator such as MuMu Player), saved files and "
+                     "settings, a screenshot of the screen. So never tell the user you have no access to "
+                     "something on this PC, or cannot see it: find a command that looks, and run it. Only if "
+                     "the commands you tried failed, say what you tried and what stopped you.")
     if access["documents"]:
         names = ", ".join(os.path.basename(f.rstrip("\\/")) for f in settings["doc_folders"]) or "none yet"
         lines.append(f"- Searching the user's document library with search_documents (folders: {names}). For any "
@@ -2331,6 +2383,11 @@ RULES = [
     "in plain text: call ask_user. Every question you need answered before you can go on goes through "
     "ask_user, with one short question, 2 to 4 likely answers in `options`, and your own choice in "
     "`recommended`. Never ask permission to use a tool; just use it.",
+    "- When the user asks for a task that needs 3 or more steps (for example: look at, then read, then "
+    "summarise), your very first tool call is update_plan with all your steps, the first one marked now. "
+    "After each step is finished, call update_plan again with that step done and the next one now, together "
+    "with the next step's own tool. Just before your final answer, call it once more with every step you "
+    "finished marked done. The user watches this checklist. Simple questions need no plan.",
 ]
 
 
@@ -2361,9 +2418,9 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
 
     `cloud`: a cloud model is answering this chat, so its tool results will be sent to Ollama's servers.
     """
-    if name == "ask_user":
+    if name in ("ask_user", "update_plan"):
         try:
-            return ask_user(args if isinstance(args, dict) else {})
+            return (ask_user if name == "ask_user" else update_plan)(args if isinstance(args, dict) else {})
         except ToolError as exc:
             return {"ok": False, "content": str(exc), "label": exc.label}
     entry = TOOLS.get(name) if isinstance(name, str) else None

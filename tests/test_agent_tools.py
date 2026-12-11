@@ -135,7 +135,7 @@ class SettingsTests(Base):
     def test_only_enabled_tools_are_offered(self):
         t.update_settings({"access": {"read": False, "web": True, "write": False, "commands": False}})
         names = [d["function"]["name"] for d in t.tool_definitions(t.load_settings())]
-        self.assertEqual(names, ["web_search", "open_page", "ask_user"])
+        self.assertEqual(names, ["web_search", "open_page", "ask_user", "update_plan"])
         t.update_settings({"access": {"web": False}})
         self.assertEqual(t.tool_definitions(t.load_settings()), [])
         self.assertFalse(self.tool("web_search", query="x")["ok"])
@@ -645,10 +645,34 @@ class AskTests(Base):
 
     def test_it_is_offered_only_next_to_other_tools(self):
         names = [d["function"]["name"] for d in t.tool_definitions(t.load_settings())]
-        self.assertEqual(names[-1], "ask_user")
+        self.assertEqual(names[-2:], ["ask_user", "update_plan"])
         self.assertIn("ask_user", t.system_prompt(self.settings))
+        self.assertIn("update_plan", t.system_prompt(self.settings))
         t.update_settings({"access": {k: False for k in t.ACCESS_KEYS}})
         self.assertEqual(t.tool_definitions(t.load_settings()), [])
+
+
+class PlanTests(Base):  # spec 023
+    def test_the_plan_as_the_page_shows_it(self):
+        res = self.tool("update_plan", steps=[
+            {"step": "  Find the\n files ", "status": "done"}, {"step": "Read them", "status": "now"},
+            {"step": "Write the summary", "status": "NOW"}, {"step": "", "status": "todo"}, {"step": "Check", "status": "odd"}])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["plan"], [{"step": "Find the files", "status": "done"}, {"step": "Read them", "status": "now"},
+                                       {"step": "Write the summary", "status": "todo"}, {"step": "Check", "status": "todo"}])
+        self.assertEqual(res["label"], "Plan: 1 of 4 done")
+        self.assertIn("now: Read them", res["content"])
+
+    def test_other_shapes_and_limits(self):
+        res = self.tool("update_plan", steps=["a", {"text": "b", "status": "completed"}, {"step": "c", "status": "in_progress"}, 7])
+        self.assertEqual([s["status"] for s in res["plan"]], ["todo", "done", "now"])
+        long = self.tool("update_plan", steps=[{"step": "x" * 300, "status": "todo"}] * 15)
+        self.assertEqual((len(long["plan"]), len(long["plan"][0]["step"])), (t.PLAN_STEPS, t.PLAN_TEXT))
+
+    def test_a_plan_without_steps_is_refused(self):
+        self.assertFalse(self.tool("update_plan", steps=[])["ok"])
+        self.assertFalse(self.tool("update_plan", steps="do it")["ok"])
+        self.assertFalse(self.tool("update_plan")["ok"])
 
     def test_the_model_is_told_to_look_at_the_pc_itself(self):
         prompt = t.system_prompt(self.settings)
