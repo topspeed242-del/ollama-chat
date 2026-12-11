@@ -91,6 +91,11 @@
 - [x] T034 `web/app.js`: picking a model in the menu wakes it (`wakeModel(true)`), not Auto; checked in the
   test copy: the Coder woke with an empty message box
 
+- [x] T035 `server.py` `warm_payload`: no empty message of the owner at the end of a wake-up. With it,
+  Qwen4 re-read up to 2,048 tokens after the wake-up (it can only go back to points the engine saved):
+  measured on Qwen4, a chat of 2,390 tokens, first word 8.1 s after the old wake-up, 0.33 s after the new;
+  `tests/test_warm.py` (14)
+
 **Converged** (11 Dec 2026, again after R7): every task is done, `python -m unittest discover -s tests`
 passes (with the redesign session's tests), `node tests/budget_test.js` 13, and the app on port 8770 runs
 this code since 10:39. An app window that was already open has to be loaded again to get the new page.

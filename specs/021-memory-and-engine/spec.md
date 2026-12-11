@@ -108,7 +108,8 @@ memory says so in the chat.
 ### R7. The model wakes up while the owner writes
 Asked by the owner on 11 Dec 2026 ("Yes, build it"). As soon as the owner types in the message box (or starts
 to speak), the page asks the server (`POST /api/warm`) to load the model the message will go to and let it
-read the chat so far: the chat's next request with the owner's message still empty, one token, not streamed.
+read the chat so far: the chat's next request up to where the owner's message will start, one token, not
+streamed (a new chat whose model refuses that gets an empty message of the owner).
 The real request starts with exactly that, so the engine keeps what it read and goes on from there.
 
 - Once per state of a chat: typing on does not ask again; a reply, another chat or four minutes do.
