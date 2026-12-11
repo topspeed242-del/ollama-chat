@@ -28,3 +28,16 @@ faster_whisper, ctranslate2, av, piper, pyyaml and their dependencies.
 ## Not in this repository
 
 `settings.json` (switches, folders, phone address), `chats/`, `backups/`, `index/` and logs stay on the PC.
+Your own Google sign-in file for the Gmail option (`google_client.json`) and its saved sign-in (`gmail_token.bin`)
+are also never part of the code: you make your own Google client (spec 019) and they stay on your PC.
+
+## Safety
+
+The app can read files, use the web and run PowerShell commands on the PC it runs on, so treat it like any
+program that has that power. Everything is off until you switch it on, commands and downloads ask first, and
+dangerous commands are refused (`agent_tools.py`). It listens on `127.0.0.1` only. Read the specs before you
+turn Access on, and use it at your own risk.
+
+## License
+
+MIT, see `LICENSE`.
