@@ -3389,10 +3389,11 @@
     warmTimer = setTimeout(wakeModel, 400);
   }
 
-  async function wakeModel() {
+  // `picked`: the owner just picked this model in the menu, which says as much as starting to write.
+  async function wakeModel(picked) {
     if (state.busy || state.engine !== "up" || state.card === "lost") return;
     const draft = els.input.value.trim();
-    if (!draft && !state.pending.length && !state.pendingFiles.length && !recorder.active) return;
+    if (!picked && !draft && !state.pending.length && !state.pendingFiles.length && !recorder.active) return;
     const chat = state.chat;
     let model = currentModel();
     if (isAuto()) {
@@ -4030,6 +4031,7 @@
     if (els.model.value !== "auto" && state.chat && !state.busy) state.chat.model = els.model.value;
     renderStatus();
     renderModelControls();
+    if (els.model.value !== "auto") wakeModel(true);  // spec 021: picking a model wakes it (Auto waits for words)
   });
   // The model menu: click or Enter opens it, arrows move, Escape or a click elsewhere closes it.
   els.modelBtn.addEventListener("click", () => setModelMenu(els.modelList.hidden));

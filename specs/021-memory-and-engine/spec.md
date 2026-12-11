@@ -112,6 +112,9 @@ read the chat so far: the chat's next request with the owner's message still emp
 The real request starts with exactly that, so the engine keeps what it read and goes on from there.
 
 - Once per state of a chat: typing on does not ask again; a reply, another chat or four minutes do.
+- Picking a model in the model menu wakes it too, before a word is written (asked by the owner on 11 Dec
+  2026, after a message to the 30 GB model took 51 s: 23 s to load it and 27 s to read the app's own
+  instructions at 165 tokens a second). Picking Auto does not: Auto knows its model only from the words.
 - In Auto, the model Auto picks for what is written so far. If the finished message goes to another model,
   its request gives the wake-up up at once; a request to the same model waits for it in Ollama's queue and
   finds the chat read.

@@ -88,6 +88,8 @@
   owner types and "Ready" after 17 s; the answer (right) came after about 0.8 s, thinking included, with
   18,816 tokens taken from the wake-up. In Auto the model Auto picks is woken (the Coder for "Write a python
   function") and the status says "Waking up" for it (a fix made in that check)
+- [x] T034 `web/app.js`: picking a model in the menu wakes it (`wakeModel(true)`), not Auto; checked in the
+  test copy: the Coder woke with an empty message box
 
 **Converged** (11 Dec 2026, again after R7): every task is done, `python -m unittest discover -s tests`
 passes (with the redesign session's tests), `node tests/budget_test.js` 13, and the app on port 8770 runs
