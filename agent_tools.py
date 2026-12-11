@@ -278,6 +278,7 @@ def public_settings(remote: bool = False) -> dict:
     settings["phone"] = {k: settings["phone"][k] for k in ("on", "commands", "host")}
     import skills as skill_book
     settings["skill_list"] = skill_book.for_page(settings)  # every skill on this PC, with on or off
+    settings["pool"] = _pool().public()  # spec 032: which free services have a key (never the key), where it is on
     return settings
 
 
@@ -285,6 +286,9 @@ def update_settings(change) -> dict:
     """Apply switches and folder removals sent by the page. Folders are only ever added by pick_folder."""
     if not isinstance(change, dict):
         return public_settings()
+    pool = change.get("pool_chat")  # spec 032: {"chat": id, "on": bool}, free cloud help in one chat (not saved)
+    if isinstance(pool, dict) and isinstance(pool.get("on"), bool):
+        _pool().switch(pool.get("chat"), pool["on"])
     with _lock:
         settings = load_settings()
         if isinstance(change.get("access"), dict):
@@ -2088,6 +2092,27 @@ def _helpers():
     import helpers  # spec 031: imported when first used (it imports this module)
     return helpers
 
+
+def _pool():
+    import free_pool  # spec 032: imported when first used (it imports this module)
+    return free_pool
+
+
+def _pool_on(chat) -> bool:
+    """Spec 032: the owner turned free cloud help on in this chat, and it has not run out."""
+    return bool(chat) and _pool().state(chat) is not None
+
+
+# Spec 032: one hard question to a larger model on a free cloud service (free_pool.py). Offered only to a model on
+# this PC, in a chat where the owner turned it on; every question waits for its own card with the exact text.
+POOL_TOOL = _tool(
+    "ask_free_model", "Ask a larger model on a free cloud service one hard question: difficult reasoning, maths, a "
+    "tricky piece of code, a plan you are not sure of. The user first sees your exact question and decides whether "
+    "it is sent. The other model sees only the question, nothing of this chat: write it in your own words, "
+    "complete, with everything it needs. Never copy from the user's files, documents, mail or command results, and "
+    "leave out names, paths and private details. At most 2 questions for one message of the user.",
+    {"question": {"type": "string", "description": "The whole question, in your own words"}}, ["question"])
+
 # Keeping the owner's files away from the web: once a chat has read private material, it may not use the
 # web, and once it has used the web, it may not read private material. A web page (or a document) then
 # cannot talk the assistant into sending the owner's files out through a search.
@@ -2310,6 +2335,8 @@ def tool_definitions(settings: dict, messages=None, remote: bool = False, cloud:
     offered = [definition for name, (needs, _, definition) in TOOLS.items()
                if _on(needs, settings) and privacy_block(name, settings, messages) != "files"  # web: asks first
                and not phone_block(name, settings, remote) and not cloud_closes(name, settings, cloud)]
+    if not cloud and _pool_on(settings.get("chat_id")):
+        offered.append(POOL_TOOL)  # spec 032
     # with tools to choose from, it may also ask the owner, and show its plan (spec 023)
     return offered + [ASK_TOOL, PLAN_TOOL] if offered else []
 
@@ -2394,6 +2421,11 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
     if _on(TOOLS["ask_helper"][0], settings):
         lines.append("- Giving a side task that only needs looking (many files, long documents, mail) to a helper "
                      "with ask_helper. It reports back, so your chat stays short.")
+    if not cloud and _pool_on(settings.get("chat_id")):  # spec 032; no count here, so this text stays the same
+        lines.append("- Asking a larger model on a free cloud service one hard question with ask_free_model, when a "
+                     "step is too hard for you (reasoning, maths, tricky code). The user sees your exact question "
+                     "and decides whether it is sent. Write it in your own words; never copy from the user's files, "
+                     "and leave out private details. Check its answer before you use it.")
     lines.append(CAN_ALWAYS)
     return "\n".join(lines + cannot_lines(settings) + METHOD + RULES)
 
@@ -2541,6 +2573,15 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
     if name in ("ask_user", "update_plan"):
         try:
             return (ask_user if name == "ask_user" else update_plan)(args if isinstance(args, dict) else {})
+        except ToolError as exc:
+            return {"ok": False, "content": str(exc), "label": exc.label}
+    if name == "ask_free_model":  # spec 032: free_pool.py makes the card; nothing is sent from here
+        if cloud:
+            return {"ok": False, "label": "Refused: free cloud help is for models on this PC",
+                    "content": "Refused: free cloud help is only for a model that runs on the user's PC."}
+        try:
+            return _pool().from_tool(args if isinstance(args, dict) else {}, for_chat(load_settings(), chat),
+                                     {"messages": messages, "chat": chat, "remote": remote})
         except ToolError as exc:
             return {"ok": False, "content": str(exc), "label": exc.label}
     entry = TOOLS.get(name) if isinstance(name, str) else None

@@ -42,6 +42,7 @@ import agent_tools
 import background
 import pictures
 import doc_search
+import free_pool
 import helpers
 import models as model_roles
 import voice
@@ -58,7 +59,8 @@ CHAT_PATH = re.compile(r"^/api/chats/([a-z0-9]{8,32})(/restore)?$")
 CHAT_FILE = re.compile(r"^([a-z0-9]{8,32})\.json$")
 CHAT_ID = re.compile(r"^[a-z0-9]{8,32}$")
 COMMAND_PATH = re.compile(r"^/api/command/([0-9a-f]{32})(/stop)?$")
-WEB_ASK_PATH = re.compile(r"^/api/web/([0-9a-f]{32})$")  # spec 010: the owner's answer to one web card
+WEB_ASK_PATH = re.compile(r"^/api/web/([0-9a-f]{32})$")
+POOL_ASK_PATH = re.compile(r"^/api/pool/([0-9a-f]{32})$")  # spec 032: Send / Don't send on a free cloud card  # spec 010: the owner's answer to one web card
 DOWNLOAD_PATH = re.compile(r"^/api/download/([0-9a-f]{32})(/stop)?$")  # spec 013: one download card
 
 # Set by configure(): the port and the folder that holds chats and settings.
@@ -861,7 +863,7 @@ def chat_payload(data, remote: bool = False) -> dict | None:
             known = _cloud_models.get(model) or check_cloud(settings)
             payload["think"] = model_roles.think_value(data["think"], known.get("think"))
     if data.get("tools") in (True, "finish", "final"):
-        if any(settings["access"].values()):
+        if any(settings["access"].values()) or (not cloud and free_pool.state(settings.get("chat_id"))):
             # The chat's earlier steps decide whether the web or the owner's files are closed in this chat.
             tools = agent_tools.tool_definitions(settings, history, remote, cloud)
             prompt = agent_tools.system_prompt(settings, history, cloud)
@@ -1557,6 +1559,26 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_dict()
             self.send_json(200, agent_tools.answer_web(m.group(1), body.get("allow") is True,
                                                        remote=self.remote, project=body.get("project") is True))
+            return True
+        m = POOL_ASK_PATH.match(path)
+        if m:
+            # Spec 032: the owner's answer to one free cloud card. Only Send lets the question leave this PC.
+            body = self.read_dict()
+            self.send_json(200, free_pool.answer(m.group(1), body.get("allow") is True,
+                                                 gone=lambda: page_gone(self.connection)))
+            return True
+        if path in ("/api/pool/key", "/api/pool/check"):
+            # Spec 032: the owner pastes a key, or checks one, at the PC only. A key is never sent back.
+            if not self.pc_only():
+                body = self.read_dict()
+                try:
+                    if path.endswith("key"):
+                        free_pool.set_key(body.get("service"), body.get("key"))
+                        self.send_json(200, agent_tools.public_settings(self.remote))
+                    else:
+                        self.send_json(200, free_pool.check(body.get("service")))
+                except free_pool.PoolError as exc:
+                    self.send_json(400, {"error": str(exc)})
             return True
         m = COMMAND_PATH.match(path)
         if m and m.group(2):

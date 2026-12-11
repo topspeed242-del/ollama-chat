@@ -25,6 +25,7 @@ SECTION_OF = {
     "run_command": "commands", "pc_info": "commands",
     "search_mail": "mail", "read_mail": "mail",
     "use_skill": "skills", "read_skill_file": "skills",
+    "ask_free_model": "phone",  # spec 032: free cloud help is in the Phone and cloud section
 }
 
 

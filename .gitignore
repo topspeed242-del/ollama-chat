@@ -4,6 +4,8 @@ settings.json.tmp
 google_client.json
 gmail_token.bin
 gmail_token.bin.tmp
+free_keys.dat
+free_keys.dat.tmp
 chats/
 backups/
 index/

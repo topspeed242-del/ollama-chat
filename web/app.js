@@ -50,6 +50,7 @@
     list_folder: "folder", find_files: "search", read_file: "file", web_search: "globe",
     open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", pc_info: "terminal", search_documents: "search", search_mail: "search", read_mail: "file", ask_user: "ask", update_plan: "steps", use_skill: "file", read_skill_file: "file",
     ask_helper: "spark",  // spec 031: a helper model does a side task
+    ask_free_model: "cloud",  // spec 032: one question to a free cloud model
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -957,6 +958,8 @@
   }
 
   const anyAccess = () => ACCESS.some((a) => state.settings.access[a.key]);
+  // Spec 032: free cloud help is on in this chat (the server turns it off after a few questions or hours).
+  const poolOn = (chat = state.chat) => !!chat && !!(((state.settings.pool || {}).chats || {})[chat.id]);
 
   function accessNote(text, bad) {
     els.accessNote.textContent = text || "";
@@ -1652,6 +1655,8 @@
     if (cloudName(s)) {
       outs.splice(2, 0, ["cloud", "Cloud model", "A chat you give to Cloud is answered on Ollama's servers.", s.cloud_on !== false, "phone", "cloud"]);
     }
+    outs.splice(cloudName(s) ? 3 : 2, 0, ["cloud", "Free cloud help", "A question you send from its card goes to a free "
+      + "cloud service. Only in the chats where you turn it on.", poolOn(), "phone", "pool"]);  // spec 032
     const [outBox, outRows] = group("What goes out of this PC", { find: "out" });
     for (const [mark, name, text, live, tab, part] of outs) {
       outRows.append(row({ icon: mark, name, sub: text, tag: pill(live ? "On" : "Off", live ? "on" : ""),
@@ -1666,6 +1671,7 @@
     else panel.append(phoneRow(s));
     const cloud = cloudRow(s);
     if (cloud) panel.append(cloud);
+    panel.append(poolRow(s));  // spec 032
   }
 
   // ---- Activity: the steps the assistant took, from the saved chats (access_center.activity)
@@ -2186,6 +2192,107 @@
     again.addEventListener("click", () => { line.textContent = "Checking the sign-in"; again.disabled = true; refreshCloud(); });
     actions.append(again);
     refreshStatus();  // the model list follows the sign-in
+  }
+
+  // ---- spec 032: free cloud help. A hard question goes to a larger model on a free service, one question at a
+  // time and only after the owner presses Send on its card. The keys are the owner's own: the page only ever
+  // learns whether one is saved, and adds or removes them at the PC.
+  const poolLeft = (live) => "On: " + plural(live.left, "question") + " left, until "
+    + new Date(live.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + ".";
+
+  function poolRow(s) {
+    const pool = s.pool || { services: [], chats: {}, questions: 5, hours: 3 };
+    const remote = !!s.remote, live = state.chat ? (pool.chats || {})[state.chat.id] : null;
+    const keyed = pool.services.some((x) => x.key);
+    const b = block({
+      icon: "cloud", title: "Free cloud help in this chat", on: !!live, find: "pool",
+      short: live ? poolLeft(live) : "A larger free model for a hard question. Each question waits for your Send.",
+      sw: keyed || live ? makeSwitch(!!live, "Free cloud help in this chat", switchPool) : null,
+      facts: [["out", "Only the question shown on its card leaves this PC, and only after you press Send."],
+        ["care", "Free services may keep what they receive. Google uses free-tier requests to improve its products."],
+        ["limit", "It turns itself off after " + pool.questions + " questions or " + pool.hours
+          + " hours. A question that copies from your files is refused."],
+        ["does", "Groq is asked first, then Cerebras, OpenRouter and Google Gemini, when one is busy or used up."]],
+      off: keyed ? "" : remote ? "No key is saved yet. Keys are added at the PC."
+        : "Add a key below first. Each service gives one free with your own account.",
+    });
+    const [box, list] = group("Your free service keys", { find: "poolkeys", note: remote
+      ? "Keys are added and removed at the PC."
+      : "Make a free account at a service yourself, copy its key and paste it here. Keys stay locked on this PC, "
+        + "and the app never shows them again." });
+    for (const x of pool.services) {
+      const sub = !x.key ? "No key yet" : x.refused ? "Key saved, but " + x.refused + "."
+        : "Key saved" + (x.model ? " · asks " + x.model : "");
+      list.append(row({ icon: x.key ? "check" : "cloud", name: x.name, sub, actions: remote ? [] : keyActs(x) }));
+    }
+    b.append(box);
+    return b;
+  }
+
+  function keyActs(x) {
+    if (x.key) {
+      return [ghostBtn("Check", (b) => checkKey(x, b), null, "check:" + x.id),
+        sureBtn("Remove", () => saveKey(x, ""), null, "remove:" + x.id)];
+    }
+    const acts = [];
+    if (typeof x.keys_url === "string" && x.keys_url.startsWith("https://")) {
+      const get = el("a", "ghost ac-act", "Get a key");
+      get.href = x.keys_url;
+      get.target = "_blank";
+      get.rel = "noopener noreferrer";
+      acts.push(get);
+    }
+    const field = el("input", "pool-key");
+    field.type = "password";
+    field.autocomplete = "off";
+    field.spellcheck = false;
+    field.placeholder = "Paste the key";
+    field.setAttribute("aria-label", x.name + " key");
+    field.dataset.k = "key:" + x.id;
+    const save = ghostBtn("Save", () => {
+      const value = field.value;
+      field.value = "";  // the key does not stay in the page
+      if (value.trim()) saveKey(x, value);
+    }, null, "save:" + x.id);
+    field.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); save.click(); } });
+    return [...acts, field, save];
+  }
+
+  async function saveKey(x, key) {
+    accessNote("");
+    let note = "", bad = false;
+    try {
+      state.settings = await api("/api/pool/key", { method: "POST", body: { service: x.id, key } });
+      note = key ? x.name + " key saved. Press Check to try it: no question is sent." : x.name + " key removed.";
+    } catch (e) {
+      note = e.message;
+      bad = true;
+    }
+    renderAccess();
+    renderChip();
+    accessNote(note, bad);
+  }
+
+  async function checkKey(x, button) {
+    button.disabled = true;
+    accessNote("Checking " + x.name + ". No question is sent.");
+    let res;
+    try { res = await api("/api/pool/check", { method: "POST", body: { service: x.id } }); } catch (e) { res = { ok: false, error: e.message }; }
+    try { state.settings = await api("/api/settings"); } catch { /* keep the last known settings */ }
+    renderAccess();
+    accessNote(res.ok ? x.name + " works. It would ask " + res.model + "." : res.error, !res.ok);
+  }
+
+  async function switchPool(on) {
+    if (!state.chat && on) {  // a new chat gets its id now, as when it is given a folder
+      state.chat = { id: newId(), title: "", model: currentModel(), created: Date.now(), updated: Date.now(), messages: [] };
+    }
+    if (!state.chat) return;
+    const id = state.chat.id;
+    await changeSettings({ pool_chat: { chat: id, on } });
+    const now = poolOn(state.chat);
+    if (on && !now) accessNote("Free cloud help could not be turned on: no key is saved.", true);
+    else if (now === on) toast(on ? "Free cloud help is on in this chat. Each question waits for your Send." : "Free cloud help is off in this chat.");
   }
 
   function makeSwitch(checked, label, onChange) {
@@ -3567,6 +3674,10 @@
         const task = String(a.task || "").replace(/\s+/g, " ").trim();
         return "Helper: " + (task.length > 90 ? task.slice(0, 87) + "..." : task || "a side task");
       }
+      case "ask_free_model": {  // spec 032
+        const question = String(a.question || "").replace(/\s+/g, " ").trim();
+        return "Free cloud model: " + (question.length > 90 ? question.slice(0, 87) + "..." : question || "a question");
+      }
       default: return "Using " + call.name;
     }
   }
@@ -3682,6 +3793,7 @@
     read_skill_file: ["read 1 skill file", "read # skill files"], ask_user: ["asked you 1 question", "asked you # questions"],
     update_plan: ["updated the plan once", "updated the plan # times"],
     ask_helper: ["asked a helper once", "asked helpers # times"],  // spec 031
+    ask_free_model: ["asked a free cloud model once", "asked a free cloud model # times"],  // spec 032
   };
 
   function stepsSummary(rows) {
@@ -3868,6 +3980,43 @@
     });
   }
 
+  // Spec 032: the assistant wants to ask a free cloud model. Shows the exact question and where it goes, and waits
+  // for Send / Don't send (the safe answer has the focus). The chat's permission mode never skips this card.
+  function askPool(row, offer, signal) {
+    return new Promise((resolve, reject) => {
+      const card = el("div", "approval");
+      const send = el("button", "btn", "Send");
+      send.type = "button";
+      const deny = el("button", "btn", "Don't send");
+      deny.type = "button";
+      const actions = el("div", "approval-actions");
+      actions.append(send, deny);
+      const to = (offer.to || []).join(", then ") || "a free cloud service";
+      const left = Number.isInteger(offer.left) ? " " + plural(offer.left, "question") + " left in this chat." : "";
+      const lead = el("p", "approval-lead", "The assistant wants to ask a free cloud model this question:");
+      const risk = el("p", "risk reads");
+      risk.append(icon("cloud", 15), el("span", null, "Only this text leaves your PC. It goes to " + to
+        + " (the first that answers). Free services may keep what they receive." + left));
+      card.append(lead, preBlock(offer.sends), risk, actions);
+      row.pause();
+      row.node.classList.add("asking");
+      row.node.open = true;
+      row.body.replaceChildren(card);
+      setPhase("waiting");
+      card.scrollIntoView({ block: "nearest" });
+      deny.focus();
+      const done = (settle, value) => {
+        signal.removeEventListener("abort", onAbort);
+        actions.remove();
+        settle(value);
+      };
+      const onAbort = () => done(reject, Object.assign(new Error("stopped"), { name: "AbortError" }));
+      signal.addEventListener("abort", onAbort);
+      send.addEventListener("click", () => done(resolve, true));
+      deny.addEventListener("click", () => done(resolve, false));
+    });
+  }
+
   // Spec 013: the assistant wants to download a file. Shows the exact address, the name and the folder, warns
   // for programs and archives, and waits for Allow / Don't allow (the safe answer has the focus).
   function askDownload(row, offer, signal) {
@@ -3920,12 +4069,15 @@
 
   // What the server needs to judge a step: which steps this chat already took (files and the web are kept
   // apart), what the owner wrote and what web searches returned (only those page links may be opened).
-  const linkContext = (chat) => chat.messages
+  // `all` (spec 032, a free cloud question): also every step's result and the attached files' text, so the
+  // server can refuse a question that copies from them. It is sent to this PC's app only.
+  const linkContext = (chat, all) => chat.messages
     .filter((m) => m.role === "user" || m.role === "tool")
     .map((m) => (m.role === "tool"
       ? { role: "tool", tool_name: m.tool_name, ok: m.ok !== false, allowed: m.allowed === true,
-        content: m.tool_name === "web_search" ? m.content : "" }
-      : { role: "user", content: m.content, attached: !!(m.files && m.files.length) }));
+        content: m.tool_name === "web_search" || all ? m.content : "" }
+      : { role: "user", content: m.content, attached: !!(m.files && m.files.length),
+        ...(all && m.files && m.files.length ? { read: m.files.map((f) => f.text || "") } : {}) }));
 
   async function runTool(chat, call, row, signal) {
     row.working();
@@ -3933,11 +4085,26 @@
     try {
       let res = await api("/api/tool", {
         method: "POST", signal,
-        body: { name: call.name, arguments: call.arguments, messages: linkContext(chat), model: chat.model, chat: chat.id },
+        body: { name: call.name, arguments: call.arguments, messages: linkContext(chat, call.name === "ask_free_model"),
+          model: chat.model, chat: chat.id },
       });
       if (res.ask) {
         const answer = await askQuestion(row, res, signal);
         return { ok: true, content: "The user answered: " + answer, label: "You answered: " + answer };
+      }
+      if (res.pool_ask) {  // spec 032: always a card, also in "Allow in this chat"
+        let allow = false;
+        try {
+          allow = await askPool(row, res, signal);
+        } catch (e) {
+          api("/api/pool/" + res.pool_ask, { method: "POST", body: { allow: false } }).catch(() => {});
+          throw e;
+        }
+        row.working(allow ? "Asking a free cloud model" : "Not sending it");
+        setPhase("working");
+        const out = await api("/api/pool/" + res.pool_ask, { method: "POST", body: { allow }, signal });
+        if (allow) loadSettings();  // the questions left in this chat
+        return out;
       }
       // Spec 016: `auto` means this kind of step is allowed for the chat's project, so no card is shown.
       const auto = res.auto === true, where = res.project ? baseName(res.project) : "";
@@ -4306,7 +4473,7 @@
       chat.cloudTold = true;  // said once each time the chat is opened
       showNotice("Cloud is answering this chat: what you write in it is sent to Ollama's servers. Your files, documents and commands stay closed to it.");
     }
-    const tools = anyAccess();
+    const tools = anyAccess() || poolOn(chat);
     let room = roomFor(model);
     if (settling.has(chat)) {
       // Room is still being made after the last reply (its older part is being summarised): wait for that,
@@ -4506,7 +4673,7 @@
     if (!model || isCloud(model) || state.busy) return;
     const key = [chat ? chat.id : "new", chat ? chat.messages.length : 0, chat && chat.summary ? chat.summary.upto : 0, model].join(":");
     if (key === warmedFor && Date.now() - warmedAt < WARM_AGAIN) return;
-    const body = { model, tools: anyAccess(), chat: chat ? chat.id : "", messages: [] };
+    const body = { model, tools: anyAccess() || poolOn(chat), chat: chat ? chat.id : "", messages: [] };
     if (chat) {  // the same as streamReply sends, without the new message
       const upto = summaryStart(chat);
       body.messages = chat.messages.slice(upto).map(wire);
