@@ -27,6 +27,14 @@ NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 KEEP_SECONDS = 5
 TOP = 6
 CARD_TOP = 5
+# Spec 029, what may slow the model (slow_reasons). Measured 11 Dec 2026 with Qwen4 (larger than the card):
+# writing 54 tokens/s with the card 11.1 of 11.9 GB full, 3.4 GB of memory free and other programs at 4% of
+# the processor; the card is full on purpose there (Ollama puts as much of the model on it as fits). It crawled
+# (4.5 to 7 tokens/s) with 0.8 GB free. Other programs normally hold 1.0 to 1.7 GB of the card (the desktop 1.1).
+GB = 1024 ** 3
+OTHERS_ON_CARD = 2.5 * GB  # more than this on the card besides the model: a game or video took room from it
+LOW_MEMORY = 1.5 * GB
+BUSY_OTHERS = 25           # % of the processor used by programs other than the model
 
 # Per program (processes of one program added up): processor use over one second and memory, plus totals.
 SCRIPT = r"""
@@ -137,6 +145,27 @@ def shape(raw: dict | None) -> dict:
             "card_used": int(raw.get("card_used") or 0), "card_total": int(raw.get("card_total") or 0),
             "card_engine": sum(p["card"] for p in engine),
             "card_users": [{"name": p["name"], "card": p["card"]} for p in card_users]}
+
+
+def slow_reasons(pc: dict, loaded: bool, partly: bool) -> list[str]:
+    """Plain reasons from one reading of this PC that may slow a loaded model down; [] when none (spec 029).
+    `partly`: a loaded model runs partly on the processor."""
+    if not loaded or not pc.get("ok"):
+        return []
+    out = []
+    others = pc.get("card_used", 0) - pc.get("card_engine", 0)
+    if pc.get("card_total") and pc.get("card_engine") and others > OTHERS_ON_CARD:
+        out.append(f"Other programs hold {others / GB:.1f} GB of the graphics card, more than usual. The model may "
+                   "have less room on it, which can make it several times slower. Closing a game or video helps.")
+    free = pc.get("mem_free", 0)
+    if pc.get("mem_total") and free < LOW_MEMORY:
+        out.append(f"Only {free / GB:.1f} GB of memory is free. " + (
+            "Part of the model runs from memory, so Windows may be moving it to the disk, which is very slow. "
+            if partly else "") + "Closing programs you are not using helps.")
+    if pc.get("cpu_others", 0) >= BUSY_OTHERS:
+        out.append(f"Other programs use {pc['cpu_others']}% of the processor"
+                   + (", which the model also needs." if partly else "."))
+    return out
 
 
 def pc() -> dict:

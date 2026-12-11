@@ -38,6 +38,21 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in out["card_users"]], ["Windows desktop", "Sunshine (game streaming)"])
         self.assertEqual((out["card_used"], out["card_total"]), (11800 * MB, 12227 * MB))
 
+    def test_no_warning_for_a_fast_qwen4(self):  # spec 029: measured at 54 tokens/s
+        pc = {"ok": True, "card_used": int(11.1 * GB), "card_total": int(11.9 * GB), "card_engine": int(10.1 * GB),
+              "mem_total": int(31.1 * GB), "mem_free": int(3.4 * GB), "cpu": 55, "cpu_others": 4}
+        self.assertEqual(background.slow_reasons(pc, True, True), [])
+
+    def test_warnings_when_others_take_room(self):  # spec 029
+        pc = {"ok": True, "card_used": int(11.8 * GB), "card_total": int(11.9 * GB), "card_engine": int(8.5 * GB),
+              "mem_total": int(31.1 * GB), "mem_free": int(0.8 * GB), "cpu": 80, "cpu_others": 40}
+        why = background.slow_reasons(pc, True, True)
+        self.assertEqual(len(why), 3)
+        self.assertIn("3.3 GB of the graphics card", why[0])
+        self.assertIn("0.8 GB of memory", why[1])
+        self.assertIn("40%", why[2])
+        self.assertEqual(background.slow_reasons(pc, False, True), [])  # no model loaded: nothing to slow down
+
     def test_nothing_read(self):
         self.assertEqual(background.shape(None), {"ok": False})
 

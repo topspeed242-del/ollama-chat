@@ -2875,14 +2875,14 @@
     const pc = bg && bg.pc;
     if (!pc) { s.append(el("p", "cp-empty", "Checking...")); return s; }
     if (!pc.ok) { s.append(el("p", "cp-empty", "Could not read what runs on this PC.")); return s; }
-    const lowMem = pc.mem_total && pc.mem_free / pc.mem_total < 0.15;
-    s.append(el("p", "cp-sub cp-pc" + (pc.cpu >= 60 || lowMem ? " warn" : ""),
+    const lowMem = pc.mem_total && pc.mem_free < 1.5 * 1024 ** 3;  // background.LOW_MEMORY (spec 029)
+    s.append(el("p", "cp-sub cp-pc" + ((pc.cpu_others || 0) >= 25 || lowMem ? " warn" : ""),
       "Processor " + pc.cpu + "% busy · " + gb(pc.mem_free) + " of " + gb(pc.mem_total) + " memory free"));
     if (pc.card_total) {
-      const cardFull = pc.card_used / pc.card_total > 0.92;
-      s.append(el("p", "cp-sub cp-pc" + (cardFull ? " warn" : ""),
+      // (a full card is normal for a model larger than it: Ollama fills it on purpose; spec 029)
+      s.append(el("p", "cp-sub cp-pc",
         "Graphics card " + gb(pc.card_used) + " of " + gb(pc.card_total) + " in use"
-        + (pc.card_engine ? " · the model " + gb(pc.card_engine) : "")));
+        + (pc.card_engine > 100 * 1024 ** 2 ? " · the model " + gb(pc.card_engine) : "")));
     }
     const dl = el("dl", "cp-rows cp-progs");
     for (const p of pc.programs || []) {
@@ -2893,8 +2893,7 @@
       dl.append(d);
     }
     s.append(dl);
-    const partly = Object.keys(state.loaded || {}).some((n) => typeof (state.onCard || {})[n] === "number" && state.onCard[n] < 100);
-    const why = slowReasons(pc, partly, lowMem);
+    const why = Array.isArray(pc.slow) ? pc.slow : [];  // the server's reasons (background.slow_reasons)
     if (why.length) {
       // spec 029: what slows the model down right now, from this reading (measured 11 Dec 2026: Qwen4 fell from
       // 47 to 4.5 tokens/s in steps with the card nearly full and little memory free)
@@ -2919,25 +2918,6 @@
     return s;
   }
 
-  // Spec 029: plain reasons from one reading of the PC. Only while a model is loaded.
-  function slowReasons(pc, partly, lowMem) {
-    const out = [];
-    if (!Object.keys(state.loaded || {}).length) return out;
-    if (pc.card_total && pc.card_used / pc.card_total > 0.92) {
-      out.push("The graphics card is nearly full (" + gb(pc.card_used) + " of " + gb(pc.card_total) + "). Windows may move "
-        + "part of the model off the card, which makes it several times slower. Closing programs that use the card helps.");
-    }
-    if (partly && lowMem) {
-      out.push("Only " + gb(pc.mem_free) + " of memory is free. Part of the model runs from memory, so Windows may be "
-        + "swapping it to the disk. Closing programs you are not using helps.");
-    } else if (lowMem) {
-      out.push("Only " + gb(pc.mem_free) + " of memory is free.");
-    }
-    if ((pc.cpu_others || 0) >= 25) {
-      out.push("Other programs use " + pc.cpu_others + "% of the processor" + (partly ? ", which the model also needs." : "."));
-    }
-    return out;
-  }
 
   // ---- spec 023: the assistant's plan as a checklist (the update_plan tool)
   // The newest plan of the newest task: after the owner's last message, so a new message clears it.

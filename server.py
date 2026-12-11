@@ -1365,9 +1365,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/background":
             # spec 027: what runs besides the reply on screen, in the app and on this PC
             docs = doc_search.status()
+            machine = dict(background.pc())
+            try:
+                running = [m for m in ollama("api/ps", timeout=3).get("models", [])
+                           if "completion" in capabilities(m.get("name") or m.get("model") or "", m.get("digest") or "")]
+            except (OSError, ValueError):
+                running = []
+            partly = any((m.get("size_vram") or 0) < (m.get("size") or 0) for m in running)
+            machine["slow"] = background.slow_reasons(machine, bool(running), partly)  # spec 029
             self.send_json(200, {"app": {"waking": warming(), "pictures": pictures.busy,
                                          "documents": {k: docs.get(k) for k in ("state", "file", "done", "total")}},
-                                 "pc": background.pc()})
+                                 "pc": machine})
             return True
         if path == "/api/documents/status":
             self.send_json(200, doc_search.status())
