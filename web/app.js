@@ -726,7 +726,7 @@
   }
 
   // Auto: the server picks the model for each message from its wording.
-  const isAuto = () => !!state.autoOffered && prefs.get("model", "") === "auto" && !state.pick;
+  const isAuto = () => !!state.autoOffered && prefs.get("model", "") === "auto" && !state.pick && !pickedByHand(state.chat);
   const modelLabel = (name) => { const m = modelInfo(name); return m && m.label ? m.label : name; };
 
   let statusTimer = 0;
@@ -3791,14 +3791,64 @@
     }
   }
 
-  function retryRow(text, isError) {
+  function retryRow(text, isError, resumable) {
     const row = el("div", "retry-row" + (isError ? " error" : ""));
     if (isError) row.setAttribute("role", "alert");
-    const btn = el("button", "ghost strong", "Try again");
+    row.append(el("span", null, text));
+    if (resumable) {  // spec 025: go on from where it stopped, keeping the steps already taken
+      const go = el("button", "ghost strong", "Continue");
+      go.type = "button";
+      go.title = "Go on from where it stopped. The steps already taken are kept.";
+      go.addEventListener("click", resume);
+      row.append(go);
+    }
+    const btn = el("button", resumable ? "ghost" : "ghost strong", resumable ? "Start over" : "Try again");
     btn.type = "button";
+    btn.title = "Answer your last message again from the start";
     btn.addEventListener("click", regenerate);
-    row.append(el("span", null, text), btn);
+    row.append(btn);
     return row;
+  }
+
+  // Spec 025: a reply that was stopped, or cut off when the window closed or the app restarted, goes on from
+  // where it was. Steps whose results never came are dropped (they run again if still needed); a short note
+  // for the model, not shown in the chat, asks it to carry on without repeating what is done.
+  // Spec 025: the window is closing (or reloading) while it writes: what is written so far is kept, marked as
+  // stopped, so Continue can go on from it. Sent with keepalive, which carries at most 64 KB.
+  let live = null;
+  window.addEventListener("pagehide", () => {
+    if (!state.busy || !live) return;
+    const { chat, msg } = live;
+    if (!chat.messages.includes(msg) && (msg.content || "").trim()) {
+      const kept = { role: "assistant", content: msg.content, model: msg.model, stopped: true };
+      if (msg.thinking) kept.thinking = msg.thinking;
+      chat.messages.push(kept);
+    }
+    chat.updated = Date.now();
+    const body = JSON.stringify(chat);
+    if (body.length > 60000) return;  // too large for a closing page; the steps were saved as they ran
+    try {
+      fetch("/api/chats/" + chat.id, { method: "PUT", body, keepalive: true, headers: { "Content-Type": "application/json" } });
+    } catch { /* closing anyway */ }
+  });
+
+  function resume() {
+    const chat = state.chat;
+    if (state.busy || !chat || !chat.messages.length) return;
+    const last = chat.messages[chat.messages.length - 1];
+    if (last.role === "assistant" && last.tool_calls && last.tool_calls.length) {
+      delete last.tool_calls;
+      if (!last.content) chat.messages.pop();
+    }
+    const tail = chat.messages[chat.messages.length - 1];
+    if (!tail || tail.role === "user") { regenerate(); return; }
+    if (!modelInfo(chat.model)) chat.model = currentModel();
+    if (!chat.model) { toast("Ollama is not ready yet. Try again in a few seconds."); renderThread(); return; }
+    chat.messages.push({ role: "user", mid: true, resume: true, at: Date.now(),
+      content: "[The reply above was interrupted. Continue the task from where it stopped: do not repeat steps that are "
+        + "already done, and if the answer was cut off, go on from there.]" });
+    saveChat(chat);
+    startReply(chat);
   }
 
   // Draws the open chat. Returns the step rows that have no result yet (the last message's tool calls).
@@ -3822,7 +3872,7 @@
     chat.messages.forEach((m, i) => {
       if (upto && i === upto) els.messages.append(summaryDivider(chat.summary.text));
       if (m.role === "user") {
-        els.messages.append(userNode(m));
+        if (!m.resume) els.messages.append(userNode(m));  // spec 025: the note to carry on is for the model only
       } else if (m.role === "tool") {
         let row = pending.shift();
         if (!row) {
@@ -3854,9 +3904,11 @@
       els.messages.append(node);
     }
     const last = chat.messages[n - 1];
-    const unfinished = last.role !== "assistant" || (last.tool_calls && last.tool_calls.length);
+    const unfinished = last.role !== "assistant" || (last.tool_calls && last.tool_calls.length) || last.stopped;
     if (!state.busy && unfinished) {
-      els.messages.append(retryRow(opts.error || (last.role === "user" ? "No reply yet." : "This reply was not finished."), !!opts.error));
+      const resumable = !(last.role === "user" && !last.mid);  // there is something to go on from
+      els.messages.append(retryRow(opts.error || (last.role === "user" && !last.mid ? "No reply yet." : "This reply was not finished."),
+        !!opts.error, resumable));
     }
     foldSteps();
     renderPlan();
@@ -3904,7 +3956,7 @@
     for (const f of m.files || []) {
       content += "\n\n[Attached document: " + f.name + (f.cut ? " (only its first part)" : "") + "]\n" + f.text + "\n[End of " + f.name + "]";
     }
-    if (m.mid) {
+    if (m.mid && !m.resume) {
       // Spec 024: written while the model worked. Without this, a small model answered only this and dropped
       // the task it was on (measured 11 Dec 2026, gemma4).
       content = "[Written while you were working. Take it into account, and still finish everything asked above.]\n" + content;
@@ -4046,6 +4098,7 @@
       // On the last round ("finish") tools are not offered; a step the model asks for anyway is not run.
       const mode = !tools ? false : round < MAX_ROUNDS && !full ? true : "finish";
       const msg = { role: "assistant", content: "", model };
+      live = { chat, msg };  // spec 025: saved if the window closes while it writes
       const view = botView(msg, {
         live: true,
         waitText: cloud ? (round === 0 ? "Sending to the cloud model" : "Reading what it found")
@@ -4474,7 +4527,8 @@
   function regenerate() {
     const chat = state.chat;
     if (state.busy || !chat) return;
-    while (chat.messages.length && chat.messages[chat.messages.length - 1].role !== "user") chat.messages.pop();
+    // back to the owner's last own message (a note to carry on, spec 025, is not one)
+    while (chat.messages.length && !(chat.messages[chat.messages.length - 1].role === "user" && !chat.messages[chat.messages.length - 1].resume)) chat.messages.pop();
     if (!chat.messages.length) { renderThread(); return; }
     if (!modelInfo(chat.model)) chat.model = currentModel();
     if (!chat.model) { toast("Ollama is not ready yet. Try again in a few seconds."); renderThread(); return; }
@@ -4510,25 +4564,24 @@
     if (switched) toast(switched.text, switched.keep);
   }
 
-  // Spec 015: an old chat whose model is no longer one of the owner's main models (or no longer installed)
-  // continues on the owner's default model, and the owner is told, instead of silently using the old one.
+  // Spec 015: an old chat whose model is no longer installed continues on the owner's default model, and the
+  // owner is told. A model still on this PC is kept, also one that is not a main model (Qwen, picked by hand):
+  // the owner asked on 11 Dec 2026 that a reopened chat goes on with the model it used.
   function leaveOlderModel(chat) {
     const saved = chat && chat.model;
-    if (!saved || saved === "auto") return null;
-    const info = modelInfo(saved);
-    if (info && (info.label || info.cloud)) return null;  // still one of the main models: keep it
+    if (!saved || saved === "auto" || modelInfo(saved)) return null;
     const mains = state.models.filter((m) => m.label && !m.cloud).map((m) => m.name);
     const fallback = mains.includes(state.defaultModel) ? state.defaultModel : mains[0];
     if (!fallback) return null;
     chat.model = fallback;
-    const now = modelLabel(fallback);
-    if (!info) return { text: "This chat used " + saved + ", which is no longer on this PC. It now uses " + now + "." };
-    return {
-      text: "This chat used an older model (" + saved + "). It now uses " + now + ".",
-      keep: { label: "Keep the older one", run: () => {
-        if (state.chat === chat) { chat.model = saved; renderModelControls(); renderStatus(); }
-      } },
-    };
+    return { text: "This chat used " + saved + ", which is no longer on this PC. It now uses " + modelLabel(fallback) + "." };
+  }
+
+  // A chat on a model Auto never picks (one with no role, such as Qwen) was given that model by hand: it stays on
+  // it, also when the menu is on Auto for other chats.
+  function pickedByHand(chat) {
+    const info = chat && modelInfo(chat.model);
+    return !!(info && !info.role && !info.cloud);
   }
 
   async function newChat() {
@@ -4597,9 +4650,16 @@
     const documents = all.filter((f) => !f.type.startsWith("image/"));
     if (pictures.length) {
       const info = modelInfo(currentModel());
-      if (!info || !info.vision) {
+      // Spec 026: a model that cannot see gets the pictures described by one that can (on this PC)
+      const reader = state.models.some((m) => m.vision && !m.cloud);
+      if (!info || (!info.vision && !reader)) {
         toast("This model cannot read pictures.");
       } else {
+        if (!info.vision && !isAuto()) {
+          toast(modelLabel(info.name) + " cannot see pictures: " + modelLabel(
+            (state.models.find((m) => m.vision && !m.cloud && m.role === "everyday") || state.models.find((m) => m.vision && !m.cloud)).name)
+            + " will describe them for it first, which takes longer.");
+        }
         for (const file of pictures) {
           if (state.pending.length >= 4) { toast("Up to 4 pictures in one message."); break; }
           try { state.pending.push(await toJpeg(file)); } catch { toast("That picture could not be read."); }
@@ -4899,6 +4959,10 @@
     if (isCloud(els.model.value)) state.pick = els.model.value;
     else { state.pick = ""; prefs.set("model", els.model.value); }
     if (els.model.value !== "auto" && state.chat && !state.busy) state.chat.model = els.model.value;
+    // Auto picked in a chat that was on a hand-picked model: Auto takes over from the next message
+    if (els.model.value === "auto" && state.chat && !state.busy && pickedByHand(state.chat)) {
+      state.chat.model = state.defaultModel;
+    }
     renderStatus();
     renderModelControls();
     if (els.model.value !== "auto") wakeModel(true);  // spec 021: picking a model wakes it (Auto waits for words)

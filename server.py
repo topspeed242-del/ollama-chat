@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import access_center
 import agent_tools
+import pictures
 import doc_search
 import models as model_roles
 import voice
@@ -75,6 +76,8 @@ def configure(port: int, data_dir: str) -> None:
     CHATS_DIR = os.path.join(DATA_DIR, "chats")
     TRASH_DIR = os.path.join(CHATS_DIR, "deleted")
     agent_tools.configure(DATA_DIR)
+    # spec 026; lambdas because this runs before those functions are defined
+    pictures.configure(DATA_DIR, lambda m: free_other_models(m), lambda: seer_model())
 
 
 configure(PORT, APP_DIR)
@@ -448,6 +451,58 @@ def room_for(model: str) -> int:
     return model_roles.context_for(_sizes.get(model), model)
 
 
+def seer_model() -> str:
+    """Spec 026: the model on this PC that looks at pictures for a model that cannot: the Everyday model if it
+    can see, otherwise the smallest installed one that can. '' if none can."""
+    try:
+        installed = [(m.get("name") or m.get("model"), m.get("size") or 0, m.get("digest") or "")
+                     for m in ollama("api/tags").get("models", [])]
+    except (OSError, ValueError):
+        return ""
+    sees = [(size, name) for name, size, digest in installed
+            if name and not is_cloud(name) and "vision" in capabilities(name, digest or name)]
+    everyday = agent_tools.load_settings()["model_roles"].get("everyday") or ""
+    if any(name == everyday for _, name in sees):
+        return everyday
+    return min(sees)[1] if sees else ""
+
+
+def sees(model: str) -> bool:
+    return is_cloud(model) or "vision" in capabilities(model, model)
+
+
+def describe_pictures(payload: dict, new: bool = True) -> bool:
+    """Spec 026: for a model that cannot see, each message's pictures become a description by the picture reader.
+    `new`: describe pictures not described yet (slow: a model is loaded); otherwise only use descriptions already
+    made, and say False if one is missing. A picture that cannot be described becomes a note saying so."""
+    model = payload.get("model") or ""
+    if sees(model):
+        return True
+    seer = None
+    for m in payload.get("messages", []):
+        images = m.get("images")
+        if not images:
+            continue
+        text = pictures.cached(images)
+        if text is None:
+            if not new:
+                return False
+            if seer is None:
+                seer = seer_model()
+            try:
+                text = pictures.describe(images, seer)
+            except pictures.PictureError as exc:
+                text = None
+                note = f"[The user attached {len(images)} picture(s), but they could not be described: {exc}]"
+        if text is not None:
+            note = (f"[The user attached {len(images)} picture(s). You cannot see pictures, so the app's picture "
+                    f"reader looked at {'them' if len(images) > 1 else 'it'} for you and wrote this:]\n{text}\n"
+                    "[End of the description.]")
+        m["content"] = (m.get("content") or "") + "\n\n" + note
+        del m["images"]
+    return True
+
+
 def free_other_models(model: str) -> None:
     """Keep one chat model in memory: unload the others, so this one gets the whole graphics card."""
     try:
@@ -498,6 +553,8 @@ def warm_payload(data, blank: bool = False) -> dict | None:
     except Refused:
         return None
     if payload is None or "options" not in payload:  # a cloud model has no room here: it is never woken
+        return None
+    if not describe_pictures(payload, new=False):  # spec 026: a picture not described yet is described on send
         return None
     payload["stream"] = False
     payload["options"]["num_predict"] = 1
@@ -921,6 +978,10 @@ def clean_chat(chat_id: str, data) -> dict | None:
             ]
             if files:
                 out["files"] = files
+            if m.get("mid") is True:
+                out["mid"] = True  # spec 024: written while the assistant worked; the task goes on across it
+            if m.get("resume") is True:
+                out["resume"] = True  # spec 025: the note to carry on after an interruption, not shown in the chat
         elif role == "assistant":
             out = {"role": "assistant", "content": m["content"]}
             if isinstance(m.get("thinking"), str) and m["thinking"]:
@@ -944,6 +1005,13 @@ def clean_chat(chat_id: str, data) -> dict | None:
             if m.get("trimmed") is True:
                 # spec 021: taken out of the model's memory to make room; the chat on screen still shows it all
                 out["trimmed"] = True
+            plan = [
+                {"step": str(s["step"])[:agent_tools.PLAN_TEXT], "status": s["status"]}
+                for s in (m.get("plan") if isinstance(m.get("plan"), list) else [])
+                if isinstance(s, dict) and isinstance(s.get("step"), str) and s.get("status") in ("done", "now", "todo")
+            ][:agent_tools.PLAN_STEPS]
+            if plan:
+                out["plan"] = plan  # spec 023: the checklist as it was at this step
         else:
             return None
         messages.append(out)
@@ -1436,6 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
             log.info("cloud: %s answers a chat of %d messages", payload["model"], len(payload["messages"]))
         else:
             stop_warm(unless=payload["model"])  # a wake-up for another model would only hold this reply up
+            describe_pictures(payload)  # spec 026: a model that cannot see gets the pictures in words
             free_other_models(payload["model"])
         req = urllib.request.Request(
             f"{OLLAMA}/api/chat", data=json.dumps(payload).encode("utf-8"),

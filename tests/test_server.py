@@ -99,6 +99,17 @@ class SavedChatTests(Base):
         self.assertEqual(kept[2], {"role": "tool", "tool_name": "web_search", "content": "results", "label": "Searched", "ok": False})
         self.assertIsNone(server.clean_chat("abcdef12", {"messages": [{"role": "system", "content": "x"}]}))
 
+    def test_plan_and_task_marks_are_kept(self):  # specs 023 to 025: lost on save before 11 Dec 2026
+        kept = server.clean_chat("abcdef12", {"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "tool", "tool_name": "update_plan", "content": "c", "label": "Plan", "ok": True,
+             "plan": [{"step": "a", "status": "done"}, {"step": "b", "status": "odd"}, {"step": 3, "status": "todo"}]},
+            {"role": "user", "content": "also this", "mid": True},
+            {"role": "user", "content": "carry on", "mid": True, "resume": True}]})["messages"]
+        self.assertEqual(kept[1]["plan"], [{"step": "a", "status": "done"}])
+        self.assertEqual((kept[2].get("mid"), kept[2].get("resume")), (True, None))
+        self.assertEqual((kept[3]["mid"], kept[3]["resume"]), (True, True))
+
 
 class FolderPickTests(Base):
     """The folder window itself needs a person; here its answer is faked to test what happens next."""
