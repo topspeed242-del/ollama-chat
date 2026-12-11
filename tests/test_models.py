@@ -12,6 +12,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import agent_tools as t  # noqa: E402
 import models  # noqa: E402
@@ -171,6 +172,15 @@ class ServerModelTests(unittest.TestCase):
         self.assertEqual(server.clean_chat("abcdef12", dict(msgs, used=5120))["used"], 5120)
         for bad in (-1, 0, True, "9", 1.5, 10**9):
             self.assertNotIn("used", server.clean_chat("abcdef12", dict(msgs, used=bad)), bad)
+
+
+
+
+class KeepTests(unittest.TestCase):  # spec 029
+    def test_a_model_larger_than_the_card_stays_longer(self):
+        self.assertEqual(models.keep_minutes(30 * 1024 ** 3), models.BIG_KEEP_MINUTES)
+        self.assertEqual(models.keep_minutes(7 * 1024 ** 3), models.KEEP_MINUTES)
+        self.assertEqual(models.keep_minutes(None), models.KEEP_MINUTES)
 
 
 if __name__ == "__main__":

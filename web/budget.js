@@ -21,6 +21,23 @@
   const NOTE_TOKENS = 45;     // that note, and the message's own frame
   const FRAME = 12;           // what a message costs besides its text: the model's turn markers
   const STAMP = 20;           // the line with the time that the server puts before a message of the user
+  // Spec 029: when a result is taken out, the step that asked for it is made smaller too: each text in its
+  // arguments longer than CUT_ARG characters keeps its start and CUT_MARK (server.py: cut_args, CUT_ARG,
+  // CUT_MARK; a test holds the two files together). Measured 11 Dec 2026: in a 129-message Qwen4 chat the
+  // steps' arguments (commands, mostly) were 33,000 characters, a quarter of the chat, and never got smaller.
+  const CUT_ARG = 200;
+  const CUT_MARK = " ...[cut]";
+  function cutArgs(value) {
+    if (typeof value === "string") return value.length > CUT_ARG + CUT_MARK.length ? value.slice(0, CUT_ARG) + CUT_MARK : value;
+    if (Array.isArray(value)) return value.map(cutArgs);
+    if (value && typeof value === "object") {
+      const out = {};
+      for (const k of Object.keys(value)) out[k] = cutArgs(value[k]);
+      return out;
+    }
+    return value;
+  }
+  const callTokens = (c) => textTokens(JSON.stringify((c.cut ? cutArgs(c.arguments) : c.arguments) || {})) + 20;
 
   // Tokens in a text, worked out from the kinds of characters in it. A digit or a punctuation mark is a token
   // of its own, a word is one or two, so a table of numbers or JSON takes three to five times the room of
@@ -58,7 +75,7 @@
     if (m.role === "user" && m.at) n += STAMP;
     if (m.images) n += m.images.length * 800;
     for (const f of m.files || []) n += textTokens(f.text) + 20;
-    for (const c of m.tool_calls || []) n += textTokens(JSON.stringify(c.arguments || {})) + 20;
+    for (const c of m.tool_calls || []) n += callTokens(c);
     return n;
   }
 
@@ -110,6 +127,28 @@
     return keep > from ? keep : -1;
   }
 
+  // The step (tool call) a result answers: the n-th result after an answer that asked for steps answers its
+  // n-th call. Returns {at, call} or null.
+  function callOf(msgs, i) {
+    let n = 0;
+    for (let j = i - 1; j >= 0; j--) {
+      if (msgs[j].role === "tool") { n++; continue; }
+      if (msgs[j].role === "assistant" && Array.isArray(msgs[j].tool_calls)) {
+        const call = msgs[j].tool_calls[n];
+        return call ? { at: j, call } : null;
+      }
+      return null;
+    }
+    return null;
+  }
+  // What taking result i out frees: the result itself and the arguments of the step that asked for it.
+  function trimGain(msgs, i) {
+    let gain = messageTokens(msgs[i]) - trimmedTokens(msgs[i]);
+    const owner = callOf(msgs, i);
+    if (owner && !owner.call.cut) gain += callTokens(owner.call) - callTokens(Object.assign({}, owner.call, { cut: true }));
+    return gain;
+  }
+
   // Results of earlier steps that can leave the model's memory, oldest first, until `need` tokens are freed.
   // The newest `fresh` results stay, and so do small ones. Returns {indexes, freed}.
   function pickTrim(chat, need, fresh) {
@@ -120,7 +159,7 @@
     let freed = 0;
     for (const i of tools.slice(0, Math.max(0, tools.length - stay))) {
       if (freed >= need) break;
-      const gain = messageTokens(msgs[i]) - trimmedTokens(msgs[i]);
+      const gain = trimGain(msgs, i);
       if (gain < WORTH) continue;
       indexes.push(i);
       freed += gain;
@@ -135,8 +174,10 @@
     const upto = counted(chat);
     const { indexes } = pickTrim(chat, need, fresh);
     for (const i of indexes) {
-      const gain = messageTokens(chat.messages[i]) - trimmedTokens(chat.messages[i]);
+      const gain = trimGain(chat.messages, i);
       chat.messages[i].trimmed = true;
+      const owner = callOf(chat.messages, i);
+      if (owner) owner.call.cut = true;  // spec 029: its arguments go to the model shortened from now on
       if (measured(chat) && i < upto) chat.used = Math.max(1, chat.used - gain);
     }
     return indexes.length;
@@ -163,7 +204,7 @@
   }
 
   const api = { AFTER_REPLY, BEFORE_SEND, TRIM_TO, KEEP, WORTH, FRESH, TRIM_KEEP, TRIM_NOTE, NOTE_TOKENS, FRAME, STAMP,
-    textTokens, trimmedTokens, messageTokens, summaryStart, rough, measured, counted, estimate, pickKeep, pickTrim, trim,
+    CUT_ARG, CUT_MARK, cutArgs, callOf, trimGain, textTokens, trimmedTokens, messageTokens, summaryStart, rough, measured, counted, estimate, pickKeep, pickTrim, trim,
     kept, refused };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Budget = api;

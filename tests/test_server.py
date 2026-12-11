@@ -12,6 +12,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import agent_tools as t  # noqa: E402
 import server  # noqa: E402
@@ -41,7 +42,7 @@ class ChatPayloadTests(Base):
 
     def test_no_tools_unless_the_settings_allow_them(self):
         self.allow()
-        for flag in (True, "finish", False, None):
+        for flag in (True, "finish", "final", False, None):
             payload = server.chat_payload(dict(self.ASK, tools=flag))
             self.assertNotIn("tools", payload)
             # no tools, but the honesty rules (spec 011) and nothing about the owner's files
@@ -58,9 +59,17 @@ class ChatPayloadTests(Base):
         self.assertEqual(payload["options"], {"num_ctx": server.NUM_CTX})
         self.assertNotIn("tools", server.chat_payload(dict(self.ASK, tools=False)))
 
-    def test_last_round_has_no_tools_and_says_so(self):
+    def test_last_round_keeps_what_the_engine_read(self):  # spec 029
         self.allow(read=True, commands=True)
-        payload = server.chat_payload(dict(self.ASK, tools="finish"))
+        normal = server.chat_payload(dict(self.ASK, tools=True))
+        last = server.chat_payload(dict(self.ASK, tools="finish"))
+        self.assertEqual(last["tools"], normal["tools"])
+        self.assertEqual(last["messages"][:-1], normal["messages"])  # the same start: nothing is read again
+        self.assertEqual(last["messages"][-1], {"role": "user", "content": server.FINISH_NUDGE})
+
+    def test_final_round_has_no_tools_and_says_so(self):
+        self.allow(read=True, commands=True)
+        payload = server.chat_payload(dict(self.ASK, tools="final"))
         self.assertNotIn("tools", payload)
         self.assertIn("Answer the user now", payload["messages"][0]["content"])
         # the closing line as the user's words (mimo-v2.6 ignored the system line alone)
@@ -98,6 +107,27 @@ class SavedChatTests(Base):
         self.assertEqual(kept[1]["tool_calls"], [{"name": "web_search", "arguments": {"query": "x"}}])
         self.assertEqual(kept[2], {"role": "tool", "tool_name": "web_search", "content": "results", "label": "Searched", "ok": False})
         self.assertIsNone(server.clean_chat("abcdef12", {"messages": [{"role": "system", "content": "x"}]}))
+
+    def test_thinking_level(self):  # spec 029
+        server._levels["m"] = (["low", "medium", "high"], "high")
+        try:
+            ask = dict(ChatPayloadTests.ASK, think=True)
+            self.assertIs(server.chat_payload(ask)["think"], True)
+            self.assertEqual(server.chat_payload(dict(ask, effort="medium"))["think"], "medium")
+            self.assertIs(server.chat_payload(dict(ask, effort="max"))["think"], True)  # not one it offers
+            self.assertIs(server.chat_payload(dict(ChatPayloadTests.ASK, think=False, effort="low"))["think"], False)
+        finally:
+            server._levels.pop("m", None)
+
+    def test_a_cut_step_reaches_the_model_shortened(self):  # spec 029
+        long = "adb shell " + "x" * 600
+        m = {"role": "assistant", "content": "", "tool_calls": [{"name": "run_command", "arguments": {"command": long}, "cut": True},
+                                                                {"name": "read_file", "arguments": {"path": long}}]}
+        sent = server._wire_message(m)["tool_calls"]
+        self.assertEqual(sent[0]["function"]["arguments"]["command"], long[:server.CUT_ARG] + server.CUT_MARK)
+        self.assertEqual(sent[1]["function"]["arguments"]["path"], long)
+        self.assertEqual(server._wire_message(m, whole=True)["tool_calls"][0]["function"]["arguments"]["command"], long)
+        self.assertIs(server.clean_chat("abcdef12", {"messages": [m]})["messages"][0]["tool_calls"][0]["cut"], True)
 
     def test_plan_and_task_marks_are_kept(self):  # specs 023 to 025: lost on save before 11 Dec 2026
         kept = server.clean_chat("abcdef12", {"messages": [
@@ -161,6 +191,7 @@ class LongChatTests(Base):
         summarised = server.chat_payload(self.ask(summary={"text": "x", "outline": [self.READ_STEP]}))
         self.assertIn("runs the step only if they allow it", summarised["messages"][0]["content"])
         server._sizes.pop("m")  # now "m" counts as a cloud model: a chat that read files stays on this PC
+        server._sizes["local"] = 5 * 1024 ** 3  # another model is listed, so the list is not asked for again
         t.update_settings({"cloud_on": True})
         with self.assertRaises(server.Refused):
             server.chat_payload(self.ask(summary={"text": "x", "outline": [self.READ_STEP]}))

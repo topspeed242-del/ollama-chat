@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import background  # noqa: E402
 
@@ -22,6 +23,20 @@ class ShapeTests(unittest.TestCase):
                          ["Ollama (model engine)", "MuMu Player (Android emulator)", "Google Chrome"])
         self.assertTrue(out["programs"][0]["model"])
         self.assertEqual((out["cpu"], out["mem_free"]), (61, 4 * GB))
+
+    def test_graphics_card_and_other_programs(self):  # spec 029
+        MB = 1024 ** 2
+        raw = {"cpu": 70, "mem_total": 32 * GB, "mem_free": 2 * GB, "card_used": 11800 * MB, "card_total": 12227 * MB,
+               "programs": [
+                   {"name": "llama-server", "cpu": 40, "mem": 20 * GB, "card": 9700 * MB},
+                   {"name": "dwm", "cpu": 1, "mem": GB, "card": 1132 * MB},
+                   {"name": "sunshine", "cpu": 8, "mem": GB, "card": 257 * MB},
+                   {"name": "chrome", "title": "Google Chrome", "cpu": 2, "mem": GB, "card": 50 * MB}]}
+        out = background.shape(raw)
+        self.assertEqual(out["card_engine"], 9700 * MB)
+        self.assertEqual(out["cpu_others"], 30)
+        self.assertEqual([p["name"] for p in out["card_users"]], ["Windows desktop", "Sunshine (game streaming)"])
+        self.assertEqual((out["card_used"], out["card_total"]), (11800 * MB, 12227 * MB))
 
     def test_nothing_read(self):
         self.assertEqual(background.shape(None), {"ok": False})

@@ -25,6 +25,12 @@ HINTS = {
 DEFAULT_CTX = 16384               # the everyday model: measured, fully on the graphics card
 BIG_MODEL_BYTES = 11 * 1024 ** 3  # models above this do not fit the 12 GB card
 BIG_MODEL_CTX = 16384             # measured: the big models lose no speed at this size (76 and 12 tokens/s)
+# Spec 029: how long a model stays loaded after its last use. Ollama's own default is 5 minutes, fine for the
+# models that fit the card (they load again in seconds). A model larger than the card takes about 1.5 minutes
+# to load and read a long chat again (measured 11 Dec 2026, Qwen4 with 40,000 tokens), so it stays 30 minutes;
+# the Background section of the This chat panel has "Unload now" for when the card is wanted for something else.
+KEEP_MINUTES = 5
+BIG_KEEP_MINUTES = 30
 FOLLOW_UP_WORDS = 25
 # Measured per model, 3 Dec 2026, with the room 3/4 full and Ollama's memory-saving settings on for this user
 # (OLLAMA_FLASH_ATTENTION=1, OLLAMA_KV_CACHE_TYPE=q8_0; set by ~/.claude/tool-setup/ollama-saving.cmd):
@@ -147,6 +153,11 @@ def think_value(wanted: bool, values) -> bool | str:
     if any(v is False for v in values):
         return False
     return next((v for v in ("low", "medium", "high") if v in levels), levels[0] if levels else False)
+
+
+def keep_minutes(size_bytes: int | None) -> int:
+    """Minutes a model on this PC stays loaded after its last use (spec 029)."""
+    return BIG_KEEP_MINUTES if size_bytes and size_bytes > BIG_MODEL_BYTES else KEEP_MINUTES
 
 
 def context_for(size_bytes: int | None, name: str = "") -> int:

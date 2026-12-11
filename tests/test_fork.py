@@ -3,6 +3,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import agent_tools as t  # noqa: E402
 import server  # noqa: E402

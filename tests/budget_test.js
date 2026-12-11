@@ -6,7 +6,8 @@ const path = require("node:path");
 const B = require(path.join(__dirname, "..", "web", "budget.js"));
 
 if (process.argv[2] === "constants") {  // for tests/test_budget.py: the numbers that must match server.py
-  console.log(JSON.stringify({ TRIM_KEEP: B.TRIM_KEEP, TRIM_NOTE: B.TRIM_NOTE }));
+  console.log(JSON.stringify({ TRIM_KEEP: B.TRIM_KEEP, TRIM_NOTE: B.TRIM_NOTE, CUT_ARG: B.CUT_ARG, CUT_MARK: B.CUT_MARK,
+    CUT_SAMPLE: B.cutArgs({ command: "c".repeat(500), n: 3, list: ["s".repeat(300), "short"] }) }));
   process.exit(0);
 }
 
@@ -240,6 +241,26 @@ test("a request the engine refused: its count becomes the chat's fill, and the s
   const huge = { messages: [user("x".repeat(600000))] };            // worked out at more than the room: that stays
   assert.equal(B.refused(huge, undefined, room, base, 0), false);
   assert.ok(huge.used > 100000);
+});
+
+test("spec 029: a step's long arguments are cut with its result", () => {
+  const command = "adb shell " + "x".repeat(1200);
+  const chat = { messages: [user("go"),
+    bot("", { tool_calls: [{ name: "run_command", arguments: { command, purpose: "look" } }, { name: "read_file", arguments: { path: "a" } }] }),
+    step(4000, { tool_name: "run_command" }), step(4000), user("more"), bot("", { tool_calls: [{ name: "read_file", arguments: { path: "b" } }] }),
+    step(4000), step(10), bot("done")] };
+  assert.equal(B.callOf(chat.messages, 2).call.name, "run_command");
+  assert.equal(B.callOf(chat.messages, 3).call.name, "read_file");
+  assert.equal(B.callOf(chat.messages, 6).at, 5);
+  const before = B.messageTokens(chat.messages[1]);
+  assert.ok(B.trimGain(chat.messages, 2) > gain(chat.messages[2]));  // the command counts too
+  assert.equal(B.trim(chat, 1, 2), 1);
+  assert.equal(chat.messages[1].tool_calls[0].cut, true);
+  assert.ok(!chat.messages[1].tool_calls[1].cut);
+  assert.ok(B.messageTokens(chat.messages[1]) < before - 150);
+  const short = B.cutArgs({ command, purpose: "look" });
+  assert.equal(short.command, command.slice(0, B.CUT_ARG) + B.CUT_MARK);
+  assert.equal(short.purpose, "look");
 });
 
 let failed = 0;

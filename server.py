@@ -122,16 +122,30 @@ def ollama(path: str, payload: dict | None = None, timeout: float = 5.0) -> dict
 
 
 _caps: dict[str, list[str]] = {}
+_levels: dict[str, tuple[list[str], str]] = {}  # spec 029: a model's thinking levels and its default one
 _start_tried: float | None = None
 
 
 def capabilities(name: str, key: str) -> list[str]:
     if key not in _caps:
         try:
-            _caps[key] = ollama("api/show", {"model": name}).get("capabilities") or []
+            shown = ollama("api/show", {"model": name})
         except (OSError, ValueError):
             return []
+        _caps[key] = shown.get("capabilities") or []
+        thinking = shown.get("thinking") if isinstance(shown.get("thinking"), dict) else {}
+        values = [v for v in thinking.get("values") or [] if isinstance(v, str)]
+        default = thinking.get("default") if isinstance(thinking.get("default"), str) else ""
+        _levels[key] = _levels[name] = (values, default if default in values else "")
     return _caps[key]
+
+
+def think_levels(name: str) -> tuple[list[str], str]:
+    """Spec 029: the thinking levels a model on this PC offers ("low" to "max" for Qwen4) and its default one;
+    ([], "") for a model that only thinks or does not. Known once its capabilities were asked for."""
+    if name not in _levels:
+        capabilities(name, name)
+    return _levels.get(name, ([], ""))
 
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW: no console flashes up under pythonw
@@ -312,6 +326,9 @@ def status() -> dict:
                 "hint": model_roles.HINTS.get(role, ""),
                 # the room this model gets for a chat: the page keeps every request inside it (spec 021)
                 "ctx": model_roles.context_for(m.get("size") or 0, name),
+                "keep": model_roles.keep_minutes(m.get("size") or 0),  # minutes it stays loaded (spec 029)
+                # spec 029: how long it may think, for a model that offers levels; the page offers them
+                "levels": think_levels(name)[0], "level": think_levels(name)[1],
             })
         for m in ollama("api/ps").get("models", []):
             name = m.get("name") or m.get("model")
@@ -447,6 +464,22 @@ def cloud_refusal(model: str, settings: dict, messages) -> str:
         return (agent_tools.CLOUD_REASONS[why] + " Pick a model that runs on this PC for it, "
                 "or start a new chat for the cloud model.")
     return ""
+
+
+def keep_for(model: str) -> str:
+    """How long Ollama keeps `model` loaded after a request, as Ollama writes it ("30m"). Spec 029."""
+    return f"{model_roles.keep_minutes(_sizes.get(model))}m"
+
+
+def unload_all() -> list[str]:
+    """Spec 029, "Unload now": every chat model leaves the graphics card and memory. Returns their names."""
+    stop_warm()
+    try:
+        running = [m.get("name") or m.get("model") for m in ollama("api/ps", timeout=3).get("models", [])]
+    except (OSError, ValueError):
+        return []
+    free_other_models("")  # "" is no model's name: all of them go (the small search model stays)
+    return [n for n in running if n]
 
 
 def room_for(model: str) -> int:
@@ -658,12 +691,31 @@ def _images(value) -> list[str]:
 
 
 def _tool_calls(value) -> list[dict]:
-    """Tool calls as they are saved with a chat: [{name, arguments}]."""
+    """Tool calls as they are saved with a chat: [{name, arguments}], and `cut` once its result was taken out."""
     calls = []
     for c in value if isinstance(value, list) else []:
         if isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("arguments"), dict):
-            calls.append({"name": c["name"][:100], "arguments": c["arguments"]})
+            call = {"name": c["name"][:100], "arguments": c["arguments"]}
+            if c.get("cut") is True:
+                call["cut"] = True  # spec 029
+            calls.append(call)
     return calls
+
+
+# Spec 029: a step whose result was taken out of the model's memory (`trimmed`) is made smaller too: each text
+# in its arguments longer than CUT_ARG keeps its start and CUT_MARK. web/budget.js counts it the same way.
+CUT_ARG = 200
+CUT_MARK = " ...[cut]"
+
+
+def cut_args(value):
+    if isinstance(value, str):
+        return value[:CUT_ARG] + CUT_MARK if len(value) > CUT_ARG + len(CUT_MARK) else value
+    if isinstance(value, list):
+        return [cut_args(v) for v in value]
+    if isinstance(value, dict):
+        return {k: cut_args(v) for k, v in value.items()}
+    return value
 
 
 TRIM_KEEP = 300  # characters of a step's result the model keeps once the app took that result out of its memory
@@ -703,7 +755,9 @@ def _wire_message(m, whole: bool = False) -> dict | None:
         out = {"role": "assistant", "content": m["content"]}
         calls = _tool_calls(m.get("tool_calls"))
         if calls:
-            out["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
+            out["tool_calls"] = [{"function": {"name": c["name"], "arguments":
+                                               cut_args(c["arguments"]) if c.get("cut") and not whole else c["arguments"]}}
+                                 for c in calls]
         return out
     if role == "tool" and isinstance(m.get("tool_name"), str):
         content = m["content"]
@@ -721,7 +775,11 @@ def chat_payload(data, remote: bool = False) -> dict | None:
     """Build the request for Ollama from what the page sent; None if it is not valid.
 
     `tools: true` asks for the tools the owner's settings allow: the settings decide, not the page.
-    `tools: "finish"` is the last round of a reply: no more tools, answer with what there is.
+    `tools: "finish"` is the last round of a reply: answer with what there is. Spec 029: the request is the same
+    as an ordinary round (same instructions, same tool list) plus a closing line, so the engine goes on from
+    what it already read instead of reading the whole chat again (measured 11 Dec 2026: 17.7 s to over a
+    minute for Qwen4 in a 37,000-token chat). A model that still asks for a tool gets `tools: "final"`.
+    `tools: "final"`: no tool list and a line in the instructions; for a chat too full for the tool list too.
     Raises Refused for a cloud model that may not answer this chat (see cloud_refusal).
     """
     if not isinstance(data, dict) or not isinstance(data.get("model"), str) or not isinstance(data.get("messages"), list):
@@ -750,22 +808,25 @@ def chat_payload(data, remote: bool = False) -> dict | None:
     if not cloud:
         payload["options"] = {"num_ctx": room_for(model)}
         payload.update(WHOLE)  # too large for the room: refused with its size, never cut by the engine
+        payload["keep_alive"] = keep_for(model)  # spec 029: a model larger than the card stays longer
     if isinstance(data.get("think"), bool):
         payload["think"] = data["think"]
+        if data["think"] and not cloud and isinstance(data.get("effort"), str) and data["effort"] in think_levels(model)[0]:
+            payload["think"] = data["effort"]  # spec 029: the level the owner picked ("medium" thinks less than "high")
         if cloud:  # a cloud model may take levels instead of on/off
             known = _cloud_models.get(model) or check_cloud(settings)
             payload["think"] = model_roles.think_value(data["think"], known.get("think"))
-    if data.get("tools") in (True, "finish"):
+    if data.get("tools") in (True, "finish", "final"):
         if any(settings["access"].values()):
             # The chat's earlier steps decide whether the web or the owner's files are closed in this chat.
             tools = agent_tools.tool_definitions(settings, history, remote, cloud)
             prompt = agent_tools.system_prompt(settings, history, cloud)
-            if data["tools"] is True and tools:
+            if data["tools"] in (True, "finish") and tools:
                 payload["tools"] = tools
-            elif data["tools"] == "finish":
+            elif data["tools"] == "final":
                 prompt += "\n\nYou have used all the tool steps for this reply. Answer the user now with what you have."
             payload["messages"] = [{"role": "system", "content": prompt + summary_note(earlier["text"])}] + messages
-            if data["tools"] == "finish":
+            if data["tools"] in ("finish", "final"):
                 # Measured (3 Dec 2026): with only the system line, mimo-v2.6 still called a tool on the last round
                 # and never answered; this closing line, as the user's words, made it answer 4 times out of 4.
                 # It is sent for this round only, never kept in the chat.
@@ -930,7 +991,8 @@ def compact(data) -> dict:
         # A low temperature: this is a record, not an answer (the Everyday model's own setting is 1.0).
         payload = {"model": model, "stream": False,
                    "messages": [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": text}],
-                   "options": {"num_ctx": room, "temperature": 0.2, "num_predict": SUMMARY_TOKENS}}
+                   "options": {"num_ctx": room, "temperature": 0.2, "num_predict": SUMMARY_TOKENS},
+                   "keep_alive": keep_for(model)}  # or this request would set Ollama's 5 minutes again
         payload.update(WHOLE)
         if "thinking" in capabilities(model, model):
             payload["think"] = False
@@ -1497,6 +1559,13 @@ class Handler(BaseHTTPRequestHandler):
                 # the message carries a picture and this model cannot see: use the everyday model
                 model, role = roles.get("everyday") or model, "everyday"
             self.send_json(200, {"model": model, "role": role, "label": model_roles.LABELS.get(role, "")})
+            return True
+        if path == "/api/unload":
+            # spec 029: "Unload now" in the Background section; not while a reply is being written
+            if _replying:
+                self.send_json(409, {"error": "A reply is being written. Stop it first."})
+                return True
+            self.send_json(200, {"unloaded": unload_all()})
             return True
         if path == "/api/fork":
             # spec 028: fork a chat at one message, or start a side chat from all of it

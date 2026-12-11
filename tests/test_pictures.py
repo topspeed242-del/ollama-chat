@@ -12,6 +12,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import agent_tools as t  # noqa: E402
 import pictures  # noqa: E402
@@ -87,6 +88,7 @@ class LookAtFileTests(Base):
             f.write(b"\x89PNG fake")
         pictures._cache.clear()
         with mock.patch.object(pictures, "seer_for", lambda: "seer"), \
+                mock.patch.object(pictures, "free_others", None), \
                 mock.patch.object(pictures, "_post", return_value={"message": {"content": "A red button."}}):
             out = t.look_at_file({"path": path, "question": "what colour?"}, t.load_settings(), {})
         self.assertIn("A red button.", out["content"])
@@ -112,6 +114,15 @@ class VideoTests(unittest.TestCase):
             self.assertAlmostEqual(length, 3, delta=0.5)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+
+
+class OfflineTests(unittest.TestCase):
+    def test_no_test_reaches_ollama(self):  # spec 029
+        import offline
+        with self.assertRaises(OSError) as caught:  # urllib wraps it in URLError, also an OSError
+            server.ollama("api/ps", timeout=2)
+        self.assertIn("tests may not reach Ollama", str(caught.exception))
+        self.assertTrue(issubclass(offline.EngineBlocked, OSError))
 
 
 if __name__ == "__main__":

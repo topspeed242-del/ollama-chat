@@ -12,6 +12,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import server  # noqa: E402
 
@@ -32,7 +33,11 @@ class BudgetTests(unittest.TestCase):
         """The page works out what a result costs once it was taken out; the server decides what is sent."""
         done = node("constants")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(json.loads(done.stdout), {"TRIM_KEEP": server.TRIM_KEEP, "TRIM_NOTE": len(server.TRIM_NOTE)})
+        page = json.loads(done.stdout)
+        self.assertEqual((page["TRIM_KEEP"], page["TRIM_NOTE"]), (server.TRIM_KEEP, len(server.TRIM_NOTE)))
+        # spec 029: the page counts a step's arguments as the server cuts them
+        self.assertEqual((page["CUT_ARG"], page["CUT_MARK"]), (server.CUT_ARG, server.CUT_MARK))
+        self.assertEqual(page["CUT_SAMPLE"], server.cut_args({"command": "c" * 500, "n": 3, "list": ["s" * 300, "short"]}))
 
 
 if __name__ == "__main__":

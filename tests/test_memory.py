@@ -20,6 +20,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 
 import agent_tools as t  # noqa: E402
 import models  # noqa: E402
@@ -344,7 +345,7 @@ class SummaryTests(Base):
         self.assertEqual(len(asked), 1)
         options = asked[0]["options"]
         self.assertEqual(options, {"num_ctx": models.DEFAULT_CTX, "temperature": 0.2, "num_predict": server.SUMMARY_TOKENS})
-        self.assertNotIn("keep_alive", asked[0])  # the model rests after Ollama's own five minutes, as after a chat
+        self.assertEqual(asked[0]["keep_alive"], "5m")  # spec 029: as long as after a chat (30m for a model larger than the card)
         self.assertIs(asked[0]["truncate"], False)  # a piece that is too large is refused, never cut by the engine
         self.assertIn("Summary so far:\n- before", asked[0]["messages"][1]["content"])
         self.assertIn("Still open", asked[0]["messages"][0]["content"])

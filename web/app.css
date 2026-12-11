@@ -648,6 +648,10 @@ input, textarea { caret-color: var(--accent); }
 .cp-mem span:last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cp-mem.warn .ctx-fill, .cp-mem.full .ctx-fill { background: var(--warn); }
 .cp-sub { margin: 6px 0 0; font-size: var(--fs-xs); color: var(--muted); }
+/* spec 029: how long the model thinks */
+.effort-pick { font: inherit; font-size: var(--fs-sm); color: var(--muted); background: transparent; border: 1px solid var(--line);
+  border-radius: var(--r-sm); padding: 3px 6px; cursor: pointer; }
+.effort-pick:hover, .effort-pick:focus-visible { color: var(--text); }
 /* spec 028: forks and side chats */
 .fork-line { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; padding: 8px 12px; border: 1px solid var(--line);
   border-radius: 10px; font-size: var(--fs-sm); color: var(--muted); }
@@ -664,6 +668,11 @@ input, textarea { caret-color: var(--accent); }
 .cp-progs dt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cp-progs dd { font-weight: 500; white-space: nowrap; }
 .cp-progs > div.model dt { font-weight: 600; }
+/* spec 029 */
+.cp-unload { float: right; margin-top: -2px; }
+:dir(rtl) .cp-unload { float: left; }
+.cp-why { margin: 4px 0 8px; padding-inline-start: 18px; font-size: var(--fs-sm); color: var(--warn); }
+.cp-why li { margin: 3px 0; }
 .status.clickable { cursor: pointer; }
 .cp-acts { display: flex; gap: 6px; margin-top: auto; padding-top: 4px; }
 .cp-acts .btn { display: inline-flex; flex: 1; align-items: center; justify-content: center; gap: 6px; padding: 8px 6px; border: 0; background: var(--hover); font-weight: 500; }

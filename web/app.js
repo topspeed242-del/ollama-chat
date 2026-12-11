@@ -102,6 +102,9 @@
 
   // ------------------------------------------------------------ state
   const MAX_ROUNDS = 8;   // tool rounds in one reply; after that the model must answer
+  // Spec 029: a task with a plan (update_plan) may take more steps before the model must answer. Measured 11 Dec
+  // 2026: a 12-step task with Qwen4 stopped at step 8, wrote a wrap-up (163 s) and waited for "go ahead".
+  const PLAN_ROUNDS = 25;
   const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);  // after these, a step may run again
   const settling = new WeakMap();  // chat -> room being made after its last reply (spec 021)
   const workedOut = new WeakSet(); // chats whose fill the app changed since the engine last counted it (spec 021)
@@ -133,7 +136,7 @@
     thread: $("thread"), messages: $("messages"), notice: $("notice"), planCard: $("planCard"), workingBar: $("workingBar"),
     form: $("composer"), input: $("input"), send: $("sendBtn"), attach: $("attachBtn"), file: $("fileInput"),
     folderBtn: $("folderBtn"), chatFolders: $("chatFolders"),
-    pending: $("attachments"), thinkWrap: $("thinkWrap"), think: $("thinkToggle"), toast: $("toast"),
+    pending: $("attachments"), thinkWrap: $("thinkWrap"), think: $("thinkToggle"), effort: $("effortPick"), toast: $("toast"),
     accessBtn: $("accessBtn"), accessChip: $("accessChip"), dialog: $("accessDialog"),
     accessList: $("accessList"), accessNote: $("accessNote"),
     mic: $("micBtn"), speak: $("speakBtn"), hint: document.querySelector(".composer .hint"),
@@ -626,7 +629,8 @@
       if (isAuto()) tip = "Auto: the " + modelLabel(model) + " model is loaded. Auto picks the model for each message.";
     } else if (state.engine === "up") {
       text = "Resting";
-      tip = "The model is put away after 5 minutes without use. It wakes up as soon as you start to write.";
+      const info = modelInfo(model);
+      tip = "The model is put away after " + ((info && info.keep) || 5) + " minutes without use. It wakes up as soon as you start to write.";
     }
     els.status.className = "status " + cls;
     els.status.title = (tip ? tip + "\n" : "") + "Click to see what runs in the background";
@@ -661,6 +665,7 @@
     renderModelMenu(sorted, model, auto);
     els.thinkWrap.hidden = !(info && info.thinking);
     els.think.checked = state.think;
+    renderEffort(info);
     // the friendly name and the model's own name, as the owner likes it: "Big thinker (bonsai-2:27b)"
     const shown = info && info.label ? info.label + " (" + model + ")" : model;
     els.sideFoot.textContent = !model ? "Runs on this PC"
@@ -725,6 +730,26 @@
     if (els.model.value === value) return;
     els.model.value = value;
     els.model.dispatchEvent(new Event("change"));
+  }
+
+  // ---- spec 029: how long a model thinks, for one that offers levels (Qwen4: low to max; its default is high)
+  const EFFORT_WORDS = { low: "Think: short", medium: "Think: medium", high: "Think: long", xhigh: "Think: longer", max: "Think: longest" };
+  function effortOf(info) {
+    if (!info || !Array.isArray(info.levels) || !info.levels.length) return "";
+    const saved = prefs.get("effort:" + info.name, "");
+    return info.levels.includes(saved) ? saved : info.level || "";
+  }
+  function renderEffort(info) {
+    const levels = info && !info.cloud && Array.isArray(info.levels) ? info.levels : [];
+    els.effort.hidden = !levels.length || !state.think || !info.thinking;
+    if (els.effort.hidden) return;
+    const now = effortOf(info);
+    els.effort.replaceChildren(...levels.map((v) => {
+      const o = el("option", null, (EFFORT_WORDS[v] || "Think: " + v) + (v === info.level ? " (its default)" : ""));
+      o.value = v;
+      o.selected = v === now;
+      return o;
+    }));
   }
 
   // Auto: the server picks the model for each message from its wording.
@@ -2772,8 +2797,8 @@
   }
 
   // ---- spec 027: what runs in the background (the Background section of the This chat panel)
-  // Read from the server every 6 s while the panel is open; never while it is closed (one reading takes the
-  // server about 1.5 s of PowerShell).
+  // Read from the server every 20 s while the panel is open; never while it is closed (one reading takes the
+  // server about 2 s of PowerShell, which itself uses the processor the model may need; spec 029, was 6 s).
   let bgTimer = 0, bgBusy = false;
   async function pollBackground() {
     clearTimeout(bgTimer);
@@ -2784,7 +2809,7 @@
       bgBusy = false;
       renderPanel();
     }
-    bgTimer = setTimeout(pollBackground, 6000);
+    bgTimer = setTimeout(pollBackground, 20000);
   }
   function showBackground() {
     if (ui.panel.hidden) setPanel(true);
@@ -2815,6 +2840,23 @@
         + (docs.file ? ": " + docs.file : "")]);
     }
     s.append(el("h4", "cp-h4", "This app"));
+    const loadedNames = Object.keys(state.loaded || {});
+    if (loadedNames.length && !state.busy) {
+      // spec 029: a model larger than the card stays 30 minutes; this frees the card and memory now
+      const b = el("button", "ghost chip cp-unload", "Unload now");
+      b.type = "button";
+      b.title = "Take the loaded model off the graphics card and out of memory now, for a game or another program. It loads again when you write.";
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const r = await api("/api/unload", { method: "POST", body: {} });
+          toast(r.unloaded && r.unloaded.length ? "Unloaded " + r.unloaded.map(modelLabel).join(", ") : "No model was loaded");
+        } catch (e) { toast(e.message || "Could not unload the model"); }
+        await refreshStatus();
+        renderPanel();
+      });
+      s.append(b);
+    }
     if (!rows.length) s.append(el("p", "cp-empty", "Nothing is running. No model is loaded."));
     else {
       const list = el("ul", "cp-steps");
@@ -2836,6 +2878,12 @@
     const lowMem = pc.mem_total && pc.mem_free / pc.mem_total < 0.15;
     s.append(el("p", "cp-sub cp-pc" + (pc.cpu >= 60 || lowMem ? " warn" : ""),
       "Processor " + pc.cpu + "% busy · " + gb(pc.mem_free) + " of " + gb(pc.mem_total) + " memory free"));
+    if (pc.card_total) {
+      const cardFull = pc.card_used / pc.card_total > 0.92;
+      s.append(el("p", "cp-sub cp-pc" + (cardFull ? " warn" : ""),
+        "Graphics card " + gb(pc.card_used) + " of " + gb(pc.card_total) + " in use"
+        + (pc.card_engine ? " · the model " + gb(pc.card_engine) : "")));
+    }
     const dl = el("dl", "cp-rows cp-progs");
     for (const p of pc.programs || []) {
       const d = el("div", p.model ? "model" : "");
@@ -2846,13 +2894,49 @@
     }
     s.append(dl);
     const partly = Object.keys(state.loaded || {}).some((n) => typeof (state.onCard || {})[n] === "number" && state.onCard[n] < 100);
-    if (partly && (pc.cpu >= 60 || lowMem)) {
-      s.append(el("p", "cp-sub warn", "The model runs partly on the processor, so busy programs and low memory slow it down. "
-        + "Closing programs you are not using helps."));
-    } else {
-      s.append(el("p", "cp-sub", "The programs using the most processor and memory. Nothing here is closed by the app."));
+    const why = slowReasons(pc, partly, lowMem);
+    if (why.length) {
+      // spec 029: what slows the model down right now, from this reading (measured 11 Dec 2026: Qwen4 fell from
+      // 47 to 4.5 tokens/s in steps with the card nearly full and little memory free)
+      s.append(el("h4", "cp-h4", "What may slow the model"));
+      const ul = el("ul", "cp-why");
+      for (const w of why) ul.append(el("li", null, w));
+      s.append(ul);
     }
+    const users = pc.card_users || [];
+    if (users.length && loadedNames.length) {
+      const cd = el("dl", "cp-rows cp-progs");
+      for (const p of users) {
+        const d = el("div");
+        const dt = el("dt", null, p.name);
+        dt.title = p.name;
+        d.append(dt, el("dd", null, gb(p.card) + " of the card"));
+        cd.append(d);
+      }
+      s.append(el("p", "cp-sub", "Other programs using the graphics card:"), cd);
+    }
+    s.append(el("p", "cp-sub", "Nothing here is closed by the app."));
     return s;
+  }
+
+  // Spec 029: plain reasons from one reading of the PC. Only while a model is loaded.
+  function slowReasons(pc, partly, lowMem) {
+    const out = [];
+    if (!Object.keys(state.loaded || {}).length) return out;
+    if (pc.card_total && pc.card_used / pc.card_total > 0.92) {
+      out.push("The graphics card is nearly full (" + gb(pc.card_used) + " of " + gb(pc.card_total) + "). Windows may move "
+        + "part of the model off the card, which makes it several times slower. Closing programs that use the card helps.");
+    }
+    if (partly && lowMem) {
+      out.push("Only " + gb(pc.mem_free) + " of memory is free. Part of the model runs from memory, so Windows may be "
+        + "swapping it to the disk. Closing programs you are not using helps.");
+    } else if (lowMem) {
+      out.push("Only " + gb(pc.mem_free) + " of memory is free.");
+    }
+    if ((pc.cpu_others || 0) >= 25) {
+      out.push("Other programs use " + pc.cpu_others + "% of the processor" + (partly ? ", which the model also needs." : "."));
+    }
+    return out;
   }
 
   // ---- spec 023: the assistant's plan as a checklist (the update_plan tool)
@@ -4130,7 +4214,7 @@
     return out;
   }
 
-  // One request to the model, written into `msg` as it arrives. tools: false | true | "finish".
+  // One request to the model, written into `msg` as it arrives. tools: false | true | "finish" | "final".
   async function streamReply(chat, msg, view, signal, tools) {
     const out = { failed: null, aborted: false, used: 0, reply: 0, fixed: 0, cut: false };
     let queued = false;
@@ -4144,7 +4228,7 @@
       const body = { model: chat.model, messages: chat.messages.slice(upto).map(wire), tools, chat: chat.id };
       if (upto) body.summary = { text: chat.summary.text, outline: chat.messages.slice(0, upto).map(outline) };
       const info = modelInfo(chat.model);
-      if (info && info.thinking) body.think = state.think;
+      if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
       const res = await fetch("/api/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
       });
@@ -4245,7 +4329,7 @@
       await settling.get(chat);
       setPhase("replying");
     }
-    let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false;
+    let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false;
     const done = new Set();  // steps already taken in this reply (name + arguments)
 
     for (let round = 0; ; round++) {
@@ -4257,8 +4341,11 @@
       // too large after room was made, this is the last round: no more steps, an answer with what there is.
       const full = await makeRoom(chat, model, room, ctrl.signal);
       if (ctrl.signal.aborted) break;
-      // On the last round ("finish") tools are not offered; a step the model asks for anyway is not run.
-      const mode = !tools ? false : round < MAX_ROUNDS && !full ? true : "finish";
+      // The last round ("finish") asks for the answer with the same request plus a closing line, so the engine
+      // reads nothing again (spec 029); a step the model asks for anyway is not run, and it is asked once more
+      // without the tool list ("final"). A chat too full for more steps goes "final" straight away.
+      const limit = newestPlan(chat) ? PLAN_ROUNDS : MAX_ROUNDS;
+      const mode = !tools ? false : full || hard ? "final" : round < limit ? true : "finish";
       const msg = { role: "assistant", content: "", model };
       live = { chat, msg };  // spec 025: saved if the window closes while it writes
       const view = botView(msg, {
@@ -4284,7 +4371,7 @@
         if (failed.room > 0 && failed.room < room) { realRoom.set(model, failed.room); room = failed.room; }
         const sent = failed.fixed || r.fixed;
         const exact = Budget.refused(chat, failed.tokens, room, fixedCost(chat),
-          mode === "finish" && sent && chat.fixed > sent ? chat.fixed - sent : 0);
+          mode === "final" && sent && chat.fixed > sent ? chat.fixed - sent : 0);
         if (exact) workedOut.delete(chat); else workedOut.add(chat);
         failed = null;
         round--;
@@ -4296,21 +4383,28 @@
         const asked = chat.messages[chat.messages.length - 1];
         failed.alone = !!room && !!asked && asked.role === "user" && Budget.messageTokens(asked) + fixedCost(chat) > room;
       }
-      const calls = mode !== "finish" && !r.aborted && !r.failed && msg.tool_calls && msg.tool_calls.length ? msg.tool_calls : null;
+      const lastRound = mode === "finish" || mode === "final";
+      const calls = !lastRound && !r.aborted && !r.failed && msg.tool_calls && msg.tool_calls.length ? msg.tool_calls : null;
       if (r.used) {
         // What the engine counted: this request and this reply. The reply's thinking is taken off again, since
         // the next request does not carry it (Budget.kept), unless the reply ran into the end of the room:
         // then the room counts as full, so that room is made. A last round goes out without the tool list,
         // so that is added back: the number stands for the next ordinary request.
         chat.used = (r.cut ? r.used : Budget.kept(r.used, r.reply, msg.thinking))
-          + (mode === "finish" && r.fixed && chat.fixed > r.fixed ? chat.fixed - r.fixed : 0);
+          + (mode === "final" && r.fixed && chat.fixed > r.fixed ? chat.fixed - r.fixed : 0);
         workedOut.delete(chat);
         chat.counted = chat.messages.length + (calls || msg.content ? 1 : 0);  // the reply is added to the chat below
-        if (r.fixed && mode !== "finish") chat.fixed = r.fixed;
+        if (r.fixed && mode !== "final") chat.fixed = r.fixed;
         if (state.chat === chat) renderMeter();
       }
       cut = r.cut;
       const silent = !calls && !msg.content && !r.aborted && !r.failed;
+      if (silent && mode === "finish" && msg.tool_calls && msg.tool_calls.length) {
+        hard = true;  // spec 029: it asked for a step instead of answering: once more, without the tool list
+        delete msg.tool_calls;
+        round--;
+        continue;
+      }
       if (silent && r.cut && room && !recut) {
         // The room was full before the model had written a word of its answer: it was still thinking
         // (measured 11 Dec 2026: the engine stops exactly at the end of the room, also in the middle of
@@ -4398,7 +4492,7 @@
   // answer starts at once (measured 11 Dec 2026: first word after 0.1 to 0.2 s instead of 7 to 39 s after a
   // rest). Once per chat state: typing on does not ask again, a reply or another chat does. Never the cloud.
   let warmTimer = 0, warmedFor = "", warmedAt = 0;
-  const WARM_AGAIN = 4 * 60 * 1000;  // Ollama puts a model away after 5 minutes: then it is woken again
+  const WARM_AGAIN = 4 * 60 * 1000;  // Ollama puts a model away after 5 minutes (30 for one larger than the card)
 
   function wakeSoon() {
     clearTimeout(warmTimer);
@@ -4433,7 +4527,7 @@
       if (upto) body.summary = { text: chat.summary.text, outline: chat.messages.slice(0, upto).map(outline) };
     }
     const info = modelInfo(model);
-    if (info && info.thinking) body.think = state.think;
+    if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
     warmedFor = key;
     warmedAt = Date.now();
     try {
@@ -5112,9 +5206,15 @@
     e.preventDefault();
     if (e.dataTransfer && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
   });
+  els.effort.addEventListener("change", () => {
+    const info = modelInfo(currentModel());
+    if (info) prefs.set("effort:" + info.name, els.effort.value);
+    wakeModel(true);  // spec 021: what the model read so far depends on the level, so it reads again now
+  });
   els.think.addEventListener("change", () => {
     state.think = els.think.checked;
     prefs.set("think", state.think ? "1" : "0");
+    renderEffort(modelInfo(currentModel()));  // spec 029: the level only shows while it thinks
   });
   els.model.addEventListener("change", () => {
     // Cloud is a choice for this chat only: the next new chat starts on this PC again.
