@@ -68,14 +68,28 @@
 - [x] T025 `web/app.css`: at phone width the button of a note sits under its text
 - [x] T026 `web/budget.js` `kept`, `web/app.js`: after a reply the thinking is taken off the engine's count
   (measured on 12 replies, `think23.py`); `tests/budget_test.js` (13)
-- [x] T027 `server.py` `card_bytes`, `status` (`too_big`), `web/app.js` `renderStatus`: "Ready, but slow" says
-  when the model needs more memory than the card has; `tests/test_engine.py` (11)
+- [x] T027 `server.py` `card_bytes`, `status` (`too_big`), `web/app.js` `renderStatus`: a model that needs
+  more memory than the card has reads "Ready" with that reason in its tip, and no longer "Ready, but slow"
+  with the advice to close other programs; `tests/test_engine.py` (11); checked in the page at 1024 and
+  375 px
 - [x] T028 Measured and left as it is: the read batch (`batch22.py`, three models, 512 to 2048) and
   `"shift": false` (`shift22.py`)
 - [x] T029 `models.py`: `qwen4-uncensored:35b` gets a room of 65,536 (`tests/test_models.py`); checked with
   one chat through the app after a restart
 
-**Converged** (11 Dec 2026): every task is done, `python -m unittest discover -s tests` runs 221 tests and
-`node tests/budget_test.js` 13, all passing, and the app on port 8770 runs this code since 09:52. An app
-window that was already open has to be loaded again to get the new page. Nothing is committed by this
-session.
+- [x] T030 Measured how Ollama takes an early wake-up on the three models (`wake26.py`): load and read
+  ahead, a new chat, an empty last message, a wake-up given up while loading or reading, a message queued
+  behind it
+- [x] T031 `server.py` `warm_payload`, `warm`, `stop_warm`, `replying`, `POST /api/warm`, `status`
+  (`waking`); the chat route and `compact` give up a wake-up for another model; `tests/test_warm.py` (13)
+- [x] T032 `web/app.js` `wakeSoon`, `wakeModel` (message box, microphone, Auto), `renderStatus`
+  ("Waking up", the new tip of "Resting"), `refreshStatus` (every 1.5 s while waking)
+- [x] T033 Test copy in the browser with the real models: a chat of 18,852 tokens shows "Waking up" while the
+  owner types and "Ready" after 17 s; the answer (right) came after about 0.8 s, thinking included, with
+  18,816 tokens taken from the wake-up. In Auto the model Auto picks is woken (the Coder for "Write a python
+  function") and the status says "Waking up" for it (a fix made in that check)
+
+**Converged** (11 Dec 2026, again after R7): every task is done, `python -m unittest discover -s tests`
+passes (with the redesign session's tests), `node tests/budget_test.js` 13, and the app on port 8770 runs
+this code since 10:39. An app window that was already open has to be loaded again to get the new page.
+Nothing is committed by this session.

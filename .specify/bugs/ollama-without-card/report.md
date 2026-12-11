@@ -43,10 +43,12 @@ In the app (`server.py`, `web/app.js`):
    away by itself when the card is back.
 4. **A model that is only partly on the card is shown too.** `/api/status` has `on_card` (percent of each
    loaded chat model on the card). Under 100 the status reads "Ready, but slow" and the tip says why: other
-   programs are using the card's memory, or (added 11 Dec 2026) the model needs more memory than the card
-   has. For that the server reads the card's size from the same line of Ollama's log (`card_bytes()`,
-   `total="11.9 GiB"`) and names such models in `too_big`. Before, a 30 GB model that sat 33% on the 12 GB
-   card was explained with "other programs", and closing them would not have helped.
+   programs are using the card's memory. A model that needs more memory than the card has is not part of
+   this fault (added 11 Dec 2026): the server reads the card's size from the same line of Ollama's log
+   (`card_bytes()`, `total="11.9 GiB"`) and names such models in `too_big`, and the page shows "Ready" for
+   them with the reason in the tip. Before, a 30 GB model that sat 33% on the 12 GB card was called slow
+   and explained with "other programs"; closing them would not have helped, and it wrote 49 tokens a
+   second at 09:55 that day.
 
 `~/.claude/tool-setup/ollama-restart.cmd` is the script that did the first restart (it leaves other
 llama.cpp servers alone: only programs under `Programs\Ollama` are stopped).
@@ -63,11 +65,12 @@ llama.cpp servers alone: only programs under `Programs\Ollama` are stopped).
   with `card: "lost"` the status reads "Slow: no graphics card" and the note appears with **Restart Ollama**;
   a click answers "Starting Ollama" and "Ollama is restarting. It is ready again in about 15 seconds."; the
   note goes away when the status is normal and comes back when the card is lost again; dark and light; at
-  375 px wide the text has its own line and the button sits under it (`web/app.css`, `.notice`). "Ready, but
-  slow" shows each of its two reasons.
-- Live on the app itself (port 8770): while a 30 GB model was loaded 33% on the card, `card` stayed empty, so
-  a model that is too large does not raise the "no graphics card" alarm; the card's size is read from the real
-  log as 11.9 GiB.
+  375 px wide the text has its own line and the button sits under it (`web/app.css`, `.notice`). A model
+  at 31% on the card reads "Ready, but slow" when other programs hold the card, and "Ready" with its own
+  tip when it is named in `too_big`.
+- Live on the app itself (port 8770): while a 30 GB model was loaded 31% on the card, `card` stayed empty and
+  `too_big` named it, so a model that is too large does not raise the "no graphics card" alarm; the card's
+  size is read from the real log as 11.9 GiB.
 
 Not covered by a test: a second self-update of Ollama with the guard in place (it happens when Ollama
 releases its next version).

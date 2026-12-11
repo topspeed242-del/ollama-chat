@@ -3,9 +3,9 @@
 **Asked by the owner, 10 Dec 2026:** "recheck again the context and compression and engine look how you can
 make all better".
 
-Everything here was measured on this PC that evening and the next morning, on Ollama 0.40.21 (it had updated itself at 22:16; its
-engine is now llama.cpp's own server), with the three role models and the RTX 5070 (12,227 MiB of memory, the
-desktop using about 2,300 MiB of it).
+Everything here was measured on this PC that evening and the next morning, on Ollama 0.40.21 (it had updated
+itself at 22:16; its engine is now llama.cpp's own server), with the three role models and the RTX 5070
+(12,227 MiB of memory, the desktop using about 2,300 MiB of it).
 
 ## What was found
 
@@ -30,9 +30,11 @@ desktop using about 2,300 MiB of it).
 ### R1. The engine keeps the graphics card
 The app does not start Ollama while Ollama's own update is being installed, notices when Ollama runs without
 the card, says so in the status and in a note, and offers **Restart Ollama** (at the PC). A model that is only
-partly on the card shows as "Ready, but slow", with the true reason: other programs hold the card's memory, or
-the model needs more memory than the card has (the card's size is read from Ollama's log). Details in the bug
-report.
+partly on the card because other programs hold the card's memory shows as "Ready, but slow" and says that
+closing them helps. A model that needs more memory than the card has (the card's size is read from Ollama's
+log) shows as "Ready": that is how it always runs, nothing the owner could close would change it, and how
+fast it answers depends on the model (the 30 GB one wrote 10 to 52 tokens a second on 11 Dec). Its tip gives the reason.
+Details in the bug report.
 
 ### R2. The time travels with the message
 The instructions say the date only. Each message the owner sends is saved with its time (`at`), and the server
@@ -103,6 +105,26 @@ Chinese, Japanese, Korean and emoji 620. Fitted on 15 kinds of text counted by t
 from 3% under to 29% over, where length / 3.5 was 71% under to 54% over. A step whose result left the model's
 memory says so in the chat.
 
+### R7. The model wakes up while the owner writes
+Asked by the owner on 11 Dec 2026 ("Yes, build it"). As soon as the owner types in the message box (or starts
+to speak), the page asks the server (`POST /api/warm`) to load the model the message will go to and let it
+read the chat so far: the chat's next request with the owner's message still empty, one token, not streamed.
+The real request starts with exactly that, so the engine keeps what it read and goes on from there.
+
+- Once per state of a chat: typing on does not ask again; a reply, another chat or four minutes do.
+- In Auto, the model Auto picks for what is written so far. If the finished message goes to another model,
+  its request gives the wake-up up at once; a request to the same model waits for it in Ollama's queue and
+  finds the chat read.
+- Never the cloud model, never while a reply or a summary is being written, never two at once.
+- The status reads "Waking up" meanwhile; "Resting" says the model wakes up when the owner starts to write.
+- Like a message, it unloads any other chat model to have the card (also one another program loaded).
+
+Measured on 11 Dec 2026, a chat of 18,800 tokens after a rest, seconds to the first word without / with
+(the wake-up finished first): Everyday 9.2 to 20.1 / 0.2, Coder 7.1 to 11.4 / 0.1, Thinker 16.4 to 39.4 /
+0.2 to 0.6. A new chat: 3.0 to 4.0 / 0.1 to 0.5. A message sent while the wake-up still reads comes sooner
+too (Everyday: 4.2 s instead of 9). It holds the card memory a message would (6,600 to 9,300 MiB for the role
+models) from the moment the owner starts to write, also in the middle of a game.
+
 ## Not changed, and why
 
 - **The last round of a long reply** (after 8 rounds of steps, or when the room is full) still sends other
@@ -119,9 +141,6 @@ memory says so in the chat.
   1,430 at 512, 1,400 at 1024; Coder 4,460 at 512, 4,500 at 1024. Nothing to gain.
 - **`"shift": false`** next to `"truncate": false`: a reply stops at the end of the room with and without
   it (7,693 + 499 = 8,192 of 8,192 both times), so it is not sent.
-- **Waking the model while the owner types.** It would save the 3 to 12 seconds of loading after a rest,
-  and it would take 6,600 to 9,300 MiB of the card every time they start to type, also in the middle of a
-  game. That is the owner's call; not built.
 
 ## Limits
 
@@ -165,7 +184,9 @@ In a test copy of the app with the real models (10 and 11 Dec 2026, Everyday mod
   with **Try again**, and no other note.
 - **Without the graphics card** (status given to the page by hand, Ollama not touched): "Slow: no graphics
   card", the note with **Restart Ollama** and its "Starting Ollama" answer, gone when the card is back; dark
-  and light; at 375 px wide the button sits under the text. "Ready, but slow" gives each of its two reasons.
+  and light; at 375 px wide the button sits under the text. A model partly on the card reads "Ready, but
+  slow" when other programs hold the card's memory, and "Ready" with the reason in its tip when it is larger
+  than the card (a longer status left 33 px for the chat's title on the phone's top row).
 
 The app itself (port 8770) after its restart on 11 Dec 2026, 09:44: `/api/status` carries `too_big`, the
 Access routes answer, a chat is answered with the right weekday, and a chat of 83,655 tokens is refused after

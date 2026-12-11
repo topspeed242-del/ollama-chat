@@ -276,7 +276,7 @@ def status() -> dict:
     try:
         version = ollama("api/version", timeout=2.5).get("version", "")
     except (OSError, ValueError):
-        return {"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {}}
+        return {"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {}, "waking": warming()}
     models: list[dict] = []
     loaded: dict[str, int] = {}
     on_card: dict[str, int] = {}  # each loaded chat model: how many percent of it sits on the graphics card
@@ -336,7 +336,7 @@ def status() -> dict:
             "ctx": cloud["ctx"],
         })
     return {"engine": "up", "version": version, "models": models, "loaded": loaded, "default": default, "auto": auto,
-            "card": card_state(), "on_card": on_card, "too_big": too_big}
+            "card": card_state(), "on_card": on_card, "too_big": too_big, "waking": warming()}
 
 
 _sizes: dict[str, int] = {}  # model name -> bytes on disk, learned from Ollama's list
@@ -465,6 +465,122 @@ def free_other_models(model: str) -> None:
             log.info("unloaded %s to make room for %s", name, model)
         except (OSError, ValueError) as exc:
             log.warning("could not unload %s: %s", name, exc)
+
+
+# ---------------------------------------------------------------- waking the model while the owner types (spec 021)
+#
+# As soon as the owner starts to write, the page asks for the model to be loaded and to read the chat so far.
+# The request that follows starts with exactly what the wake-up read, so the engine keeps it and goes on from
+# there. Measured 11 Dec 2026, chat of 18,800 tokens after a rest, seconds to the first word without and with:
+# Everyday 9.2 to 20.1 / 0.2, Coder 7.1 to 11.4 / 0.1, Thinker 16.4 to 39.4 / 0.2. A new chat: 3 to 4 / 0.1 to 0.5.
+
+_warm_lock = threading.Lock()
+_warm_state = {"model": "", "stop": None}
+_replying = 0  # chat and summary requests running right now
+
+
+def warm_payload(data) -> dict | None:
+    """The request that wakes the model: the chat's next request with the owner's message still empty, which
+    writes one token and is not streamed. None if `data` is not a valid chat."""
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        return None
+    ask = dict(data, messages=data["messages"] + [{"role": "user", "content": ""}])
+    ask["tools"] = data.get("tools") is True
+    try:
+        payload = chat_payload(ask)
+    except Refused:
+        return None
+    if payload is None or "options" not in payload:  # a cloud model has no room here: it is never woken
+        return None
+    payload["stream"] = False
+    payload["options"]["num_predict"] = 1
+    return payload
+
+
+def _warm_call(payload: dict, stop: threading.Event) -> None:
+    """Send the wake-up to Ollama and wait for it; given up as soon as `stop` is set (closing the connection
+    makes Ollama stop reading)."""
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=600)
+    try:
+        conn.request("POST", "/api/chat", json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json"})
+        conn.sock.settimeout(0.25)
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            if stop.is_set():
+                return
+            try:
+                res = conn.getresponse()
+            except socket.timeout:
+                continue
+            res.read()
+            if res.status != 200:
+                log.info("waking %s: Ollama answered %s", payload["model"], res.status)
+            return
+    except (OSError, http.client.HTTPException) as exc:
+        log.info("could not wake %s: %s", payload["model"], exc)
+    finally:
+        conn.close()
+
+
+def warming() -> str:
+    """The model being woken right now, or ''."""
+    with _warm_lock:
+        return _warm_state["model"]
+
+
+def stop_warm(unless: str = "") -> None:
+    """Give up the wake-up, unless it is for `unless`: a reply by that model simply comes after it in Ollama's
+    queue and finds the chat read already. Another model would wait for it for nothing."""
+    with _warm_lock:
+        if _warm_state["stop"] is not None and _warm_state["model"] != unless:
+            _warm_state["stop"].set()
+
+
+class replying:
+    """Around a chat or summary request: no wake-up starts meanwhile."""
+
+    def __enter__(self):
+        global _replying
+        with _warm_lock:
+            _replying += 1
+
+    def __exit__(self, *exc):
+        global _replying
+        with _warm_lock:
+            _replying -= 1
+
+
+def warm(data) -> dict:
+    """Wake a model on this PC for the chat the owner is writing in (in the background).
+
+    {"started": True} when it began; else {"started": False, "why": ...}. Never while a reply is being written,
+    never two at once, never the cloud model."""
+    model = data.get("model") if isinstance(data, dict) else None
+    if not isinstance(model, str) or not model or is_cloud(model):
+        return {"started": False, "why": "not a model on this PC"}
+    payload = warm_payload(data)
+    if payload is None:
+        return {"started": False, "why": "bad request"}
+    stop = threading.Event()
+    with _warm_lock:
+        if _replying:
+            return {"started": False, "why": "replying"}
+        if _warm_state["stop"] is not None:
+            return {"started": False, "why": "already waking " + _warm_state["model"]}
+        _warm_state.update(model=model, stop=stop)
+
+    def run():
+        try:
+            free_other_models(model)
+            if not stop.is_set():
+                _warm_call(payload, stop)
+        finally:
+            with _warm_lock:
+                if _warm_state["stop"] is stop:
+                    _warm_state.update(model="", stop=None)
+
+    threading.Thread(target=run, daemon=True).start()
+    return {"started": True}
 
 
 def _images(value) -> list[str]:
@@ -728,6 +844,7 @@ def compact(data) -> dict:
     model = data.get("model") if isinstance(data.get("model"), str) else ""
     if not model or is_cloud(model) or model not in installed_chat_models():
         model = agent_tools.load_settings()["model_roles"].get("everyday", "")  # the cloud gets nothing here
+    stop_warm(unless=model)
     free_other_models(model)
     room = room_for(model)
     before = data.get("summary") if isinstance(data.get("summary"), str) else ""
@@ -1136,12 +1253,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def on_post(self, path: str) -> bool:
         if path == "/api/chat":
-            self.chat()
+            with replying():  # no wake-up starts while a reply is written (spec 021)
+                self.chat()
             return True
         if path == "/api/compact":
             # A long chat's older part is summarised by a model on this PC (spec 012).
-            result = compact(self.read_dict())
+            with replying():
+                result = compact(self.read_dict())
             self.send_json(200 if "summary" in result else 400, result)
+            return True
+        if path == "/api/warm":
+            # The owner started to write: load the model and let it read the chat so far (spec 021).
+            result = warm(self.read_dict())
+            self.send_json(400 if result.get("why") == "bad request" else 200, result)
             return True
         if path == "/api/engine/restart":
             # Ollama came up without the graphics card (card_state): stop it and start it again. At the PC only.
@@ -1293,6 +1417,7 @@ class Handler(BaseHTTPRequestHandler):
             # The model on this PC stays loaded: the cloud needs no room on the graphics card.
             log.info("cloud: %s answers a chat of %d messages", payload["model"], len(payload["messages"]))
         else:
+            stop_warm(unless=payload["model"])  # a wake-up for another model would only hold this reply up
             free_other_models(payload["model"])
         req = urllib.request.Request(
             f"{OLLAMA}/api/chat", data=json.dumps(payload).encode("utf-8"),

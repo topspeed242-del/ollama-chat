@@ -563,18 +563,26 @@
     } else if (state.engine === "up" && state.card === "lost") {
       cls = "warn"; text = "Slow: no graphics card";
       tip = "Ollama started without the graphics card, so every answer is many times slower. Restarting Ollama fixes it.";
+    } else if (state.engine === "up" && state.waking && (state.waking === model || isAuto())) {  // Auto: whichever it picked
+      cls = "busy"; text = "Waking up";
+      tip = "You started to write, so the model is loading and reading this chat. Your answer then starts at once.";
+    } else if (state.engine === "up" && model in state.loaded && state.onCard[model] < 100 && state.tooBig.includes(model)) {
+      // A model that needs more memory than the card has: this is how it always runs, not a fault, and nothing
+      // the owner could close would change it. How fast it answers depends on the model (the one measured on
+      // 11 Dec 2026 wrote 49 tokens a second with 31% of it on the card), so the status does not call it slow.
+      // The reason is in the tip only: a longer status pushed the chat's title off the phone's top row.
+      cls = "ok"; text = "Ready";
+      tip = "This model needs more memory than the graphics card has, so " + state.onCard[model] + "% of it runs on the card "
+        + "and the rest on the processor. That is how it always runs. It takes longer to start than a smaller model.";
     } else if (state.engine === "up" && model in state.loaded && state.onCard[model] < 100) {
       cls = "warn"; text = "Ready, but slow";
-      tip = state.tooBig.includes(model)
-        ? "This model needs more memory than the graphics card has, so only " + state.onCard[model] + "% of it runs on the card "
-          + "and the rest on the processor, which is slower. A smaller model answers faster."
-        : "Only " + state.onCard[model] + "% of this model fits on the graphics card right now, because other programs are using the card's memory. "
-          + "The rest runs on the processor, which is slower. Closing a game or a video frees the card.";
+      tip = "Only " + state.onCard[model] + "% of this model fits on the graphics card right now, because other programs are using the card's memory. "
+        + "The rest runs on the processor, which is slower. Closing a game or a video frees the card.";
     } else if (state.engine === "up" && model in state.loaded) {
       cls = "ok"; text = "Ready";
     } else if (state.engine === "up") {
       text = "Resting";
-      tip = "The model is put away after 5 minutes without use. Your next message wakes it up; that takes about half a minute.";
+      tip = "The model is put away after 5 minutes without use. It wakes up as soon as you start to write.";
     }
     els.status.className = "status " + cls;
     els.status.title = tip;
@@ -689,6 +697,7 @@
       state.loaded = s.loaded || {};
       state.onCard = s.on_card || {};
       state.tooBig = Array.isArray(s.too_big) ? s.too_big : [];
+      state.waking = typeof s.waking === "string" ? s.waking : "";  // the model being woken while the owner types
       state.card = s.card || "";
       state.defaultModel = s.default || "";
       state.autoOffered = !!s.auto;
@@ -698,7 +707,7 @@
     renderStatus();
     renderModelControls();
     cardNote();
-    statusTimer = setTimeout(refreshStatus, state.engine === "up" ? 15000 : 3000);
+    statusTimer = setTimeout(refreshStatus, state.engine !== "up" ? 3000 : state.waking ? 1500 : 15000);
   }
 
   // Ollama started without the graphics card (it did after updating itself on 10 Dec 2026): every model then
@@ -3368,6 +3377,61 @@
     }
   }
 
+  // ---- waking the model while the owner types (spec 021)
+  // As soon as the owner writes (or speaks), the server loads the model and lets it read the chat so far, so the
+  // answer starts at once (measured 11 Dec 2026: first word after 0.1 to 0.2 s instead of 7 to 39 s after a
+  // rest). Once per chat state: typing on does not ask again, a reply or another chat does. Never the cloud.
+  let warmTimer = 0, warmedFor = "", warmedAt = 0;
+  const WARM_AGAIN = 4 * 60 * 1000;  // Ollama puts a model away after 5 minutes: then it is woken again
+
+  function wakeSoon() {
+    clearTimeout(warmTimer);
+    warmTimer = setTimeout(wakeModel, 400);
+  }
+
+  async function wakeModel() {
+    if (state.busy || state.engine !== "up" || state.card === "lost") return;
+    const draft = els.input.value.trim();
+    if (!draft && !state.pending.length && !state.pendingFiles.length && !recorder.active) return;
+    const chat = state.chat;
+    let model = currentModel();
+    if (isAuto()) {
+      // Which model Auto will pick, from what is written so far. If the finished message goes to another
+      // one, the server gives this wake-up up at once.
+      try {
+        const route = await api("/api/route", { method: "POST", body: {
+          text: draft, current: chat ? chat.model : "", vision: state.pending.length > 0,
+          messages: chat ? chat.messages.map(outline) : [],
+        } });
+        if (route.model) model = route.model;
+      } catch { return; }
+    }
+    if (!model || isCloud(model) || state.busy) return;
+    const key = [chat ? chat.id : "new", chat ? chat.messages.length : 0, chat && chat.summary ? chat.summary.upto : 0, model].join(":");
+    if (key === warmedFor && Date.now() - warmedAt < WARM_AGAIN) return;
+    const body = { model, tools: anyAccess(), chat: chat ? chat.id : "", messages: [] };
+    if (chat) {  // the same as streamReply sends, without the new message
+      const upto = summaryStart(chat);
+      body.messages = chat.messages.slice(upto).map(wire);
+      if (upto) body.summary = { text: chat.summary.text, outline: chat.messages.slice(0, upto).map(outline) };
+    }
+    const info = modelInfo(model);
+    if (info && info.thinking) body.think = state.think;
+    warmedFor = key;
+    warmedAt = Date.now();
+    try {
+      const r = await api("/api/warm", { method: "POST", body });
+      if (r.started) {
+        state.waking = model;
+        renderStatus();
+        clearTimeout(statusTimer);
+        statusTimer = setTimeout(refreshStatus, 1500);  // "Waking up" until the server says it is done
+      } else if (r.why === "replying") {
+        warmedFor = "";
+      }
+    } catch { warmedFor = ""; }
+  }
+
   // ---- long chats (spec 012, 021): the chat is kept inside the model's room. The counting is in budget.js.
 
   // Where the messages the model sees start: after the summary, if the chat has a usable one.
@@ -3511,6 +3575,7 @@
     const images = state.pending.slice();
     const files = state.pendingFiles.slice();
     if (!text && !images.length && !files.length) return;
+    clearTimeout(warmTimer);  // the message itself wakes the model now
     const model = currentModel();
     if (!model) {
       toast(state.engine === "up" ? "No model is installed in Ollama yet." : "Ollama is not ready yet. Try again in a few seconds.");
@@ -3844,6 +3909,7 @@
       els.mic.setAttribute("aria-label", "Stop listening");
       this.tick();
       updateSend();
+      wakeSoon();  // speaking is writing too: the model gets ready meanwhile
     },
 
     tick() {
@@ -3924,7 +3990,7 @@
     if (answerFromBox()) return;
     if (state.busy) stop(); else send();
   });
-  els.input.addEventListener("input", () => { autoGrow(); updateSend(); });
+  els.input.addEventListener("input", () => { autoGrow(); updateSend(); wakeSoon(); });
   els.input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
