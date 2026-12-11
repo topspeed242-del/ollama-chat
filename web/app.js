@@ -49,6 +49,7 @@
   const TOOL_ICON = {
     list_folder: "folder", find_files: "search", read_file: "file", web_search: "globe",
     open_page: "globe", write_file: "save", edit_file: "save", download_file: "save", run_command: "terminal", pc_info: "terminal", search_documents: "search", search_mail: "search", read_mail: "file", ask_user: "ask", update_plan: "steps", use_skill: "file", read_skill_file: "file",
+    ask_helper: "spark",  // spec 031: a helper model does a side task
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -3562,6 +3563,10 @@
       case "update_plan": return "Writing the plan";
       case "use_skill": return "Opening the skill " + (a.name || "");
       case "read_skill_file": return "Reading " + baseName(a.path) + " of the skill " + (a.name || "");
+      case "ask_helper": {  // spec 031
+        const task = String(a.task || "").replace(/\s+/g, " ").trim();
+        return "Helper: " + (task.length > 90 ? task.slice(0, 87) + "..." : task || "a side task");
+      }
       default: return "Using " + call.name;
     }
   }
@@ -3676,6 +3681,7 @@
     download_file: ["downloaded 1 file", "downloaded # files"], use_skill: ["opened 1 skill", "opened # skills"],
     read_skill_file: ["read 1 skill file", "read # skill files"], ask_user: ["asked you 1 question", "asked you # questions"],
     update_plan: ["updated the plan once", "updated the plan # times"],
+    ask_helper: ["asked a helper once", "asked helpers # times"],  // spec 031
   };
 
   function stepsSummary(rows) {

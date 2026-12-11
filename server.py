@@ -26,6 +26,7 @@ import logging.handlers
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -41,6 +42,7 @@ import agent_tools
 import background
 import pictures
 import doc_search
+import helpers
 import models as model_roles
 import voice
 
@@ -649,6 +651,48 @@ class replying:
         global _replying
         with _warm_lock:
             _replying -= 1
+
+
+# ---------------------------------------------------------------- spec 031: helpers
+#
+# A helper (helpers.py) talks to Ollama one round at a time, between the lead's own rounds. Each round gets the
+# model's room and keep time like a chat, stops a wake-up of another model, and counts as a reply, so no
+# wake-up starts meanwhile.
+
+
+def _ollama_chat(body: dict) -> dict:
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=300)
+    try:
+        conn.request("POST", "/api/chat", json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
+        res = conn.getresponse()
+        data = res.read()
+    finally:
+        conn.close()
+    if res.status != 200:
+        raise OSError(f"Ollama answered {res.status}: {data[:200].decode('utf-8', 'replace')}")
+    return json.loads(data)
+
+
+def helper_call(payload: dict) -> dict:
+    """One round of a helper: Ollama's reply message ({"content", "tool_calls"})."""
+    model = payload["model"]
+    stop_warm(unless=model)
+    free_other_models(model)
+    body = dict(payload, options={"num_ctx": room_for(model)}, keep_alive=keep_for(model), **WHOLE)
+    with replying():
+        return _ollama_chat(body).get("message") or {}
+
+
+helpers.CALL = helper_call
+
+
+def page_gone(sock) -> bool:
+    """The page closed its connection (Stop, or the page was closed) while a step was running."""
+    try:
+        ready, _, _ = select.select([sock], [], [], 0)
+        return bool(ready) and sock.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
 
 
 def warm(data) -> dict:
@@ -1488,7 +1532,8 @@ class Handler(BaseHTTPRequestHandler):
             model = body.get("model") if isinstance(body.get("model"), str) else ""
             self.send_json(200, agent_tools.run_tool(body.get("name"), body.get("arguments"), body.get("messages"),
                                                      remote=self.remote, cloud=bool(model) and is_cloud(model),
-                                                     chat=str(body.get("chat") or "")))
+                                                     chat=str(body.get("chat") or ""), model=model,
+                                                     gone=lambda: page_gone(self.connection)))  # spec 031
             return True
         if path == "/api/cloud/check":
             # The Access window asks: is this PC signed in to Ollama right now? (Asks Ollama; a few seconds at most.)

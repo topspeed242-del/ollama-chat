@@ -2069,13 +2069,31 @@ TOOLS = {
          "path": {"type": "string", "description": "The file, as listed by use_skill"},
          "start": {"type": "integer", "description": "Optional: position to continue a long file from"}},
         ["name", "path"])),
+    # Spec 031: a helper does one side task that only looks (helpers.py), so the models work as a team.
+    "ask_helper": (("read", "write", "documents", "mail", "commands", "skills"), lambda a, s, c: _helpers().from_tool(a, s, c), _tool(
+        "ask_helper", "Give a helper one side task that only needs looking: finding and reading files, searching the "
+        "user's documents or mail, reading this PC's details. The helper works on its own with a fresh memory and "
+        "returns a short report, so your own chat stays short: use it for a task with many files or long reading. "
+        "The helper cannot see this chat, so write the whole task in one message with every path, name and "
+        "question it needs. It cannot change anything, run commands, use the web or ask the user.",
+        {"task": {"type": "string", "description": "The whole task: what to look at, what to find out, what to report"},
+         "helper": {"type": "string", "enum": ["same", "everyday", "coder", "thinker"],
+                    "description": "Optional. same (default): the model you are, ready at once. coder: for code. "
+                                   "thinker: for hard reasoning. A different model takes 10 to 60 seconds to load."}},
+        ["task"])),
 }
+
+
+def _helpers():
+    import helpers  # spec 031: imported when first used (it imports this module)
+    return helpers
 
 # Keeping the owner's files away from the web: once a chat has read private material, it may not use the
 # web, and once it has used the web, it may not read private material. A web page (or a document) then
 # cannot talk the assistant into sending the owner's files out through a search.
 PRIVATE_TOOLS = {"list_folder", "find_files", "read_file", "look_at_file", "search_documents", "use_skill", "read_skill_file",
-                 "search_mail", "read_mail"}  # mail is private like the owner's files: no web, no cloud after it
+                 "search_mail", "read_mail",  # mail is private like the owner's files: no web, no cloud after it
+                 "ask_helper"}  # spec 031: a helper reads the owner's files for the lead
 WEB_TOOLS = {"web_search", "open_page"}
 
 
@@ -2373,6 +2391,9 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
             lines.append("- This chat has used the web, so the user's files and documents are closed in this chat "
                          "(the user keeps their files away from the web). If they are needed, tell the user to "
                          "start a new chat for it.")
+    if _on(TOOLS["ask_helper"][0], settings):
+        lines.append("- Giving a side task that only needs looking (many files, long documents, mail) to a helper "
+                     "with ask_helper. It reports back, so your chat stays short.")
     lines.append(CAN_ALWAYS)
     return "\n".join(lines + cannot_lines(settings) + METHOD + RULES)
 
@@ -2509,10 +2530,13 @@ def _cloud_prompt(settings: dict) -> str:
     return "\n".join(lines + cannot_lines(settings) + METHOD + RULES)
 
 
-def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, chat: str = "") -> dict:
+def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, chat: str = "", model: str = "",
+             gone=None) -> dict:
     """Run one tool for the page. Checks the switch again at this moment. `remote`: asked from the phone.
 
     `cloud`: a cloud model is answering this chat, so its tool results will be sent to Ollama's servers.
+    `model`: the model answering (a helper is that model unless it asks for another, spec 031). `gone`: tells
+    whether the page stopped waiting (a helper then stops).
     """
     if name in ("ask_user", "update_plan"):
         try:
@@ -2545,7 +2569,8 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
                 "content": "Refused: this chat has used the web, and the user keeps their files away from the web. "
                            "Tell the user to start a new chat to read their files or documents."}
     try:
-        result = function(args if isinstance(args, dict) else {}, settings, {"messages": messages, "remote": remote})
+        result = function(args if isinstance(args, dict) else {}, settings,
+                          {"messages": messages, "remote": remote, "model": model, "chat": chat, "gone": gone})
     except ToolError as exc:
         result = {"ok": False, "content": str(exc), "label": exc.label}
     except Exception:  # noqa: BLE001 - never let a tool crash the server
