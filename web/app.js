@@ -128,7 +128,7 @@
   const els = {
     app: $("app"), list: $("chatList"), sideFoot: $("sideFoot"), scrim: $("scrim"),
     title: $("chatTitle"), model: $("modelPick"), status: $("status"), statusText: $("statusText"),
-    thread: $("thread"), messages: $("messages"), notice: $("notice"), planCard: $("planCard"),
+    thread: $("thread"), messages: $("messages"), notice: $("notice"), planCard: $("planCard"), workingBar: $("workingBar"),
     form: $("composer"), input: $("input"), send: $("sendBtn"), attach: $("attachBtn"), file: $("fileInput"),
     folderBtn: $("folderBtn"), chatFolders: $("chatFolders"),
     pending: $("attachments"), thinkWrap: $("thinkWrap"), think: $("thinkToggle"), toast: $("toast"),
@@ -479,8 +479,23 @@
     if (atEnd(els.thread)) following = true;     // also when the page got shorter and the browser moved it up
     else if (top < lastTop - 1) following = false;
     lastTop = top;
+    if (state.busy) renderWorking();
   }, { passive: true });
   const nearEnd = () => following;
+
+  // While the assistant works and the owner has scrolled up, the live line at the bottom is out of view: a bar
+  // above the message box says it is still working, for how long, and takes the owner down on a click.
+  let busySince = 0, busyTick = 0;
+  function renderWorking() {
+    const bar = els.workingBar;
+    if (!bar) return;
+    const show = state.busy && !atEnd(els.thread);
+    if (!show) { bar.hidden = true; return; }
+    const secs = Math.round((Date.now() - busySince) / 1000);
+    const what = state.phase === "waiting" ? "Waiting for you below" : (state.liveStage || "Working on it");
+    bar.replaceChildren(dots(), el("span", null, what + (secs >= 2 ? " · " + secs + " s" : "")), el("b", null, "Show"));
+    bar.hidden = false;
+  }
   const scrollToEnd = () => { following = true; els.thread.scrollTop = els.thread.scrollHeight; lastTop = els.thread.scrollTop; };
 
   function autoGrow() {
@@ -517,6 +532,9 @@
 
   function setBusy(on) {
     state.busy = on;
+    clearInterval(busyTick);
+    if (on) { busySince = Date.now(); busyTick = setInterval(renderWorking, 1000); }
+    renderWorking();
     if (!on) state.phase = "";
     updateSend();
     renderStatus();
@@ -4843,6 +4861,7 @@
     if (state.busy) { if (!queueMessage()) stop(); } else send();
   });
   els.input.addEventListener("input", () => { autoGrow(); updateSend(); wakeSoon(); });
+  els.workingBar.addEventListener("click", () => { scrollToEnd(); renderWorking(); });
   els.input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
