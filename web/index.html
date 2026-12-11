@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<script src="/theme.js"></script>
 <title>Ollama Chat</title>
-<link rel="icon" href="/icon.svg?v=2" type="image/svg+xml">
+<link rel="icon" href="/icon.svg?v=3" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -24,17 +25,35 @@
 
   <aside class="side" id="side" aria-label="Your chats">
     <div class="side-head">
+      <div class="brand">
+        <img class="brand-mark" src="/icon.svg?v=3" alt="" width="26" height="26">
+        <span class="brand-name">Ollama Chat</span>
+        <button class="icon-btn" id="hideSideBtn" type="button" aria-label="Hide the chat list" title="Hide the chat list (Ctrl+Shift+S)">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM9.5 5v14"/></svg>
+        </button>
+      </div>
       <button class="btn primary wide" id="newChat" type="button">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         New chat
       </button>
+      <label class="find">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"/></svg>
+        <input id="chatSearch" type="search" placeholder="Search chats" aria-label="Search chats by name" autocomplete="off" spellcheck="false" dir="auto">
+        <kbd class="find-key" aria-hidden="true">Ctrl K</kbd>
+      </label>
     </div>
     <nav class="chat-list" id="chatList" aria-label="Saved chats"></nav>
     <div class="side-foot">
-      <button class="ghost side-access" id="accessBtn" type="button">
+      <div class="side-actions">
+      <button class="ghost side-btn" id="settingsBtn" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4"/></svg>
+        <span>Settings</span>
+      </button>
+      <button class="ghost side-access side-btn" id="accessBtn" type="button">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>
         <span>Access</span>
       </button>
+      </div>
       <div class="side-note" id="sideFoot">Runs on this PC</div>
     </div>
   </aside>
@@ -45,7 +64,19 @@
       <button class="icon-btn menu" id="menuBtn" type="button" aria-label="Show your chats">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
-      <h1 class="chat-title" id="chatTitle" dir="auto">New chat</h1>
+      <button class="icon-btn show-side" id="showSideBtn" type="button" aria-label="Show the chat list" title="Show the chat list (Ctrl+Shift+S)">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM9.5 5v14"/></svg>
+      </button>
+      <div class="title-wrap">
+        <h1 class="chat-title" id="chatTitle" dir="auto">New chat</h1>
+        <input class="title-edit" id="titleEdit" type="text" dir="auto" maxlength="200" aria-label="Name of this chat" hidden>
+        <button class="icon-btn small chat-act" id="renameBtn" type="button" aria-label="Rename this chat" title="Rename this chat" hidden>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/></svg>
+        </button>
+        <button class="icon-btn small chat-act" id="pinBtn" type="button" aria-pressed="false" aria-label="Pin this chat" title="Pin this chat" hidden>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 6 3 3v2H7v-2l3-3zM12 15v5"/></svg>
+        </button>
+      </div>
       <select class="model-pick" id="modelPick" aria-label="Model" tabindex="-1" aria-hidden="true" hidden></select>
       <div class="model-menu" id="modelMenu" hidden>
         <button class="model-btn" id="modelBtn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="modelList">
@@ -55,6 +86,17 @@
         <div class="model-list" id="modelList" role="listbox" aria-label="Model" hidden></div>
       </div>
       <span class="status" id="status" role="status"><span class="dot"></span><span id="statusText">Checking</span></span>
+      <span class="top-tools">
+        <button class="icon-btn" id="exportBtn" type="button" aria-label="Save this chat as a file" title="Save this chat as a file" hidden>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>
+        </button>
+        <button class="icon-btn" id="panelBtn" type="button" aria-pressed="false" aria-controls="chatPanel" aria-label="This chat: steps, folder and memory" title="This chat: steps, folder and memory">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM14.5 5v14"/></svg>
+        </button>
+        <button class="icon-btn" id="cmdBtn" type="button" aria-haspopup="dialog" aria-label="All actions (Ctrl+K)" title="All actions (Ctrl+K)">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/></svg>
+        </button>
+      </span>
     </header>
 
     <section class="thread" id="thread" tabindex="-1">
@@ -119,7 +161,76 @@
     </footer>
   </main>
 
+  <!-- spec 022: this chat at a glance; app.js draws the body -->
+  <aside class="chat-panel" id="chatPanel" aria-labelledby="chatPanelTitle" hidden>
+    <div class="cp-head">
+      <h2 id="chatPanelTitle">This chat</h2>
+      <button class="icon-btn" id="panelClose" type="button" aria-label="Close this panel" title="Close this panel">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="cp-body" id="chatPanelBody"></div>
+  </aside>
+
 </div>
+
+<!-- spec 022: the owner's look, kept in this browser -->
+<dialog class="dialog sheet" id="settingsDialog" aria-labelledby="settingsTitle">
+  <div class="sheet-head">
+    <h2 id="settingsTitle">Settings</h2>
+    <button class="icon-btn" id="settingsClose" type="button" aria-label="Close"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="sheet-body">
+    <fieldset class="set-row">
+      <legend>Light or dark</legend>
+      <div class="seg" role="radiogroup">
+        <label><input type="radio" name="theme" value="system"><span>Like Windows</span></label>
+        <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+        <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+      </div>
+    </fieldset>
+    <fieldset class="set-row">
+      <legend>Text size</legend>
+      <div class="seg" role="radiogroup">
+        <label><input type="radio" name="textSize" value="small"><span>Small</span></label>
+        <label><input type="radio" name="textSize" value="normal"><span>Normal</span></label>
+        <label><input type="radio" name="textSize" value="large"><span>Large</span></label>
+      </div>
+    </fieldset>
+    <fieldset class="set-row">
+      <legend>Accent colour</legend>
+      <div class="swatches" role="radiogroup">
+        <label class="swatch teal"><input type="radio" name="accent" value="teal"><i></i><span>Teal</span></label>
+        <label class="swatch blue"><input type="radio" name="accent" value="blue"><i></i><span>Blue</span></label>
+        <label class="swatch olive"><input type="radio" name="accent" value="olive"><i></i><span>Olive</span></label>
+        <label class="swatch graphite"><input type="radio" name="accent" value="graphite"><i></i><span>Graphite</span></label>
+      </div>
+    </fieldset>
+    <p class="set-note">Kept on this device only.</p>
+    <h3 class="set-h">Keyboard shortcuts</h3>
+    <dl class="keys">
+      <div><dt><kbd>Ctrl</kbd><kbd>K</kbd></dt><dd>Find a chat or an action</dd></div>
+      <div><dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>O</kbd></dt><dd>New chat</dd></div>
+      <div><dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>S</kbd></dt><dd>Hide or show the chat list</dd></div>
+      <div><dt><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>L</kbd></dt><dd>Open or close the This chat panel</dd></div>
+      <div><dt><kbd>Ctrl</kbd><kbd>/</kbd></dt><dd>Focus the message box</dd></div>
+      <div><dt><kbd>Enter</kbd></dt><dd>Send</dd></div>
+      <div><dt><kbd>Shift</kbd><kbd>Enter</kbd></dt><dd>New line</dd></div>
+      <div><dt><kbd>Esc</kbd></dt><dd>Stop the reply, or close a window</dd></div>
+    </dl>
+  </div>
+</dialog>
+
+<!-- spec 022: one field for chats and actions (Ctrl+K) -->
+<dialog class="dialog cmd" id="cmdDialog" aria-label="Find a chat or an action">
+  <div class="cmd-field">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"/></svg>
+    <input id="cmdInput" type="text" dir="auto" placeholder="Find a chat or an action" autocomplete="off" spellcheck="false"
+           role="combobox" aria-expanded="true" aria-controls="cmdList" aria-autocomplete="list">
+    <kbd>Esc</kbd>
+  </div>
+  <div class="cmd-list" id="cmdList" role="listbox" aria-label="Results"></div>
+</dialog>
 
 <!-- spec 020: the sections on the left, the open one on the right; app.js draws both -->
 <dialog class="dialog" id="accessDialog" aria-labelledby="accessTitle">

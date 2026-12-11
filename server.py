@@ -85,6 +85,7 @@ STATIC = {
     "/access.css": ("access.css", "text/css; charset=utf-8"),
     "/budget.js": ("budget.js", "text/javascript; charset=utf-8"),  # how full a chat's memory is (spec 021)
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),  # spec 022: the owner's look, before the first paint
     "/icon.svg": ("icon.svg", "image/svg+xml"),
     # for "Add to Home Screen" on the phone
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
@@ -919,6 +920,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
                 out["stopped"] = True
             if isinstance(m.get("model"), str) and m["model"]:
                 out["model"] = m["model"][:200]  # which model wrote this reply
+            speed = m.get("speed")
+            if isinstance(speed, (int, float)) and not isinstance(speed, bool) and 0 < speed < 100_000:
+                out["speed"] = int(speed)  # spec 022: how fast it wrote, in tokens a second
             calls = _tool_calls(m.get("tool_calls"))
             if calls:
                 out["tool_calls"] = calls
@@ -943,6 +947,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
         "updated": _number(data.get("updated"), now),
         "messages": messages,
     }
+    if data.get("pinned") is True:
+        out["pinned"] = True  # spec 022: kept at the top of the chat list
     s = data.get("summary")
     if (isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip()
             and isinstance(s.get("upto"), int) and not isinstance(s["upto"], bool) and 0 < s["upto"] <= len(messages)):
@@ -973,7 +979,10 @@ class Store:
 
     @staticmethod
     def _meta(chat: dict) -> dict:
-        return {k: chat.get(k) for k in ("id", "title", "model", "updated")}
+        meta = {k: chat.get(k) for k in ("id", "title", "model", "updated")}
+        if chat.get("pinned"):
+            meta["pinned"] = True  # spec 022
+        return meta
 
     def _load(self) -> dict[str, dict]:
         if self.index is None:

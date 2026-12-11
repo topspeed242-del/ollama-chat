@@ -1,0 +1,828 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-11T06:51:15.881Z",
+  "title": "Design System: Ollama Chat",
+  "extensions": {
+    "colorMeta": {
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#f6f5f1",
+        "oklch": "oklch(97.0% 0.005 95.1)",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#272624",
+          "#464542",
+          "#676663",
+          "#8a8985",
+          "#aeaeab",
+          "#d1d1cf",
+          "#efeeed"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Shelf",
+        "canonical": "#eeece5",
+        "oklch": "oklch(94.3% 0.010 93.6)",
+        "tonalRamp": [
+          "#0c0b09",
+          "#282622",
+          "#47453f",
+          "#686660",
+          "#8b8983",
+          "#afaea9",
+          "#d2d1ce",
+          "#efeeed"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Sheet White",
+        "canonical": "#ffffff",
+        "oklch": "oklch(100.0% 0.000 89.9)",
+        "tonalRamp": [
+          "#0b0b0b",
+          "#262626",
+          "#454545",
+          "#666666",
+          "#898989",
+          "#aeaeae",
+          "#d1d1d1",
+          "#eeeeee"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Warm Ink",
+        "canonical": "#1d1c1a",
+        "oklch": "oklch(22.7% 0.004 84.6)",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#272625",
+          "#464543",
+          "#676663",
+          "#8a8986",
+          "#afaeac",
+          "#d1d1d0",
+          "#efeeee"
+        ]
+      },
+      "muted-ink": {
+        "role": "neutral",
+        "displayName": "Pencil",
+        "canonical": "#66635c",
+        "oklch": "oklch(50.0% 0.012 87.5)",
+        "tonalRamp": [
+          "#0c0b09",
+          "#282622",
+          "#48453e",
+          "#69665f",
+          "#8c8981",
+          "#b0aea8",
+          "#d2d1ce",
+          "#efeeec"
+        ]
+      },
+      "hairline": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#dedbd1",
+        "oklch": "oklch(89.1% 0.014 93.0)",
+        "tonalRamp": [
+          "#0c0b08",
+          "#282621",
+          "#47453d",
+          "#69665d",
+          "#8c8980",
+          "#b0aea7",
+          "#d2d1cd",
+          "#efeeec"
+        ]
+      },
+      "code-ground": {
+        "role": "neutral",
+        "displayName": "Code Ground",
+        "canonical": "#efede6",
+        "oklch": "oklch(94.6% 0.010 93.6)",
+        "tonalRamp": [
+          "#0c0b09",
+          "#282622",
+          "#47453f",
+          "#686660",
+          "#8b8983",
+          "#afaea9",
+          "#d2d1ce",
+          "#efeeed"
+        ]
+      },
+      "teal": {
+        "role": "primary",
+        "displayName": "Desk Teal",
+        "canonical": "#0d6b57",
+        "oklch": "oklch(47.2% 0.087 173.3)",
+        "tonalRamp": [
+          "#00100a",
+          "#003023",
+          "#005341",
+          "#1f7662",
+          "#499a84",
+          "#85bbaa",
+          "#bbd9cf",
+          "#e1f4ed"
+        ]
+      },
+      "teal-hover": {
+        "role": "primary",
+        "displayName": "Desk Teal, Pressed",
+        "canonical": "#0a5747",
+        "oklch": "oklch(40.9% 0.074 174.0)",
+        "tonalRamp": [
+          "#000f0a",
+          "#002f24",
+          "#005242",
+          "#307463",
+          "#559886",
+          "#8bb9ab",
+          "#bed8cf",
+          "#e3f3ed"
+        ]
+      },
+      "teal-tint": {
+        "role": "primary",
+        "displayName": "Sea Glass",
+        "canonical": "#dfeee8",
+        "oklch": "oklch(93.6% 0.018 170.1)",
+        "tonalRamp": [
+          "#080c0b",
+          "#202925",
+          "#3c4843",
+          "#5c6a64",
+          "#7f8d87",
+          "#a7b1ad",
+          "#cdd2d0",
+          "#ecefee"
+        ]
+      },
+      "ok": {
+        "role": "status",
+        "displayName": "Done Green",
+        "canonical": "#1f8a5b",
+        "oklch": "oklch(56.3% 0.119 158.9)",
+        "tonalRamp": [
+          "#001104",
+          "#003314",
+          "#00572c",
+          "#007a4c",
+          "#3a9f6e",
+          "#7ebf9a",
+          "#b8dbc6",
+          "#dff5e7"
+        ]
+      },
+      "amber": {
+        "role": "status",
+        "displayName": "Amber",
+        "canonical": "#a56a00",
+        "oklch": "oklch(57.4% 0.123 71.4)",
+        "tonalRamp": [
+          "#180600",
+          "#421a00",
+          "#6c3500",
+          "#915700",
+          "#b77b22",
+          "#d1a56f",
+          "#e6ccae",
+          "#fcecd9"
+        ]
+      },
+      "red": {
+        "role": "status",
+        "displayName": "Stop Red",
+        "canonical": "#b3261e",
+        "oklch": "oklch(50.1% 0.178 28.7)",
+        "tonalRamp": [
+          "#230000",
+          "#580000",
+          "#8c0000",
+          "#b62921",
+          "#e05446",
+          "#f48d7f",
+          "#fdc0b7",
+          "#ffe4de"
+        ]
+      },
+      "night": {
+        "role": "neutral",
+        "displayName": "Paper (dark)",
+        "canonical": "#171614",
+        "oklch": "oklch(20.1% 0.004 84.6)",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#272625",
+          "#464542",
+          "#676663",
+          "#8a8986",
+          "#afaeac",
+          "#d1d1d0",
+          "#efeeee"
+        ]
+      },
+      "night-panel": {
+        "role": "neutral",
+        "displayName": "Shelf (dark)",
+        "canonical": "#1c1b18",
+        "oklch": "oklch(22.2% 0.006 91.6)",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#272624",
+          "#464541",
+          "#676662",
+          "#8a8985",
+          "#afaeab",
+          "#d1d1cf",
+          "#efeeed"
+        ]
+      },
+      "night-surface": {
+        "role": "neutral",
+        "displayName": "Sheet (dark)",
+        "canonical": "#23221f",
+        "oklch": "oklch(25.2% 0.006 91.6)",
+        "tonalRamp": [
+          "#0b0b0a",
+          "#272624",
+          "#464542",
+          "#676662",
+          "#8a8985",
+          "#afaeab",
+          "#d1d1cf",
+          "#efeeed"
+        ]
+      },
+      "night-ink": {
+        "role": "neutral",
+        "displayName": "Warm Ink (dark)",
+        "canonical": "#ece9e2",
+        "oklch": "oklch(93.4% 0.010 87.5)",
+        "tonalRamp": [
+          "#0c0b09",
+          "#282622",
+          "#47453f",
+          "#686660",
+          "#8c8982",
+          "#b0aea9",
+          "#d2d1ce",
+          "#efeeed"
+        ]
+      },
+      "night-muted": {
+        "role": "neutral",
+        "displayName": "Pencil (dark)",
+        "canonical": "#a8a49b",
+        "oklch": "oklch(71.9% 0.014 86.8)",
+        "tonalRamp": [
+          "#0c0b08",
+          "#292621",
+          "#48453d",
+          "#69665d",
+          "#8d8980",
+          "#b0aea7",
+          "#d2d1cd",
+          "#efeeec"
+        ]
+      },
+      "night-line": {
+        "role": "neutral",
+        "displayName": "Hairline (dark)",
+        "canonical": "#37352f",
+        "oklch": "oklch(32.9% 0.011 91.7)",
+        "tonalRamp": [
+          "#0c0b09",
+          "#282622",
+          "#47453f",
+          "#68665f",
+          "#8b8982",
+          "#b0aea9",
+          "#d2d1ce",
+          "#efeeec"
+        ]
+      },
+      "night-code": {
+        "role": "neutral",
+        "displayName": "Code Ground (dark)",
+        "canonical": "#272521",
+        "oklch": "oklch(26.5% 0.008 84.6)",
+        "tonalRamp": [
+          "#0c0b0a",
+          "#282623",
+          "#474540",
+          "#686661",
+          "#8b8984",
+          "#afaeaa",
+          "#d2d1cf",
+          "#efeeed"
+        ]
+      },
+      "teal-night": {
+        "role": "primary",
+        "displayName": "Night Teal",
+        "canonical": "#58c4a8",
+        "oklch": "oklch(74.9% 0.108 173.7)",
+        "tonalRamp": [
+          "#001109",
+          "#003223",
+          "#005640",
+          "#007961",
+          "#2a9e84",
+          "#78beaa",
+          "#b5dbcf",
+          "#ddf5ed"
+        ]
+      },
+      "teal-night-hover": {
+        "role": "primary",
+        "displayName": "Night Teal, Pressed",
+        "canonical": "#74d2b9",
+        "oklch": "oklch(79.9% 0.097 174.5)",
+        "tonalRamp": [
+          "#00100a",
+          "#003124",
+          "#005541",
+          "#007862",
+          "#3b9c85",
+          "#7ebdab",
+          "#b8dacf",
+          "#dff4ed"
+        ]
+      },
+      "teal-night-on": {
+        "role": "primary",
+        "displayName": "Ink on Night Teal",
+        "canonical": "#0b1e19",
+        "oklch": "oklch(21.7% 0.027 174.5)",
+        "tonalRamp": [
+          "#060d0b",
+          "#1c2a26",
+          "#364a44",
+          "#566b65",
+          "#798f88",
+          "#a2b2ad",
+          "#cad3d0",
+          "#eaf0ee"
+        ]
+      },
+      "teal-night-tint": {
+        "role": "primary",
+        "displayName": "Sea Glass (dark)",
+        "canonical": "#213a33",
+        "oklch": "oklch(32.6% 0.034 174.4)",
+        "tonalRamp": [
+          "#050d0b",
+          "#182b25",
+          "#324b44",
+          "#526d65",
+          "#759088",
+          "#9fb3ad",
+          "#c8d4d0",
+          "#e9f0ee"
+        ]
+      },
+      "ok-night": {
+        "role": "status",
+        "displayName": "Done Green (dark)",
+        "canonical": "#5fca97",
+        "oklch": "oklch(76.2% 0.125 160.6)",
+        "tonalRamp": [
+          "#001104",
+          "#003315",
+          "#00582d",
+          "#007b4d",
+          "#2ea06f",
+          "#79c09b",
+          "#b5dcc6",
+          "#ddf5e8"
+        ]
+      },
+      "amber-night": {
+        "role": "status",
+        "displayName": "Amber (dark)",
+        "canonical": "#e0a53a",
+        "oklch": "oklch(76.0% 0.137 78.4)",
+        "tonalRamp": [
+          "#180600",
+          "#411b00",
+          "#6b3600",
+          "#905900",
+          "#b67d00",
+          "#d0a663",
+          "#e5cda9",
+          "#fbecd5"
+        ]
+      },
+      "red-night": {
+        "role": "status",
+        "displayName": "Stop Red (dark)",
+        "canonical": "#f08a80",
+        "oklch": "oklch(74.0% 0.126 26.5)",
+        "tonalRamp": [
+          "#1d0102",
+          "#4b0909",
+          "#7b1f1d",
+          "#a2443e",
+          "#ca685f",
+          "#e19890",
+          "#f1c5c0",
+          "#ffe7e3"
+        ]
+      },
+      "blue": {
+        "role": "alternate-accent",
+        "displayName": "Harbour Blue",
+        "canonical": "#2c5d8a",
+        "oklch": "oklch(46.6% 0.091 248.6)",
+        "tonalRamp": [
+          "#000c1b",
+          "#032847",
+          "#154873",
+          "#396a98",
+          "#5c8ebe",
+          "#8eb2d6",
+          "#bfd4e8",
+          "#e3f0fd"
+        ],
+        "lightSet": {
+          "hover": "#234b70",
+          "tint": "#e1eaf3"
+        },
+        "darkSet": {
+          "accent": "#8db8e2",
+          "hover": "#a8c9ea",
+          "on": "#0d1a26",
+          "tint": "#1f2d3b"
+        }
+      },
+      "olive": {
+        "role": "alternate-accent",
+        "displayName": "Olive Leaf",
+        "canonical": "#56661c",
+        "oklch": "oklch(48.1% 0.099 120.9)",
+        "tonalRamp": [
+          "#090d00",
+          "#212b00",
+          "#3e4c00",
+          "#5e6e26",
+          "#80924a",
+          "#a7b583",
+          "#cdd5b9",
+          "#ecf1df"
+        ],
+        "lightSet": {
+          "hover": "#455216",
+          "tint": "#e9ecd9"
+        },
+        "darkSet": {
+          "accent": "#b8c66e",
+          "hover": "#c9d58a",
+          "on": "#1a1e08",
+          "tint": "#2c3119"
+        }
+      },
+      "graphite": {
+        "role": "alternate-accent",
+        "displayName": "Graphite",
+        "canonical": "#44423c",
+        "oklch": "oklch(37.9% 0.010 91.6)",
+        "tonalRamp": [
+          "#0c0b09",
+          "#282622",
+          "#47453f",
+          "#686660",
+          "#8b8982",
+          "#afaea9",
+          "#d2d1ce",
+          "#efeeec"
+        ],
+        "lightSet": {
+          "hover": "#33312c",
+          "tint": "#e8e6df"
+        },
+        "darkSet": {
+          "accent": "#cfcabe",
+          "hover": "#e0dcd2",
+          "on": "#1b1a17",
+          "tint": "#33312c"
+        }
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "The start screen's greeting only."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Headings in answers; Settings and Access window titles; an Access section title."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "The chat's name, the app name, the panel title, a kind of access."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Messages and answers, held to 70ch; 1.85 line height for right-to-left text."
+      },
+      "body-sm": {
+        "displayName": "Body small",
+        "purpose": "Every control: buttons, rows, menus, the panel."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Sentence-case group and section labels, model and speed under answers, keyboard keys."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Code blocks and step output."
+      }
+    },
+    "textSizes": {
+      "small": {
+        "xs": "11px",
+        "sm": "13px",
+        "md": "15px",
+        "lg": "18px",
+        "xl": "25px"
+      },
+      "normal": {
+        "xs": "12px",
+        "sm": "14px",
+        "md": "16px",
+        "lg": "20px",
+        "xl": "28px"
+      },
+      "large": {
+        "xs": "13px",
+        "sm": "15.5px",
+        "md": "18px",
+        "lg": "22px",
+        "xl": "31px"
+      }
+    },
+    "shadows": [
+      {
+        "name": "rest",
+        "value": "0 1px 2px rgba(20,18,12,.06), 0 8px 24px rgba(20,18,12,.07)",
+        "dark": "0 1px 2px rgba(0,0,0,.3), 0 8px 24px rgba(0,0,0,.32)",
+        "purpose": "The message box and the step waiting for the owner."
+      },
+      {
+        "name": "pop",
+        "value": "0 2px 6px rgba(20,18,12,.08), 0 16px 40px rgba(20,18,12,.12)",
+        "dark": "0 2px 6px rgba(0,0,0,.35), 0 16px 40px rgba(0,0,0,.45)",
+        "purpose": "Menus, toast, snack bar, dialogs, the phone drawer and the overlaid panel."
+      },
+      {
+        "name": "lift",
+        "value": "0 1px 2px rgba(20,18,12,.1)",
+        "purpose": "The chosen segment of a segmented control (Access Quick set uses .16; starters .04)."
+      }
+    ],
+    "tones": [
+      {
+        "name": "hover",
+        "value": "color-mix(in srgb, var(--text) 5%, transparent)",
+        "dark": "6%",
+        "purpose": "Hover ground and quiet fills: search field, panel cards, rail buttons."
+      },
+      {
+        "name": "press",
+        "value": "color-mix(in srgb, var(--text) 9%, transparent)",
+        "dark": "11%",
+        "purpose": "Pressed ground, icon-button hover, off pills."
+      },
+      {
+        "name": "rail",
+        "value": "color-mix(in srgb, var(--accent) 4%, var(--panel))",
+        "dark": "11%",
+        "purpose": "The chat list rail."
+      }
+    ],
+    "motion": [
+      {
+        "name": "tone",
+        "value": "120-160ms ease-out",
+        "purpose": "Background, colour and border changes."
+      },
+      {
+        "name": "pop-in",
+        "value": ".16s cubic-bezier(.2,.9,.3,1)",
+        "purpose": "Menus and the command box; the Access window .18s; the phone drawer .2s."
+      },
+      {
+        "name": "reduced",
+        "value": "none",
+        "purpose": "Every animation and transition is removed under prefers-reduced-motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "phone",
+        "value": "640px"
+      },
+      {
+        "name": "drawer",
+        "value": "820px"
+      },
+      {
+        "name": "access-narrow",
+        "value": "860px"
+      },
+      {
+        "name": "hint",
+        "value": "1100px"
+      },
+      {
+        "name": "panel-overlay",
+        "value": "1180px"
+      }
+    ],
+    "layout": {
+      "rail": "272px",
+      "conversation": "780px",
+      "panel": "320px",
+      "accessWindow": "980 x 800px, rail 240px"
+    },
+    "icon": {
+      "file": "web/icon.svg",
+      "description": "Flat #0d6b57 rounded square (rx 14 of 64), white speech bubble with three teal dots, drawn on a 4-unit grid so it stays sharp at 16-48px.",
+      "rasters": [
+        "web/icon-192.png",
+        "web/icon-512.png",
+        "web/apple-touch-icon.png (full square; the iPhone rounds it)",
+        "web/ollama-chat.ico (16-256, each size rendered on its own)"
+      ],
+      "provenance": "All rasters rendered from web/icon.svg by headless Chrome (build_icons.js, 11 Dec 2026). The owner picked option B on 11 Dec 2026."
+    },
+    "ownerRules": [
+      "Keep the places of things (chat list left, model top, message box bottom) and beige and teal.",
+      "Nothing colourful or playful.",
+      "Arabic reads right to left.",
+      "It is used on the iPhone.",
+      "Ask the owner before changing colours or the phone layout."
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The main action in a window or row.",
+      "html": "<button class=\"ds-btn-primary\">Save</button>",
+      "css": ".ds-btn-primary{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;padding:8px 16px;border:1px solid var(--accent,#0d6b57);border-radius:8px;background:var(--accent,#0d6b57);color:var(--on-accent,#fff);font-size:14px;font-weight:600;transition:background-color .12s ease-out,border-color .12s ease-out}.ds-btn-primary:hover{background:var(--accent-hover,#0a5747);border-color:var(--accent-hover,#0a5747)}.ds-btn-primary:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}.ds-btn-primary:disabled{border-color:transparent;background:rgba(29,28,26,.09);color:#66635c}"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Any other action beside a primary.",
+      "html": "<button class=\"ds-btn\">Cancel</button>",
+      "css": ".ds-btn{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;padding:8px 16px;border:1px solid var(--line,#dedbd1);border-radius:8px;background:var(--surface,#fff);color:var(--text,#1d1c1a);font-size:14px;font-weight:600;transition:background-color .12s ease-out}.ds-btn:hover{background:color-mix(in srgb,var(--text,#1d1c1a) 5%,var(--surface,#fff))}.ds-btn:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}"
+    },
+    {
+      "name": "New chat",
+      "kind": "button",
+      "refersTo": "button-new-chat",
+      "description": "Present, not the loudest thing on the page.",
+      "html": "<button class=\"ds-btn-new\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M12 5v14M5 12h14\"/></svg>New chat</button>",
+      "css": ".ds-btn-new{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;gap:8px;width:240px;padding:8px 16px;border:0;border-radius:8px;background:var(--tint,#dfeee8);color:var(--accent,#0d6b57);font-size:14px;font-weight:600;transition:background-color .12s ease-out}.ds-btn-new:hover{background:color-mix(in srgb,var(--text,#1d1c1a) 6%,var(--tint,#dfeee8))}.ds-btn-new:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}"
+    },
+    {
+      "name": "Search chats",
+      "kind": "input",
+      "refersTo": "search-field",
+      "description": "Veil-toned field with the Ctrl K key until you type.",
+      "html": "<label class=\"ds-find\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"m20 20-3.5-3.5\"/></svg><input placeholder=\"Search chats\"><kbd class=\"ds-kbd\">Ctrl K</kbd></label>",
+      "css": ".ds-find{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;display:flex;align-items:center;gap:8px;width:250px;height:36px;padding:0 10px;border-radius:8px;background:rgba(29,28,26,.05);color:#66635c;transition:background-color .12s ease-out}.ds-find:focus-within{background:var(--surface,#fff);box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--accent,#0d6b57) 55%,transparent)}.ds-find input{flex:1;min-width:0;border:0;outline:0;background:none;font:inherit;font-size:14px;color:var(--text,#1d1c1a);caret-color:var(--accent,#0d6b57)}.ds-find input::placeholder{color:color-mix(in srgb,#66635c 82%,#1d1c1a)}.ds-find:focus-within .ds-kbd{display:none}.ds-kbd{padding:1px 6px;border-radius:6px;background:rgba(29,28,26,.09);font-size:12px;font-weight:600;color:#66635c}"
+    },
+    {
+      "name": "Chat list",
+      "kind": "nav",
+      "refersTo": "chat-row-active",
+      "description": "Group label, rows with veil hover and Sea Glass for the open chat, on the accent-washed rail.",
+      "html": "<nav class=\"ds-list\"><div class=\"ds-group\">Today</div><button class=\"ds-row ds-active\">What is left to do in Projects?</button><button class=\"ds-row\">Translate the contract summary</button></nav>",
+      "css": ".ds-list{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;width:256px;padding:8px;background:color-mix(in srgb,var(--accent,#0d6b57) 4%,var(--panel,#eeece5))}.ds-group{padding:16px 10px 4px;font-size:12px;font-weight:600;letter-spacing:.02em;color:#66635c}.ds-row{padding:8px 10px;border:0;border-radius:8px;background:none;text-align:start;font:inherit;font-size:14px;color:var(--text,#1d1c1a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background-color .12s ease-out}.ds-row:hover{background:rgba(29,28,26,.05)}.ds-row:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}.ds-active,.ds-active:hover{background:var(--tint,#dfeee8);font-weight:600}"
+    },
+    {
+      "name": "Message box",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "The one bordered, shadowed surface on the page; the border turns teal-mixed while typing.",
+      "html": "<div class=\"ds-composer\"><textarea rows=\"2\" placeholder=\"Write a message\"></textarea><div class=\"ds-crow\"><span class=\"ds-hint\">Shift+Enter for a new line</span><button class=\"ds-send\" aria-label=\"Send\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 19V5M5 12l7-7 7 7\"/></svg></button></div></div>",
+      "css": ".ds-composer{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;width:520px;padding:10px 10px 8px 14px;border:1px solid var(--line,#dedbd1);border-radius:22px;background:var(--surface,#fff);box-shadow:0 1px 2px rgba(20,18,12,.06),0 8px 24px rgba(20,18,12,.07);transition:border-color .15s ease-out}.ds-composer:focus-within{border-color:color-mix(in srgb,var(--accent,#0d6b57) 50%,var(--line,#dedbd1))}.ds-composer textarea{display:block;width:100%;border:0;outline:0;resize:none;background:transparent;font:inherit;font-size:16px;line-height:1.5;caret-color:var(--accent,#0d6b57)}.ds-composer textarea::placeholder{color:#66635c}.ds-crow{display:flex;align-items:center;gap:6px;margin-top:4px}.ds-hint{flex:1;text-align:end;font-size:12px;color:#66635c}.ds-send{display:inline-grid;place-items:center;width:38px;height:38px;padding:0;border:0;border-radius:50%;background:var(--accent,#0d6b57);color:var(--on-accent,#fff);transition:background-color .12s ease-out}.ds-send:hover{background:var(--accent-hover,#0a5747)}.ds-send:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}"
+    },
+    {
+      "name": "User bubble",
+      "kind": "card",
+      "refersTo": "user-bubble",
+      "description": "A sent message: Sea Glass, 22px corners, the end-bottom corner tucked to 6px.",
+      "html": "<div class=\"ds-bubble\">Read the notes in my Projects folder and tell me what is left to do.</div>",
+      "css": ".ds-bubble{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;max-width:420px;padding:10px 16px;border-radius:22px;border-end-end-radius:6px;background:var(--tint,#dfeee8);color:var(--text,#1d1c1a);font-size:16px;line-height:1.6}"
+    },
+    {
+      "name": "Segmented control",
+      "kind": "chip",
+      "refersTo": "",
+      "description": "Settings choices: veil track; the chosen segment lifts to Sheet White.",
+      "html": "<div class=\"ds-seg\"><button aria-pressed=\"false\">Like Windows</button><button aria-pressed=\"true\">Light</button><button aria-pressed=\"false\">Dark</button></div>",
+      "css": ".ds-seg{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;display:inline-grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:2px;padding:3px;border-radius:8px;background:rgba(29,28,26,.05)}.ds-seg button{padding:7px 12px;border:0;border-radius:6px;background:none;font:inherit;font-size:14px;color:#66635c;transition:background-color .12s ease-out,color .12s ease-out}.ds-seg button:hover{color:var(--text,#1d1c1a)}.ds-seg button:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}.ds-seg button[aria-pressed=true]{background:var(--surface,#fff);color:var(--text,#1d1c1a);font-weight:600;box-shadow:0 1px 2px rgba(20,18,12,.1)}"
+    },
+    {
+      "name": "Access tile with pill and switch",
+      "kind": "chip",
+      "refersTo": "access-tile",
+      "description": "A kind of access: Paper tile, round state pill (off veil, on Sea Glass, care amber tint), teal switch.",
+      "html": "<div class=\"ds-tile\"><span class=\"ds-words\"><b>Read files</b><small>2 folders</small></span><span class=\"ds-pill ds-on\">On</span><input type=\"checkbox\" class=\"ds-switch\" checked aria-label=\"Read files\"></div>",
+      "css": ".ds-tile{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;display:flex;align-items:center;gap:12px;width:300px;min-height:56px;padding:8px 14px;border-radius:14px;background:var(--bg,#f6f5f1);transition:background-color .14s ease-out}.ds-tile:hover{background:color-mix(in srgb,var(--text,#1d1c1a) 4%,var(--bg,#f6f5f1))}.ds-words{display:flex;flex:1;flex-direction:column}.ds-words b{font-size:14px;font-weight:600}.ds-words small{font-size:12px;color:#66635c}.ds-pill{padding:2px 9px;border-radius:999px;background:rgba(29,28,26,.09);font-size:12px;font-weight:600;line-height:1.5}.ds-on{background:var(--tint,#dfeee8);color:var(--accent,#0d6b57)}.ds-switch{appearance:none;position:relative;width:42px;height:24px;margin:0;border:1px solid var(--line,#dedbd1);border-radius:12px;background:rgba(29,28,26,.16);cursor:pointer;transition:background .15s ease}.ds-switch::after{content:\"\";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.35);transition:transform .15s ease}.ds-switch:checked{border-color:var(--accent,#0d6b57);background:var(--accent,#0d6b57)}.ds-switch:checked::after{transform:translateX(18px)}.ds-switch:focus-visible{outline:2px solid var(--accent,#0d6b57);outline-offset:2px}"
+    },
+    {
+      "name": "Working now",
+      "kind": "custom",
+      "refersTo": "",
+      "description": "The This chat panel's step list: a teal check when done, the step waiting for the owner in an amber tint.",
+      "html": "<ul class=\"ds-steps\"><li><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12l5 5 9-10\"/></svg><span>Looked in Projects</span></li><li class=\"ds-wait\"><i class=\"ds-ring\"></i><span>Save notes.md</span><em>Waiting for you</em></li></ul>",
+      "css": ".ds-steps{font-family:\"Segoe UI Variable Text\",\"Segoe UI\",system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;gap:2px;width:300px;margin:0;padding:12px;list-style:none;background:var(--panel,#eeece5);font-size:14px;color:var(--text,#1d1c1a)}.ds-steps li{display:flex;align-items:center;gap:10px;min-height:32px;padding:3px 8px;border-radius:8px}.ds-steps span{flex:1}.ds-steps svg{flex:none;color:var(--accent,#0d6b57)}.ds-wait{background:color-mix(in srgb,#a56a00 12%,transparent)}.ds-wait em{font-style:normal;font-size:12px;font-weight:600;color:color-mix(in srgb,#a56a00 78%,#1d1c1a)}.ds-ring{flex:none;width:14px;height:14px;border-radius:50%;box-shadow:inset 0 0 0 2px #a56a00}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Desk",
+    "overview": "Ollama Chat is a private room for talking to the models on one PC. The page is warm paper (beige), the ink is near-black with a warm cast, and a single deep teal marks only what is chosen, live, or the next step. Everything else is carried by tone: a hover is a 5% veil of ink, a pressed control 9%, the chat list a rail washed with a little of the accent. Lines are rare and thin; they appear between rows of figures, never around boxes.\n\nThe layout is fixed in the owner's mind and stays put: the chat list on the left, the model at the top, the message box at the bottom, and, on a wide window, a quiet \"This chat\" panel on the right that shows what the assistant is doing and has used. The conversation sits in a 780px column in the middle. The same app runs on an iPhone, where the list becomes a drawer and the panel lays over the chat.\n\nIt is calm and modern, never colourful or playful. It reads the same in English and in Arabic (right to left), in light and in dark (which follow Windows unless the owner picks one), and at three text sizes. Fonts are the device's own; nothing is downloaded.",
+    "keyCharacteristics": [
+      "Warm paper neutrals with one accent (teal by default; blue, olive or graphite by the owner's choice in Settings).",
+      "Tone instead of lines: veils of ink for hover and press, tinted grounds for the chosen item.",
+      "Three corner sizes (8, 14, 22px) plus 6px for small inline pieces and full rounds for pills.",
+      "Shadows only on things that float over the page (menus, dialogs, the toast, the message box, the phone drawer).",
+      "Logical (start/end) layout throughout, so right-to-left mirrors without extra rules.",
+      "Motion is a 120-160ms tone change or one soft pop-in; nothing moves under reduced motion."
+    ],
+    "rules": [
+      {
+        "name": "The One Accent Rule",
+        "body": "Exactly one accent is live at a time, and it marks only what is chosen, live, or the next step. If teal appears on something that is none of those, it is wrong.",
+        "section": "colors"
+      },
+      {
+        "name": "The Owner's Colours Rule",
+        "body": "Beige and teal are the owner's colours, in light and dark. Ask the owner before changing any colour value or adding a colour.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tint Not Fill Rule",
+        "body": "Status colours appear as text or as a 9-15% tint behind text. Large solid fields of amber, red or green do not occur.",
+        "section": "colors"
+      },
+      {
+        "name": "The One Scale Rule",
+        "body": "Every size comes from the five steps (`--fs-xs` to `--fs-xl`) so the owner's text size moves everything. A fixed pixel size is only allowed for code (13px) and for 16px fields on the phone (smaller makes the iPhone zoom).",
+        "section": "typography"
+      },
+      {
+        "name": "The Sentence Case Rule",
+        "body": "Labels are short, sentence-case words in Pencil. No uppercase tracking, no labels stacked above headlines.",
+        "section": "typography"
+      },
+      {
+        "name": "The Places Rule",
+        "body": "The chat list is on the left (start), the model at the top, the message box at the bottom. These places do not move. Ask the owner before changing the phone layout.",
+        "section": "layout"
+      },
+      {
+        "name": "The Logical Sides Rule",
+        "body": "Use start and end (inline and block), never left and right, so Arabic mirrors the whole window.",
+        "section": "layout"
+      },
+      {
+        "name": "The Float-Only Rule",
+        "body": "A shadow means the thing sits above the page. Cards, rows and tiles on the page use a tone, not a shadow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** keep the places: chat list on the left (start), model at the top, message box at the bottom.",
+      "**Do** keep beige and teal in light and dark, and ask the owner before changing any colour or the phone layout.",
+      "**Do** use the accent only for what is chosen, live or the next step (The One Accent Rule).",
+      "**Do** show hover and press as ink veils (5% and 9% in light, 6% and 11% in dark) and the chosen item as Sea Glass.",
+      "**Do** take every size from the five-step scale so Small, Normal and Large text move together.",
+      "**Do** write layout with start/end so Arabic mirrors, and give Arabic text 1.85 line height.",
+      "**Do** give every touch target 40px or more on the phone, and 16px text in phone fields.",
+      "**Do** keep motion to 120-160ms tone changes and one soft pop-in for menus, and remove it under reduced motion."
+    ],
+    "donts": [
+      "**Don't** make it colourful or playful: no second accent beside the chosen one, no gradients for decoration, no bright fills.",
+      "**Don't** put borders or shadows around cards and rows on the page; use tone (The Float-Only Rule).",
+      "**Don't** use large solid fields of amber, red or green; status is text or a light tint.",
+      "**Don't** download fonts, pictures or scripts; the type is the device's own.",
+      "**Don't** use uppercase labels, eyebrow labels above headings, or emoji.",
+      "**Don't** move the chat list, the model or the message box to new places, or redesign the phone layout, without asking the owner."
+    ]
+  }
+}

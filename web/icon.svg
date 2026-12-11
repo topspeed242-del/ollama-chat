@@ -1,14 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#08342c"/>
-      <stop offset=".55" stop-color="#0e8468"/>
-      <stop offset="1" stop-color="#26d0a3"/>
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="15" fill="url(#g)"/>
-  <rect x="11" y="14" width="42" height="30" rx="12" fill="#fff"/>
-  <path d="M19 40L31 43L17.5 53z" fill="#fff"/>
-  <path d="M28.5 19Q29.87 28.13 39 29.5Q29.87 30.87 28.5 40Q27.13 30.87 18 29.5Q27.13 28.13 28.5 19z" fill="#0a5444"/>
-  <path d="M43 18Q43.59 21.91 47.5 22.5Q43.59 23.09 43 27Q42.41 23.09 38.5 22.5Q42.41 21.91 43 18z" fill="#0a5444"/>
+  <!-- Ollama Chat: a speech bubble in the app's teal, on a 4-unit grid so it stays sharp at 16, 24, 32 and 48 px -->
+  <rect width="64" height="64" rx="14" fill="#0d6b57"/>
+  <rect x="12" y="14" width="40" height="28" rx="10" fill="#fff"/><path d="M20 38H32L18 52Z" fill="#fff"/><circle cx="22" cy="28" r="4" fill="#0d6b57"/><circle cx="32" cy="28" r="4" fill="#0d6b57"/><circle cx="42" cy="28" r="4" fill="#0d6b57"/>
 </svg>

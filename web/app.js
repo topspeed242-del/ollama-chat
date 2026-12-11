@@ -31,6 +31,16 @@
     plus: "M12 5v14M5 12h14",
     check: "M5 12.5l4.5 4.5L19 7.5",
     steps: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
+    // spec 022
+    pin: "M9 4h6l-1 6 3 3v2H7v-2l3-3zM12 15v5",
+    pencil: "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4",
+    download: "M12 4v11M7 11l5 5 5-5M5 20h14",
+    panel: "M4 5h16v14H4zM9.5 5v14",
+    panelR: "M4 5h16v14H4zM14.5 5v14",
+    sliders: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
+    chat: "M5 5h14v10H10l-5 4z",
+    speak: "M5 9h3l5-4v14l-5-4H5zM16.5 8.5a5 5 0 0 1 0 7",
+    spark: "M12 4c.6 4.6 3.4 7.4 8 8-4.6.6-7.4 3.4-8 8-.6-4.6-3.4-7.4-8-8 4.6-.6 7.4-3.4 8-8z",
   };
   const TOOL_ICON = {
     list_folder: "folder", find_files: "search", read_file: "file", web_search: "globe",
@@ -506,11 +516,13 @@
     if (!on) state.phase = "";
     updateSend();
     renderStatus();
+    renderPanel();
   }
 
   function setPhase(phase) {
     state.phase = phase;
     renderStatus();
+    renderPanel();  // spec 022: Working now
   }
 
   const openSide = () => { els.app.classList.add("side-open"); els.scrim.hidden = false; };
@@ -538,7 +550,13 @@
 
   function renderStatus() {
     let cls = "", text = "Checking", tip = "";
-    const model = currentModel();
+    let model = currentModel();
+    // Auto: when the Everyday model is not loaded but another of the app's models is (Auto woke or used it), the
+    // status speaks about that one, so it does not say "Resting" while a model is ready (11 Dec 2026).
+    if (isAuto() && !(model in state.loaded)) {
+      const up = Object.keys(state.loaded).find((m) => { const i = modelInfo(m); return i && i.role && !i.cloud; });
+      if (up) model = up;
+    }
     if (state.busy && state.phase === "waiting") {
       cls = "warn"; text = "Waiting for your answer";
     } else if (state.busy) {
@@ -580,6 +598,7 @@
         + "The rest runs on the processor, which is slower. Closing a game or a video frees the card.";
     } else if (state.engine === "up" && model in state.loaded) {
       cls = "ok"; text = "Ready";
+      if (isAuto()) tip = "Auto: the " + modelLabel(model) + " model is loaded. Auto picks the model for each message.";
     } else if (state.engine === "up") {
       text = "Resting";
       tip = "The model is put away after 5 minutes without use. It wakes up as soon as you start to write.";
@@ -987,6 +1006,8 @@
 
   function renderChatFolders() {
     const dirs = chatDirs();
+    renderPanel();     // spec 022: the panel's Folder part
+    refreshWelcome();  // and the start screen's recent folders
     const remote = !!state.settings.remote;
     els.folderBtn.hidden = remote;
     els.chatFolders.replaceChildren();
@@ -2357,30 +2378,37 @@
       els.list.append(el("p", "empty-list", "Your chats are saved here."));
       return;
     }
+    // spec 022: the search field keeps the chats whose name has the words; pinned chats come first
+    const q = listFilter.trim().toLowerCase();
+    const shown = q ? state.chats.filter((c) => String(c.title || "").toLowerCase().includes(q)) : state.chats;
+    if (!shown.length) {
+      els.list.append(el("p", "list-empty", "No chat has that in its name."));
+      return;
+    }
+    const label = (text, iconName) => {
+      const g = el("div", "group-label");
+      if (iconName) g.append(icon(iconName, 12));
+      g.append(el("span", null, text));
+      return g;
+    };
+    const pinned = shown.filter((c) => c.pinned);
+    if (pinned.length) {
+      els.list.append(label("Pinned", "pin"));
+      for (const c of pinned) els.list.append(chatRow(c));
+    }
     let group = "";
-    for (const c of state.chats) {
+    for (const c of shown) {
+      if (c.pinned) continue;
       const g = dayGroup(c.updated);
-      if (g !== group) { group = g; els.list.append(el("div", "group-label", g)); }
-      const row = el("div", "chat-item" + (state.chat && state.chat.id === c.id ? " active" : ""));
-      const open = el("button", "chat-open", c.title);
-      open.type = "button";
-      open.dir = "auto";
-      open.title = c.title;
-      open.addEventListener("click", () => openChat(c.id));
-      const del = el("button", "icon-btn chat-del");
-      del.type = "button";
-      del.title = "Delete this chat";
-      del.setAttribute("aria-label", "Delete chat: " + c.title);
-      del.append(icon("trash", 16));
-      del.addEventListener("click", () => deleteChat(c));
-      row.append(open, del);
-      els.list.append(row);
+      if (g !== group) { group = g; els.list.append(label(g)); }
+      els.list.append(chatRow(c));
     }
   }
 
   async function loadChats() {
     try { state.chats = (await api("/api/chats")).chats || []; } catch { state.chats = []; }
     renderChatList();
+    refreshWelcome();  // spec 022: recent chats on the start screen
   }
 
   async function saveChat(chat) {
@@ -2391,8 +2419,633 @@
       return;
     }
     const meta = { id: chat.id, title: chat.title, model: chat.model, updated: chat.updated };
+    if (chat.pinned) meta.pinned = true;  // spec 022
     state.chats = [meta, ...state.chats.filter((c) => c.id !== chat.id)].sort((a, b) => (b.updated || 0) - (a.updated || 0));
     renderChatList();
+  }
+
+  // ------------------------------------------------------------ spec 022: find, organise and act
+  // The whole app, redone (11 Dec 2026, the owner's choice "This chat, in view"): search, pin and rename in the
+  // list; rename, pin, save and the This chat panel in the top bar; Settings; the command box (Ctrl+K).
+  const ui = {
+    search: $("chatSearch"), hideSide: $("hideSideBtn"), showSide: $("showSideBtn"), settingsBtn: $("settingsBtn"),
+    titleEdit: $("titleEdit"), renameBtn: $("renameBtn"), pinBtn: $("pinBtn"), exportBtn: $("exportBtn"),
+    panelBtn: $("panelBtn"), cmdBtn: $("cmdBtn"), panel: $("chatPanel"), panelBody: $("chatPanelBody"),
+    panelClose: $("panelClose"), settings: $("settingsDialog"), settingsClose: $("settingsClose"),
+    cmd: $("cmdDialog"), cmdInput: $("cmdInput"), cmdList: $("cmdList"),
+  };
+  const docRoot = document.documentElement;
+  const isNarrow = () => window.matchMedia("(max-width: 820px)").matches;
+  const panelBeside = () => window.matchMedia("(min-width: 1181px)").matches;  // a column, not over the chat
+  const hasChat = () => !!(state.chat && state.chat.messages.length);
+  const whenShort = (ts) => {
+    const d = new Date(ts || 0);
+    return dayGroup(ts) === "Today" ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : d.toLocaleDateString([], { day: "numeric", month: "short" });
+  };
+
+  // ---- the chat list: search by name, Pinned first, then by day; pin, rename and delete on each row
+  let listFilter = "", renaming = "", renameDraft = "";
+
+  function chatRow(c) {
+    const open = !!state.chat && state.chat.id === c.id;
+    const row = el("div", "chat-item" + (open ? " active" : ""));
+    row.dataset.id = c.id;
+    if (renaming === c.id) {
+      const input = el("input", "chat-rename");
+      input.type = "text";
+      input.dir = "auto";
+      input.maxLength = 200;
+      input.value = renameDraft;
+      input.setAttribute("aria-label", "New name for this chat");
+      let done = false;
+      const finish = (save) => {
+        if (done) return;
+        done = true;
+        const name = input.value.replace(/\s+/g, " ").trim().slice(0, 200);
+        renaming = "";
+        if (save && name && name !== c.title) updateChat(c.id, { title: name }); else renderChatList();
+        requestAnimationFrame(() => { const b = els.list.querySelector('[data-id="' + c.id + '"] .chat-open'); if (b) b.focus(); });
+      };
+      input.addEventListener("input", () => { renameDraft = input.value; });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); finish(true); }
+        else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
+      });
+      input.addEventListener("blur", () => finish(true));
+      row.append(input);
+      return row;
+    }
+    const btn = el("button", "chat-open");
+    btn.type = "button";
+    btn.title = c.title;
+    if (open) btn.setAttribute("aria-current", "page");
+    const name = el("span", "chat-name", c.title);
+    name.dir = "auto";
+    btn.append(name);
+    btn.addEventListener("click", () => openChat(c.id));
+    const acts = el("div", "chat-acts");
+    const act = (iconName, label, run) => {
+      const b = el("button", "icon-btn");
+      b.type = "button";
+      b.title = label;
+      b.setAttribute("aria-label", label + ": " + c.title);
+      b.append(icon(iconName, 15));
+      b.addEventListener("click", run);
+      return b;
+    };
+    acts.append(act("pin", c.pinned ? "Unpin" : "Pin", () => togglePin(c.id)),
+      act("pencil", "Rename", () => startListRename(c)), act("trash", "Delete", () => deleteChat(c)));
+    row.append(btn, acts);
+    return row;
+  }
+
+  function startListRename(c) {
+    renaming = c.id;
+    renameDraft = c.title || "";
+    renderChatList();
+    const input = els.list.querySelector(".chat-rename");
+    if (input) { input.focus(); input.select(); }
+  }
+
+  // Rename or pin a chat. One that is not open is read from the server first: a chat is saved whole.
+  // `updated` stays as it was, so the chat keeps its place in the list.
+  async function updateChat(id, change) {
+    let chat = state.chat && state.chat.id === id ? state.chat : null;
+    if (!chat) {
+      try { chat = await api("/api/chats/" + id); } catch { toast("That chat could not be changed."); renderChatList(); return; }
+    }
+    Object.assign(chat, change);
+    if (!chat.pinned) delete chat.pinned;
+    await saveChat(chat);
+    if (state.chat === chat) { els.title.textContent = chat.title || "New chat"; renderTop(); renderPanel(); }
+  }
+
+  function togglePin(id) {
+    const now = state.chat && state.chat.id === id ? state.chat : state.chats.find((c) => c.id === id);
+    if (now) updateChat(id, { pinned: !now.pinned });
+  }
+
+  // ---- the top bar: the chat's name (renamed in place), Pin, Save as a file
+  function renderTop() {
+    const has = hasChat(), pinned = has && !!state.chat.pinned;
+    ui.renameBtn.hidden = !has || !ui.titleEdit.hidden;
+    ui.pinBtn.hidden = !has;
+    ui.exportBtn.hidden = !has;
+    const word = pinned ? "Unpin this chat" : "Pin this chat";
+    ui.pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+    ui.pinBtn.setAttribute("aria-label", word);
+    ui.pinBtn.title = word;
+    if (!has) endRename(false);
+  }
+
+  function startRename() {
+    if (!hasChat()) return;
+    if (!panelBeside() && !ui.panel.hidden) setPanel(false);
+    ui.titleEdit.value = state.chat.title || "";
+    els.title.hidden = true;
+    ui.renameBtn.hidden = true;
+    ui.titleEdit.hidden = false;
+    ui.titleEdit.focus();
+    ui.titleEdit.select();
+  }
+
+  function endRename(save) {
+    if (ui.titleEdit.hidden) return;
+    const name = ui.titleEdit.value.replace(/\s+/g, " ").trim().slice(0, 200);
+    ui.titleEdit.hidden = true;
+    els.title.hidden = false;
+    ui.renameBtn.hidden = !hasChat();
+    if (save && name && state.chat && name !== state.chat.title) {
+      els.title.textContent = name;
+      updateChat(state.chat.id, { title: name });
+    }
+  }
+
+  // Save as a file: the chat as Markdown, made in this page. Nothing leaves the PC.
+  function exportChat() {
+    const chat = state.chat;
+    if (!chat || !chat.messages.length) return;
+    const lines = ["# " + (chat.title || "Chat"), "", "Saved from Ollama Chat, " + new Date().toLocaleString() + "."];
+    for (const m of chat.messages) {
+      if (m.role === "user") {
+        lines.push("", "## You" + (m.at ? " (" + new Date(m.at).toLocaleString() + ")" : ""), "");
+        for (const f of m.files || []) lines.push("[Attached: " + f.name + "]", "");
+        if (m.images && m.images.length) lines.push("[" + m.images.length + (m.images.length === 1 ? " picture]" : " pictures]"), "");
+        lines.push(m.content);
+      } else if (m.role === "tool") {
+        lines.push("", "- Step: " + (m.label || describeCall({ name: m.tool_name, arguments: {} })));
+      } else if (m.content) {
+        lines.push("", "## " + (m.model ? modelLabel(m.model) : "Assistant"), "", m.content);
+      }
+    }
+    const name = (String(chat.title || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Chat") + ".md";
+    const link = el("a");
+    link.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/markdown;charset=utf-8" }));
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    toast("Saved as " + name + ", in your Downloads folder.");
+  }
+
+  // ---- a sent message: Edit (send it again) and Copy; an answer: read aloud, model and speed
+  function userTools(m, art) {
+    const bar = el("div", "user-tools");
+    const edit = toolButton("pencil", "Edit");
+    edit.addEventListener("click", () => editMessage(m, art));
+    const copy = toolButton("copy", "Copy");
+    copy.addEventListener("click", () => copyText(m.content, copy));
+    bar.append(edit, copy);
+    return bar;
+  }
+
+  function editMessage(m, art) {
+    const chat = state.chat;
+    if (state.busy) { toast("Wait until the answer is finished, or press Stop first."); return; }
+    const at = chat ? chat.messages.indexOf(m) : -1;
+    if (at < 0) return;
+    const box = el("div", "edit-box");
+    const ta = el("textarea");
+    ta.value = m.content;
+    ta.dir = "auto";
+    ta.setAttribute("aria-label", "Your message, to change");
+    const cancel = el("button", "btn", "Cancel");
+    cancel.type = "button";
+    const go = el("button", "btn primary", "Send again");
+    go.type = "button";
+    const acts = el("div", "edit-acts");
+    acts.append(cancel, go);
+    box.append(ta);
+    if (at < chat.messages.length - 1) box.append(el("p", "edit-note", "The answer after it is replaced by a new one."));
+    box.append(acts);
+    const back = () => renderThread({ keepScroll: true });
+    const resend = () => {
+      const text = ta.value.trim();
+      if (!text || state.busy) return;
+      if (state.chat !== chat || chat.messages[at] !== m) { back(); return; }
+      chat.messages.splice(at);
+      if (chat.summary && chat.summary.upto > at) delete chat.summary;
+      chat.messages.push(Object.assign({}, m, { content: text, at: Date.now() }));
+      // the engine's last count covered messages that are gone now: worked out again from the text
+      chat.used = Budget.rough(chat, fixedCost(chat));
+      chat.counted = chat.messages.length;
+      workedOut.add(chat);
+      chat.updated = Date.now();
+      hideNotice();
+      saveChat(chat);
+      startReply(chat);
+    };
+    cancel.addEventListener("click", back);
+    go.addEventListener("click", resend);
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); resend(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); back(); }
+    });
+    art.replaceChildren(box);
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
+  // One answer read aloud, also when "Read replies aloud" is off.
+  function readAloud(text) {
+    if (!voice.speak) return;
+    speaker.stop();
+    const was = voice.reading;
+    voice.reading = true;
+    unlockSound();
+    speaker.begin();
+    speaker.feed(text, true);
+    voice.reading = was;
+  }
+
+  function answerMeta(m) {
+    const parts = [];
+    if (m.model) parts.push(modelLabel(m.model));
+    if (m.speed) parts.push(m.speed + " tokens a second");
+    return parts.join(" · ");
+  }
+
+  // ---- This chat: the panel on the right (a column on a wide window, over the chat on a narrower one)
+  function setPanel(open, remember = true) {
+    ui.panel.hidden = !open;
+    ui.panelBtn.setAttribute("aria-pressed", open ? "true" : "false");
+    if (remember && panelBeside()) prefs.set("panel", open ? "1" : "0");
+    if (open) renderPanel();
+  }
+
+  function togglePanel() {
+    setPanel(ui.panel.hidden);
+    if (!ui.panel.hidden && !panelBeside()) ui.panelClose.focus();
+  }
+
+  // The steps of the newest answer (after the owner's last message): done, refused, failed, running, waiting.
+  function newestRun(chat) {
+    let start = chat.messages.length - 1;
+    while (start >= 0 && chat.messages[start].role !== "user") start--;
+    const rows = [];
+    let pending = [];
+    for (let i = start + 1; i < chat.messages.length; i++) {
+      const m = chat.messages[i];
+      if (m.role === "assistant") pending = (m.tool_calls || []).slice();
+      else if (m.role === "tool") {
+        pending.shift();
+        const blocked = m.ok === false && /^Refused/.test(m.label || "");
+        rows.push({ text: m.label || describeCall({ name: m.tool_name, arguments: {} }),
+          kind: blocked ? "blocked" : m.ok === false ? "failed" : "done" });
+      }
+    }
+    if (state.busy && state.chat === chat) {
+      pending.forEach((call, i) => rows.push({ text: describeCall(call),
+        kind: i > 0 ? "next" : state.phase === "waiting" ? "wait" : "run" }));
+      if (!pending.length) {
+        rows.push({ text: state.phase === "summarising" ? "Summarising the older part" : state.liveStage || "Writing the answer", kind: "run" });
+      }
+    }
+    return rows;
+  }
+
+  const USED = [
+    ["Files read", ["read_file", "read_skill_file"]], ["Folders looked in", ["list_folder"]],
+    ["Searches of your files", ["find_files", "search_documents"]], ["Web searches and pages", ["web_search", "open_page"]],
+    ["Files saved or changed", ["write_file", "edit_file", "download_file"]], ["Commands run", ["run_command"]],
+    ["Mail looked at", ["search_mail", "read_mail"]],
+  ];
+  function usedCounts(chat) {
+    const ran = chat.messages.filter((m) => m.role === "tool" && m.ok !== false);
+    return USED.map(([label, names]) => [label, ran.filter((m) => names.includes(m.tool_name)).length])
+      .filter(([, n], i) => n > 0 || i < 4);  // the first four always, the others once used
+  }
+
+  function renderPanel() {
+    if (ui.panel.hidden) return;
+    const chat = state.chat, has = hasChat(), remote = !!state.settings.remote;
+    const sec = (title) => { const s = el("section", "cp-sec"); s.append(el("h3", null, title)); return s; };
+    const parts = [];
+    // what the assistant is doing, or did for the newest answer
+    if (!has) {
+      const s = sec("Working now");
+      s.append(el("p", "cp-empty", "Nothing yet. Each step shows here as the assistant takes it."));
+      parts.push(s);
+    } else {
+      const rows = newestRun(chat), live = state.busy && state.chat === chat;
+      const s = sec(live ? "Working now" : "Newest answer");
+      if (!rows.length) s.append(el("p", "cp-empty", "No steps: it answered straight away."));
+      const shown = rows.slice(-7);
+      if (shown.length) {
+        const list = el("ul", "cp-steps");
+        for (const r of shown) {
+          const li = el("li", r.kind);
+          if (r.kind === "run") li.append(dots());
+          else if (r.kind === "wait" || r.kind === "next") li.append(el("i", "cp-ring"));
+          else li.append(icon(r.kind === "failed" ? "close" : r.kind === "blocked" ? "shield" : "check", 14));
+          const t = el("span", null, r.text);
+          t.dir = "auto";
+          t.title = r.text;
+          li.append(t);
+          if (r.kind === "wait") li.append(el("em", null, "Waiting for you"));
+          list.append(li);
+        }
+        s.append(list);
+      }
+      if (rows.length > shown.length) s.append(el("p", "cp-more", (rows.length - shown.length) + " earlier steps are in the chat."));
+      parts.push(s);
+    }
+    // the chat's own folders
+    const dirs = chatDirs(), off = !state.settings.access.read;
+    const fold = sec(dirs.length > 1 ? "Folders" : "Folder");
+    if (!dirs.length) fold.append(el("p", "cp-empty", "None. With a folder, this chat reads, saves and runs commands there."));
+    dirs.forEach((path, i) => {
+      const row = el("div", "cp-folder" + (off ? " off" : ""));
+      row.title = path;
+      const words = el("div");
+      words.append(el("b", null, baseName(path) || path),
+        el("small", null, off ? "Not in use: Read my files is off" : path + (i === 0 && state.settings.access.write ? " · saves here" : "")));
+      row.append(icon("folder", 18), words);
+      if (!remote) {
+        const open = el("button", "cp-link", "Open");
+        open.type = "button";
+        open.setAttribute("aria-label", "Open " + (baseName(path) || path) + " in Explorer");
+        open.addEventListener("click", async () => {
+          try { await api("/api/access/open-folder", { method: "POST", body: { path } }); } catch (e) { toast(e.message); }
+        });
+        row.append(open);
+      }
+      fold.append(row);
+    });
+    if (!remote) {
+      const add = toolButton("plus", dirs.length ? "Add another folder" : "Give this chat a folder");
+      add.classList.add("cp-add");
+      add.addEventListener("click", pickChatFolder);
+      fold.append(add);
+    }
+    parts.push(fold);
+    if (has) {
+      // what it used, and how full its memory is
+      const used = sec("Used so far");
+      const dl = el("dl", "cp-rows");
+      for (const [label, n] of usedCounts(chat)) {
+        const d = el("div");
+        d.append(el("dt", null, label), el("dd", null, String(n)));
+        dl.append(d);
+      }
+      used.append(dl);
+      parts.push(used);
+      const model = chat.model || currentModel(), info = modelInfo(model), room = model ? roomFor(model) : 0;
+      const mem = sec("Memory");
+      if (info && info.cloud) mem.append(el("p", "cp-empty", "Answered on Ollama's servers, so there is no memory bar."));
+      else if (room) {
+        const pct = Math.max(1, Math.min(100, Math.round(Budget.estimate(chat, fixedCost(chat)) / room * 100)));
+        const line = el("div", "cp-mem" + (pct >= 90 ? " full" : pct >= 70 ? " warn" : ""));
+        const bar = el("span", "ctx-bar"), fill = el("span", "ctx-fill");
+        fill.style.width = pct + "%";
+        bar.append(fill);
+        line.append(bar, el("span", null, pct + "% of " + room.toLocaleString()));
+        mem.append(line, el("p", "cp-sub", "At 70%, older step results and the older part of the chat are made smaller."));
+      }
+      const last = chat.messages.slice().reverse().find((m) => m.role === "assistant" && m.content && m.model);
+      if (last) mem.append(el("p", "cp-sub", "Newest answer: " + answerMeta(last) + "."));
+      if (mem.childNodes.length > 1) parts.push(mem);
+      const acts = el("div", "cp-acts");
+      const b = (iconName, text, run, pressed) => {
+        const x = el("button", "btn");
+        x.type = "button";
+        x.append(icon(iconName, 15), el("span", null, text));
+        if (pressed != null) x.setAttribute("aria-pressed", pressed ? "true" : "false");
+        x.addEventListener("click", run);
+        return x;
+      };
+      acts.append(b("pencil", "Rename", startRename), b("pin", chat.pinned ? "Pinned" : "Pin", () => togglePin(chat.id), !!chat.pinned),
+        b("download", "Save", exportChat));
+      parts.push(acts);
+    }
+    ui.panelBody.replaceChildren(...parts);
+  }
+
+  // ---- the start screen: recent chats and the folders the owner's chats work in
+  // A folder opens the newest chat that has it: folders are only ever added through the Windows folder window.
+  function recentFolders() {
+    const byChat = state.settings.chat_folders || {};
+    const seen = new Map();
+    for (const c of state.chats) {  // newest first
+      for (const path of byChat[c.id] || []) {
+        const key = path.toLowerCase();
+        if (!seen.has(key)) seen.set(key, { path, chat: c.id, updated: c.updated });
+      }
+    }
+    return [...seen.values()];
+  }
+
+  function startMore() {
+    if (!state.chats.length) return null;
+    const wrap = el("div", "start-more");
+    const row = (iconName, text, small, run, tip) => {
+      const b = el("button", "start-row");
+      b.type = "button";
+      if (tip) b.title = tip;
+      const t = el("span", null, text);
+      t.dir = "auto";
+      b.append(icon(iconName, 16), t, el("small", null, small));
+      b.addEventListener("click", run);
+      return b;
+    };
+    const chats = el("section", "start-sec");
+    chats.append(el("h3", null, "Recent chats"));
+    for (const c of state.chats.slice(0, 4)) chats.append(row("chat", c.title, whenShort(c.updated), () => openChat(c.id)));
+    const folders = el("section", "start-sec");
+    folders.append(el("h3", null, "Recent folders"));
+    const list = recentFolders().slice(0, 4);
+    for (const f of list) {
+      folders.append(row("folder", baseName(f.path) || f.path, whenShort(f.updated), () => openChat(f.chat),
+        f.path + "\nOpens the newest chat that works in this folder."));
+    }
+    if (!list.length) {
+      folders.append(el("p", "cp-empty", state.settings.remote ? "Folders are given to a chat at the PC."
+        : "None yet. Give a chat a folder with the folder button in the message box."));
+    }
+    wrap.append(chats, folders);
+    return wrap;
+  }
+
+  function refreshWelcome() {
+    if (state.chat && state.chat.messages.length) return;
+    const now = els.messages.querySelector(".welcome");
+    if (now) now.replaceWith(welcome());
+  }
+
+  // ---- Settings: light or dark, text size, accent. Kept in this browser; theme.js puts them on <html> early.
+  const LOOK = { theme: ["system", "light", "dark"], textSize: ["small", "normal", "large"], accent: ["teal", "blue", "olive", "graphite"] };
+  const LOOK_KEY = { theme: "theme", textSize: "size", accent: "accent" };
+
+  function openSettings() {
+    closeSide();
+    for (const [name, allowed] of Object.entries(LOOK)) {
+      const now = docRoot.dataset[LOOK_KEY[name]];
+      const value = allowed.includes(now) ? now : allowed[name === "textSize" ? 1 : 0];
+      for (const r of ui.settings.querySelectorAll('input[name="' + name + '"]')) r.checked = r.value === value;
+    }
+    ui.settings.showModal();
+  }
+
+  // ---- the command box (Ctrl+K): chats, actions and folders in one list
+  let cmdItems = [], cmdAt = 0;
+
+  function cmdActions() {
+    const has = hasChat(), chat = state.chat, remote = !!state.settings.remote;
+    return [
+      { label: "New chat", icon: "plus", keys: ["Ctrl", "Shift", "O"], run: newChat },
+      !els.modelMenu.hidden && { label: "Change the model", icon: "spark", hint: els.modelBtnText.textContent, run: () => setModelMenu(true) },
+      has && { label: "Rename this chat", icon: "pencil", run: startRename },
+      has && { label: chat.pinned ? "Unpin this chat" : "Pin this chat", icon: "pin", run: () => togglePin(chat.id) },
+      has && { label: "Save this chat as a file", icon: "download", run: exportChat },
+      !remote && { label: "Give this chat a folder", icon: "folder", run: pickChatFolder },
+      { label: ui.panel.hidden ? "Show the This chat panel" : "Hide the This chat panel", icon: "panelR", keys: ["Ctrl", "Shift", "L"], run: togglePanel },
+      !isNarrow() && { label: docRoot.dataset.side === "hidden" ? "Show the chat list" : "Hide the chat list", icon: "panel",
+        keys: ["Ctrl", "Shift", "S"], run: toggleSide },
+      { label: "Open Access", icon: "shield", hint: "What the assistant may do", run: openAccess },
+      { label: "Open Settings", icon: "sliders", hint: "Light or dark, text size, accent", run: openSettings },
+      has && { label: "Delete this chat", icon: "trash", hint: "You can undo it", run: () => deleteChat(chat) },
+    ].filter(Boolean);
+  }
+
+  function buildCmd() {
+    const q = ui.cmdInput.value.trim().toLowerCase();
+    const fits = (text) => !q || String(text || "").toLowerCase().includes(q);
+    const openId = state.chat ? state.chat.id : "";
+    const chats = state.chats.filter((c) => fits(c.title))
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)).slice(0, q ? 8 : 5)
+      .map((c) => ({ label: c.title, icon: c.pinned ? "pin" : "chat", hint: c.id === openId ? "open now" : whenShort(c.updated), run: () => openChat(c.id) }));
+    const folders = recentFolders().filter((f) => fits(baseName(f.path)) || fits(f.path)).slice(0, 4)
+      .map((f) => ({ label: baseName(f.path) || f.path, icon: "folder", hint: "its newest chat", run: () => openChat(f.chat) }));
+    const groups = [["Chats", chats], ["Actions", cmdActions().filter((a) => fits(a.label))], ["Folders", folders]];
+    cmdItems = [];
+    const nodes = [];
+    for (const [title, items] of groups) {
+      if (!items.length) continue;
+      const head = el("div", "cmd-group", title);
+      head.setAttribute("role", "presentation");
+      nodes.push(head);
+      for (const it of items) {
+        const i = cmdItems.length;
+        cmdItems.push(it);
+        const row = el("div", "cmd-item");
+        row.id = "cmd-" + i;
+        row.setAttribute("role", "option");
+        const t = el("span", null, it.label);
+        t.dir = "auto";
+        row.append(icon(it.icon, 16), t);
+        if (it.keys) { const k = el("small"); for (const key of it.keys) k.append(el("kbd", null, key)); row.append(k); }
+        else if (it.hint) row.append(el("small", null, it.hint));
+        row.addEventListener("click", () => runCmd(i));
+        row.addEventListener("mousemove", () => { if (cmdAt !== i) moveCmd(i); });
+        nodes.push(row);
+      }
+    }
+    if (!cmdItems.length) nodes.push(el("p", "cmd-none", "Nothing found. Try other words."));
+    ui.cmdList.replaceChildren(...nodes);
+    moveCmd(0);
+  }
+
+  function moveCmd(i) {
+    if (!cmdItems.length) { ui.cmdInput.removeAttribute("aria-activedescendant"); return; }
+    cmdAt = (i + cmdItems.length) % cmdItems.length;
+    for (const row of ui.cmdList.querySelectorAll(".cmd-item")) row.setAttribute("aria-selected", row.id === "cmd-" + cmdAt ? "true" : "false");
+    ui.cmdInput.setAttribute("aria-activedescendant", "cmd-" + cmdAt);
+    const now = $("cmd-" + cmdAt);
+    if (now) now.scrollIntoView({ block: "nearest" });
+  }
+
+  function runCmd(i) {
+    const it = cmdItems[i];
+    if (!it) return;
+    ui.cmd.close();
+    it.run();
+  }
+
+  function openCmd() {
+    if (ui.cmd.open) { ui.cmdInput.select(); return; }
+    if (els.dialog.open || ui.settings.open) return;
+    closeSide();
+    setModelMenu(false);
+    ui.cmdInput.value = "";
+    buildCmd();
+    ui.cmd.showModal();
+    ui.cmdInput.focus();
+  }
+
+  // ---- hide the chat list on a wide window (on a narrow one it is a drawer already)
+  function toggleSide() {
+    if (isNarrow()) { if (els.app.classList.contains("side-open")) closeSide(); else openSide(); return; }
+    const hide = docRoot.dataset.side !== "hidden";
+    if (hide) docRoot.dataset.side = "hidden"; else delete docRoot.dataset.side;
+    prefs.set("sideHidden", hide ? "1" : "0");
+    (hide ? ui.showSide : ui.hideSide).focus();
+  }
+
+  function wire022() {
+    // The end of a chat stays in view while it is followed, also when the message box grows (a folder chip) or an
+    // answer's footer is added after the scroll (finish review, 11 Dec 2026).
+    const keepEnd = () => { if (following) { els.thread.scrollTop = els.thread.scrollHeight; lastTop = els.thread.scrollTop; } };
+    const sizes = new ResizeObserver(keepEnd);
+    sizes.observe(els.thread);
+    sizes.observe(els.messages);
+    ui.search.addEventListener("input", () => { listFilter = ui.search.value; renderChatList(); });
+    ui.search.addEventListener("keydown", (e) => {
+      const first = els.list.querySelector(".chat-open");
+      if (e.key === "Escape" && ui.search.value) { e.preventDefault(); e.stopPropagation(); ui.search.value = ""; listFilter = ""; renderChatList(); }
+      else if (e.key === "Enter" && first) { e.preventDefault(); first.click(); }
+      else if (e.key === "ArrowDown" && first) { e.preventDefault(); first.focus(); }
+    });
+    ui.hideSide.addEventListener("click", toggleSide);
+    ui.showSide.addEventListener("click", toggleSide);
+    ui.settingsBtn.addEventListener("click", openSettings);
+    ui.settingsClose.addEventListener("click", () => ui.settings.close());
+    ui.settings.addEventListener("click", (e) => { if (e.target === ui.settings) ui.settings.close(); });
+    ui.settings.addEventListener("change", (e) => {
+      const t = e.target;
+      if (!Object.hasOwn(LOOK, t.name) || !LOOK[t.name].includes(t.value)) return;
+      prefs.set(t.name, t.value);
+      docRoot.dataset[LOOK_KEY[t.name]] = t.value;
+    });
+    ui.renameBtn.addEventListener("click", startRename);
+    els.title.addEventListener("dblclick", startRename);
+    ui.titleEdit.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); endRename(true); ui.renameBtn.focus(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endRename(false); ui.renameBtn.focus(); }
+    });
+    ui.titleEdit.addEventListener("blur", () => endRename(true));
+    ui.pinBtn.addEventListener("click", () => { if (state.chat) togglePin(state.chat.id); });
+    ui.exportBtn.addEventListener("click", exportChat);
+    ui.panelBtn.addEventListener("click", togglePanel);
+    ui.panelClose.addEventListener("click", () => { setPanel(false); ui.panelBtn.focus(); });
+    ui.cmdBtn.addEventListener("click", openCmd);
+    ui.cmdInput.addEventListener("input", buildCmd);
+    ui.cmdInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); moveCmd(cmdAt + 1); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); moveCmd(cmdAt - 1); }
+      else if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); runCmd(cmdAt); }
+    });
+    ui.cmd.addEventListener("click", (e) => { if (e.target === ui.cmd) ui.cmd.close(); });
+    // Shortcuts. Caught before the page's other key handlers, so Escape closes the panel and not the reply.
+    window.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+      if (mod && !e.shiftKey && !e.altKey && key === "k") { e.preventDefault(); if (ui.cmd.open) ui.cmd.close(); else openCmd(); return; }
+      if (els.dialog.open || ui.settings.open || ui.cmd.open) return;
+      if (mod && e.shiftKey && !e.altKey && key === "o") { e.preventDefault(); newChat(); }
+      else if (mod && e.shiftKey && !e.altKey && key === "s") { e.preventDefault(); toggleSide(); }
+      else if (mod && e.shiftKey && !e.altKey && key === "l") { e.preventDefault(); togglePanel(); }
+      else if (mod && !e.shiftKey && e.key === "/") { e.preventDefault(); els.input.focus(); }
+      else if (e.key === "Escape" && !ui.panel.hidden && !panelBeside()
+        && (ui.panel.contains(document.activeElement) || document.activeElement === document.body)) {
+        e.stopPropagation();
+        setPanel(false);
+        ui.panelBtn.focus();
+      }
+    }, true);
+    const wide = window.matchMedia("(min-width: 1181px)");
+    setPanel(wide.matches && prefs.get("panel", "1") !== "0", false);
+    wide.addEventListener("change", () => setPanel(wide.matches && prefs.get("panel", "1") !== "0", false));
   }
 
   // ------------------------------------------------------------ the conversation
@@ -2416,6 +3069,8 @@
       grid.append(btn);
     }
     box.append(grid);
+    const more = startMore();  // spec 022
+    if (more) box.append(more);
     return box;
   }
 
@@ -2457,6 +3112,7 @@
       bubble.append(text);
     }
     art.append(bubble);
+    if (m.content && state.chat && state.chat.messages.includes(m)) art.append(userTools(m, art));  // spec 022
     return art;
   }
 
@@ -2525,6 +3181,11 @@
         think.box.remove();
         think = null;
       }
+      if (view.live) {
+        // spec 022: the This chat panel names the same stage as this line in the chat
+        const stage = m.content ? "Writing the answer" : m.thinking ? "Thinking" : (view.waitText || "Working on it");
+        if (stage !== state.liveStage) { state.liveStage = stage; renderPanel(); }
+      }
       if (m.content) {
         body.append(markdown(m.content));
       } else if (view.live && !m.thinking) {
@@ -2540,12 +3201,19 @@
         const copy = toolButton("copy", "Copy");
         copy.addEventListener("click", () => copyText(m.content, copy));
         tools.append(copy);
+        if (voice.speak && m.content) {  // spec 022: this one answer, read aloud
+          const read = toolButton("speak", "Read aloud");
+          read.addEventListener("click", () => readAloud(m.content));
+          tools.append(read);
+        }
         if (opts.last) {
-          const again = toolButton("retry", "Try again");
+          const again = toolButton("retry", "New answer");
+          again.title = "Write a new answer to your last message";
           again.addEventListener("click", regenerate);
           tools.append(again);
         }
-        if (m.model && opts.showModel) tools.append(el("span", "by-model", modelLabel(m.model)));
+        const meta = answerMeta(m);  // spec 022: which model wrote it, and how fast
+        if (meta) tools.append(el("span", "msg-meta", meta));
       }
     }
     render();
@@ -3037,6 +3705,8 @@
     const top = els.thread.scrollTop, stick = nearEnd();
     let pending = [];
     els.title.textContent = (chat && chat.title) || "New chat";
+    renderTop();    // spec 022
+    renderPanel();
     els.messages.replaceChildren();
     if (!chat || !chat.messages.length) {
       els.messages.append(welcome());
@@ -3194,6 +3864,8 @@
             out.used = (part.prompt_eval_count || 0) + (part.eval_count || 0);
             out.reply = part.eval_count || 0;         // thinking and answer together
             out.cut = part.done_reason === "length";  // the reply reached the end of the model's room
+            // spec 022: how fast it wrote (the engine says the time in nanoseconds)
+            if (part.eval_count > 0 && part.eval_duration > 0) msg.speed = Math.round(part.eval_count / part.eval_duration * 1e9);
           }
           queue();
         }
@@ -3983,6 +4655,7 @@
     els.mic.hidden = !voice.listen;
     els.speak.hidden = !voice.speak;
     showReading();
+    if (voice.speak && !state.busy) renderThread({ keepScroll: true });  // spec 022: Read aloud under answers
   }).catch(() => { /* no voice on this PC: the buttons stay hidden */ });
 
   els.form.addEventListener("submit", (e) => {
@@ -4072,7 +4745,7 @@
   $("accessClose").addEventListener("click", () => els.dialog.close());
   els.dialog.addEventListener("click", (e) => { if (e.target === els.dialog) els.dialog.close(); });
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || els.dialog.open) return;
+    if (e.key !== "Escape" || document.querySelector("dialog[open]")) return;
     if (els.more.classList.contains("open")) { setMore(false); els.moreBtn.focus(); return; }
     if (recorder.active) { recorder.cancel(); return; }
     if (els.app.classList.contains("side-open")) closeSide();
@@ -4081,6 +4754,7 @@
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshStatus(); loadSettings(); } });
 
   state.think = prefs.get("think", "1") === "1";
+  wire022();
   renderThread();
   renderChatList();
   updateSend();
