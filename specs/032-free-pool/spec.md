@@ -63,7 +63,7 @@ the accounts and pastes the keys; the app and its builder never do.
 The app does not fix model names: free catalogs change often. It reads each service's current list with the
 key and ranks the names: models that are not for text (speech, pictures, search vectors, guards) are left out,
 then the largest general model comes first (the size in the name, such as 120b), small variants (mini, lite,
-nano, instant) last. On OpenRouter only models marked free are used. The two best of a service are tried,
+nano, instant) last. On OpenRouter only models marked free are used. The three best of a service are tried (`TRIES`),
 then the next service. A list is kept for 6 hours; a model that refused is left alone for a while (the time
 the service names, else 10 minutes, at most an hour).
 

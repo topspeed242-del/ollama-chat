@@ -44,6 +44,11 @@ ASK_VIDEO = ("These are {n} still frames taken evenly from a video of {length}, 
 # set by the server: unloads the other chat models (so the one that sees gets the card), and names the model
 # on this PC that can see (the Everyday model if it can)
 free_others = None
+# Spec 036: the picture reader asks with the same options and keep time as the model's chats. With its own
+# (a room of 8,192 and unloaded right after) a chat whose own model looked at a picture loaded that model twice
+# and read the whole chat again (code review, 12 Dec 2026).
+request_for = None
+sees_itself = None
 seer_for = None
 _cache: dict[str, str] = {}
 busy = ""  # spec 027: the model looking at pictures right now, for the Background section
@@ -55,10 +60,13 @@ class PictureError(Exception):
     pass
 
 
-def configure(data_dir: str, free=None, seer=None) -> None:
-    global _path, free_others, seer_for
+def configure(data_dir: str, free=None, seer=None, settings_for=None, can_see=None) -> None:
+    """`settings_for(model)`: the options and keep time of the model's chats (spec 036); `can_see(model)`: a
+    model on this PC that sees pictures itself."""
+    global _path, free_others, seer_for, request_for, sees_itself
     _path = os.path.join(data_dir, "picture-notes.json")
     free_others, seer_for = free, seer
+    request_for, sees_itself = settings_for, can_see
     try:
         with open(_path, encoding="utf-8") as f:
             saved = json.load(f)
@@ -112,10 +120,12 @@ def describe(images: list[str], seer: str, ask: str = ASK) -> str:
     if free_others:
         free_others(seer)
     busy = seer
+    usual = request_for(seer) if request_for else None
     try:
         res = _post("api/chat", {
-            "model": seer, "stream": False, "think": False, "keep_alive": 0,
-            "options": {"num_ctx": 8192, "temperature": 0.2},
+            "model": seer, "stream": False, "think": False,
+            "keep_alive": usual["keep_alive"] if usual else 0,
+            "options": dict(usual["options"], temperature=0.2) if usual else {"num_ctx": 8192, "temperature": 0.2},
             "messages": [{"role": "user", "content": ask, "images": images}],
         }, timeout=600)
     except Exception as exc:  # noqa: BLE001 - said to the model and the owner in words

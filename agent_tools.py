@@ -802,7 +802,13 @@ def look_at_file(args: dict, settings: dict, ctx: dict) -> dict:
     if not os.path.isfile(target):
         raise ToolError("That file was not found. Use find_files or list_folder to get its exact name.",
                         f"Could not find {name}")
-    seer = pictures.seer_for() if pictures.seer_for else ""
+    # Spec 036: a model on this PC that sees looks at the file itself. Another picture reader would take its
+    # place on the graphics card, and it would then load again and read the whole chat again.
+    lead = str(ctx.get("model") or "")
+    if lead and pictures.sees_itself and pictures.sees_itself(lead):
+        seer = lead
+    else:
+        seer = pictures.seer_for() if pictures.seer_for else ""
     try:
         text = pictures.look_at(target, seer, str(args.get("question") or ""))
     except pictures.PictureError as exc:
@@ -2155,17 +2161,26 @@ WEB_TOOLS = {"web_search", "open_page"}
 
 
 def chat_kind(messages) -> tuple[bool, bool]:
-    """(this chat has read private material, this chat has used the web), from its earlier steps."""
+    """(this chat has read private material, this chat has used the web), from its earlier steps.
+
+    Private material is the same as what keeps a chat from the cloud model (cloud_block): the owner's files,
+    documents and mail, a command's output, what pc_info or edit_file saw on this PC, an attachment or a
+    picture, an example kept from such a chat. Code review of 12 Dec 2026: command output and pictures were
+    missed here, so a chat that ran Get-Content on a private file could still ask Google Gemini (spec 032) and
+    kept its examples as not private (spec 034)."""
     private = web = False
     for m in messages if isinstance(messages, list) else []:
         if not isinstance(m, dict):
             continue
         if m.get("role") == "tool" and m.get("ok") is not False:
-            private = private or m.get("tool_name") in PRIVATE_TOOLS or _private_example(m)
+            private = private or m.get("tool_name") in CLOUD_CLOSED or _private_example(m)
             # A web step the owner allowed on its card (spec 010) does not close the files: every web step in
             # a file chat needs such a click, so nothing leaves the PC without the owner seeing it.
             web = web or (m.get("tool_name") in WEB_TOOLS and m.get("allowed") is not True)
-        elif m.get("role") == "user" and (m.get("attached") or m.get("files")):
+        elif m.get("role") == "tool" and m.get("tool_name") in CLOUD_CLOSED:
+            # a command that was stopped brought its output so far (as in cloud_block)
+            private = private or "Output so far:" in str(m.get("content") or "")
+        elif m.get("role") == "user" and (m.get("attached") or m.get("files") or m.get("images")):
             private = True
     return private, web
 
@@ -2478,7 +2493,8 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
                      "and decides whether it is sent. Write it in your own words; never copy from the user's files, "
                      "and leave out private details. Check its answer before you use it.")
     lines.append(CAN_ALWAYS)
-    return "\n".join(lines + cannot_lines(settings) + METHOD + RULES + (_learned().prompt_lines() if not cloud else []))
+    return "\n".join(lines + cannot_lines(settings) + METHOD + RULES
+                     + (_learned().prompt_lines(asked_at(messages)) if not cloud else []))
 
 
 # Spec 011: the owner would rather hear "I'm not sure" than a confident wrong answer. Sent in every chat.
@@ -2509,7 +2525,16 @@ def today_line() -> str:
             "as a plain fact without mentioning the line, and never write such a line yourself.")
 
 
-def plain_prompt(cloud: bool = False) -> str:
+def asked_at(messages) -> int | None:
+    """When the owner sent the newest message of this chat (ms), or None if no message says. The saved rules
+    count from the message after the one they were saved in (learned.prompt_lines)."""
+    stamps = [m["at"] for m in messages if isinstance(m, dict) and m.get("role") == "user"
+              and isinstance(m.get("at"), int) and not isinstance(m.get("at"), bool)] \
+        if isinstance(messages, list) else []
+    return max(stamps) if stamps else None
+
+
+def plain_prompt(cloud: bool = False, messages=None) -> str:
     """The system text for a chat with no tools: just today's date, the language and the honesty rules, and the
     owner's saved rules for a model on this PC (spec 034)."""
     return "\n".join([
@@ -2522,7 +2547,7 @@ def plain_prompt(cloud: bool = False) -> str:
         "Before you answer, work out what is asked, what you know and what you are not sure of.",
         "",
         "Rules:",
-    ] + HONESTY + ([] if cloud else _learned().prompt_lines()))
+    ] + HONESTY + ([] if cloud else _learned().prompt_lines(asked_at(messages))))
 
 
 RULES = [
@@ -2631,6 +2656,13 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
             return (ask_user if name == "ask_user" else update_plan)(args if isinstance(args, dict) else {})
         except ToolError as exc:
             return {"ok": False, "content": str(exc), "label": exc.label}
+        except (ArithmeticError, ValueError, MemoryError, RecursionError) as exc:
+            # A sum too large to work out (2 ** 10 ** 400, floor(1e5000)) must not stop the reply with an error of
+            # the server (code review, 12 Dec 2026); the model hears it and can try another way.
+            log.info("calculate could not work out %r: %s", args, exc)
+            return {"ok": False, "label": "Could not work that out",
+                    "content": "That could not be worked out: a number in it is too large or not a number. "
+                               "Check the expression, or work with smaller numbers."}
     if name in ("save_lesson", "find_examples"):  # spec 034
         if cloud:
             return {"ok": False, "label": "Refused: this is for models on this PC",

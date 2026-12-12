@@ -27,6 +27,9 @@ SECTION_OF = {
     "search_mail": "mail", "read_mail": "mail",
     "use_skill": "skills", "read_skill_file": "skills",
     "ask_free_model": "phone",  # spec 032: free cloud help is in the Phone and cloud section
+    # spec 031: a helper looks at files, documents, mail or the PC for the model; its step names what it read
+    # (it was missing from the activity list until the code review of 12 Dec 2026)
+    "ask_helper": "files",
 }
 
 

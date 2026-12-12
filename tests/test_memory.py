@@ -348,6 +348,13 @@ class SummaryTests(Base):
         self.assertEqual(asked[0]["keep_alive"], "5m")  # spec 029: as long as after a chat (30m for a model larger than the card)
         self.assertIs(asked[0]["truncate"], False)  # a piece that is too large is refused, never cut by the engine
         self.assertIn("Summary so far:\n- before", asked[0]["messages"][1]["content"])
+
+    def test_a_summary_asks_for_the_models_own_read_batch(self):
+        # Spec 036: the same options as its chat, or Ollama would load Qwen4 again (about 22 s) for the summary
+        server._sizes["qwen4-uncensored:35b"] = 30 * 1024 ** 3  # on this PC (the setup's cleanup empties it)
+        res, asked = self.run_compact({"model": "qwen4-uncensored:35b", "summary": "", "messages": self.talk(2, 50)})
+        self.assertEqual(asked[0]["options"], {"num_ctx": 65536, "num_batch": 4096, "temperature": 0.2,
+                                               "num_predict": server.SUMMARY_TOKENS})
         self.assertIn("Still open", asked[0]["messages"][0]["content"])
 
     def test_a_long_part_is_read_in_pieces_each_added_to_the_summary_so_far(self):

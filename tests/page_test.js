@@ -1,0 +1,639 @@
+/* Tests for the page's reply loop, its waiting messages and the stuck card (web/app.js), from the code review of
+   12 Dec 2026. The page needs a browser, so the functions under test are taken out of app.js as they are written
+   and run here with small stand-ins for the screen, the server and the model: nothing is sent anywhere.
+   Run directly:  node tests/page_test.js   (APP_JS=<file> runs them on another copy of app.js) */
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const Budget = require(path.join(__dirname, "..", "web", "budget.js"));
+const SRC = fs.readFileSync(process.env.APP_JS || path.join(__dirname, "..", "web", "app.js"), "utf8");
+
+// ---- taking functions out of app.js: a small scanner that knows strings, templates, comments and regexps
+const BEFORE_REGEX = new Set(["return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw",
+  "instanceof", "yield", "await"]);
+function scan(src, i, stop) {
+  let depth = 0, prev = "", word = "";
+  for (; i < src.length; i++) {
+    const c = src[i];
+    if (c === "/" && src[i + 1] === "/") { i = src.indexOf("\n", i); continue; }
+    if (c === "/" && src[i + 1] === "*") { i = src.indexOf("*/", i + 2) + 1; continue; }
+    if (c === '"' || c === "'") {
+      for (i++; src[i] !== c; i++) if (src[i] === "\\") i++;
+      prev = c; word = "";
+      continue;
+    }
+    if (c === "`") { i = template(src, i); prev = c; word = ""; continue; }
+    if (c === "/" && (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev) || BEFORE_REGEX.has(word))) {
+      let inClass = false;
+      for (i++; ; i++) {
+        const d = src[i];
+        if (d === "\\") { i++; continue; }
+        if (d === "[") inClass = true;
+        else if (d === "]") inClass = false;
+        else if (d === "/" && !inClass) break;
+      }
+      while (/[a-z]/i.test(src[i + 1])) i++;
+      prev = "/"; word = "";
+      continue;
+    }
+    if (/\s/.test(c)) continue;
+    if (/[\w$]/.test(c)) { word = /[\w$]/.test(prev) ? word + c : c; prev = c; continue; }
+    if ("([{".includes(c)) depth++;
+    else if (")]}".includes(c)) depth--;
+    if (stop(c, depth)) return i;
+    prev = c; word = "";
+  }
+  throw new Error("no end found");
+}
+function template(src, i) {
+  for (i++; i < src.length; i++) {
+    if (src[i] === "\\") { i++; continue; }
+    if (src[i] === "`") return i;
+    if (src[i] === "$" && src[i + 1] === "{") i = scan(src, i + 1, (c, depth) => c === "}" && depth === 0);
+  }
+  throw new Error("template without end");
+}
+function grabFunction(name) {
+  const m = new RegExp("\\n  (async )?function " + name + "\\(").exec(SRC);
+  if (!m) return null;
+  const params = scan(SRC, m.index + m[0].length - 1, (c, depth) => c === ")" && depth === 0);
+  const body = SRC.indexOf("{", params);
+  return SRC.slice(m.index + 1, scan(SRC, body, (c, depth) => c === "}" && depth === 0) + 1);
+}
+function grabConst(name) {
+  const m = new RegExp("\\n  const " + name + " = ").exec(SRC);
+  if (!m) return null;
+  return SRC.slice(m.index + 1, scan(SRC, m.index + m[0].length, (c, depth) => c === ";" && depth === 0) + 1);
+}
+
+const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "startReply", "stop", "takeBox",
+  "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
+  "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
+  "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat"];
+const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed"];
+const found = [], PARTS = [];
+for (const name of FUNCTIONS.concat(CONSTS)) {
+  const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
+  if (part) { found.push(name); PARTS.push(part); }
+}
+
+// What the functions use from the rest of the page, kept small. `hooks` are what a test changes.
+const PRELUDE = `
+  const { Budget, state, els, recorder, speaker, view, document, hooks, FakeNode } = env;
+  const MAX_ROUNDS = 8, PLAN_ROUNDS = 25, WARM_AGAIN = 4 * 60 * 1000;
+  const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);
+  const settling = new WeakMap(), workedOut = new WeakSet(), realRoom = new Map(), queued = [];
+  let live = null, chatWork = new AbortController(), warmTimer = 0, warmedFor = "", warmedAt = 0, statusTimer = 0;
+  const api = (path, opts) => hooks.api(path, opts || {});
+  const streamReply = (...a) => hooks.streamReply(...a);
+  const runTool = (...a) => hooks.runTool(...a);
+  const saveChat = (chat) => hooks.saveChat(chat);
+  const toast = (text, action) => hooks.toast(text, action);
+  const renderThread = (opts) => hooks.renderThread(opts || {});
+  const showNotice = (text) => hooks.notice(text);
+  const accessNote = (text, bad) => hooks.note(text, bad);
+  const stuckOptions = (chat) => hooks.stuckOptions(chat);
+  const isAuto = () => hooks.auto;
+  const anyAccess = () => hooks.access;
+  function setBusy(on) { state.busy = on; if (!on) state.phase = ""; }
+  function setPhase(phase) { state.phase = phase; }
+  async function loadSettings() {}
+  async function refreshStatus() {}
+  async function loadChats() {}
+  async function openAccess() {}
+  const modelInfo = (name) => state.models.find((m) => m.name === name);
+  const isCloud = (name) => { const m = modelInfo(name); return !!(m && m.cloud); };
+  const currentModel = () => (state.chat && modelInfo(state.chat.model) ? state.chat.model : state.models[0].name);
+  const nearEnd = () => true, newestPlan = () => null, stepsThisTask = () => 0, effortOf = () => "", modelLabel = (n) => n;
+  const leaveOlderModel = () => null, unreachableText = () => "The app cannot be reached.", newId = () => "new-chat";
+  const makeTitle = (text) => text.slice(0, 60);
+  const botView = () => ({ node: {}, render() {} });
+  const el = (tag, cls, text) => new FakeNode(tag, cls, text);
+  const icon = () => new FakeNode("svg");
+  function renderModelControls() {} function renderMeter() {} function renderChip() {} function renderPlan() {}
+  function renderPanel() {} function renderStatus() {} function renderChatList() {} function renderPending() {}
+  function renderAccess() {} function autoGrow() {} function updateSend() {} function hideNotice() {}
+  function closeSide() {} function scrollToEnd() {} function unlockSound() {} function showTab() {}
+`;
+const BUILD = new Function("env", '"use strict";' + PRELUDE + PARTS.join("\n\n")
+  + "\nreturn { " + found.join(", ") + ", queued, settling, workedOut };");
+
+// Just enough of a page element for the stuck card.
+class FakeNode {
+  constructor(tag, cls, text) {
+    Object.assign(this, { tag, className: cls || "", textContent: text == null ? "" : String(text), children: [],
+      handlers: {}, isConnected: true, hidden: false, disabled: false, value: "" });
+    this.classList = { add: () => {}, remove: () => {} };
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  remove() { this.isConnected = false; }
+  addEventListener(type, run) { (this.handlers[type] = this.handlers[type] || []).push(run); }
+  setAttribute() {}
+  focus() {}
+  click() { return Promise.all((this.handlers.click || []).map((run) => run())); }
+}
+
+function makePage(o = {}) {
+  const page = { toasts: [], notices: [], notes: [], renders: [], saves: [], paths: [], streamed: 0 };
+  const hooks = {
+    auto: false, access: false,
+    api: async (p) => { throw new Error("this test has no server for " + p); },
+    streamReply: async (chat, msg) => { msg.content = "An answer."; return { used: 0 }; },
+    runTool: async () => ({ ok: true, content: "done", label: "Done" }),
+    saveChat: async (chat) => { page.saves.push({ chat, n: chat.messages.length, stuck: chat.stuck }); },
+    toast: (text) => { page.toasts.push(text); },
+    notice: (text) => { page.notices.push(text); },
+    note: (text, bad) => { page.notes.push({ text, bad: !!bad }); },
+    renderThread: (opts) => { page.renders.push(opts); return []; },
+    stuckOptions: () => [],
+  };
+  Object.assign(hooks, o.hooks);
+  const api = hooks.api, stream = hooks.streamReply;
+  hooks.api = (p, opts) => { page.paths.push(p); return api(p, opts); };
+  hooks.streamReply = (...a) => { page.streamed++; return stream(...a); };
+  const state = { chats: [], chat: null, loaded: {}, busy: false, phase: "", abort: null, gen: null, pending: [],
+    pendingFiles: [], think: false, engine: "down", card: "", pick: "", settings: { pool: { services: [], chats: {} } },
+    models: [{ name: "m", ctx: o.room || 65536 }] };
+  const els = { input: { value: "", focus() {} }, messages: { append() {} } };
+  const env = { Budget, state, els, recorder: { active: false }, speaker: { begin() {}, stop() {}, feed() {} },
+    view: {}, document: { hidden: false, activeElement: null }, hooks, FakeNode };
+  return Object.assign(page, BUILD(env), { state, els, hooks });
+}
+
+// ---- helpers
+const tick = () => new Promise((r) => setTimeout(r, 1));
+async function until(ok, what, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error("waited in vain for: " + what);
+    await tick();
+  }
+}
+async function quickly(promise, what, ms = 500) {
+  let timer;
+  const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("took too long: " + what)), ms); });
+  try { return await Promise.race([promise, late]); } finally { clearTimeout(timer); }
+}
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((a, b) => { resolve = a; reject = b; });
+  return { promise, resolve, reject };
+}
+const aborted = () => Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+// The summary request (/api/compact): held open until the test answers it; Stop or leaving the chat ends it.
+function summaries(others) {
+  const calls = [];
+  const api = (p, opts) => {
+    if (p !== "/api/compact") return others ? others(p, opts) : Promise.reject(new Error("no server for " + p));
+    const d = deferred();
+    calls.push({ body: opts.body, signal: opts.signal, answer: d.resolve });
+    if (opts.signal) {
+      if (opts.signal.aborted) d.reject(aborted());
+      opts.signal.addEventListener("abort", () => d.reject(aborted()));
+    }
+    return d.promise;
+  };
+  return { calls, api };
+}
+
+const user = (text, more) => Object.assign({ role: "user", content: text }, more);
+const bot = (text, more) => Object.assign({ role: "assistant", content: text }, more);
+const callMsg = (name, args) => bot("", { tool_calls: [{ name, arguments: args }] });
+const result = (name, content) => ({ role: "tool", tool_name: name, content, ok: true, label: "Done" });
+const words = (n) => "a".repeat(n);  // letters only: 170 tokens for 1,000 characters
+const contents = (chat) => chat.messages.map((m) => m.content);
+// A chat that fills a room of 8,000 between 70% and 85%: the reply goes out as it is, and the summary starts after it.
+const SMALL_ROOM = 8000;
+function fullishChat() {
+  const messages = [];
+  for (let i = 0; i < 10; i++) messages.push(user("question " + i + " " + words(1600)), bot("answer " + i + " " + words(1600)));
+  messages.push(user("A"));
+  return { id: "c1", title: "Long chat", model: "m", messages };
+}
+
+const tests = [];
+const test = (name, run) => tests.push([name, run]);
+
+// ---- 1: a message queued while a reply waits for the summary of the reply before
+test("1: a message queued while the next reply waits for the summary is sent, not lost", async () => {
+  const server = summaries();
+  let n = 0;
+  const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api,
+    streamReply: async (chat, msg) => { msg.content = "reply " + (++n); return { used: 0 }; } } });
+  const chat = fullishChat();
+  const fill = Budget.estimate(chat, 200) / SMALL_ROOM;
+  assert.ok(fill > Budget.AFTER_REPLY && fill < Budget.BEFORE_SEND - 0.01, "the test chat fills " + fill);
+  p.state.chat = chat;
+  p.startReply(chat);                                   // reply 1, to A
+  await until(() => server.calls.length === 1, "the summary after reply 1");
+  assert.equal(p.state.busy, false);                    // the owner can write while it summarises
+  p.els.input.value = "B";
+  p.send();                                             // reply 2 waits for the summary (the existing rule)
+  await until(() => p.state.phase === "summarising", "reply 2 waits");
+  p.els.input.value = "C";
+  assert.equal(p.queueMessage(), true);                 // queued: a reply is being written
+  await tick();
+  assert.equal(p.streamed, 1, "reply 2 started before the summary was done");
+  server.calls[0].answer({ summary: "The older part." });
+  await until(() => !p.state.gen && !p.state.busy && n === 3, "three replies");
+  assert.deepEqual(contents(chat).slice(-6), ["A", "reply 1", "B", "reply 2", "C", "reply 3"]);
+  assert.equal(p.queued.length, 0);
+  assert.ok(!p.toasts.some((t) => /not sent/.test(t)), p.toasts.join(" | "));
+});
+
+// ---- 10: waiting messages that go back into the box keep their pictures, documents and words
+test("10: waiting messages go back into the box with their pictures and documents, after nothing is dropped", () => {
+  const p = makePage();
+  p.state.chat = { id: "c1", model: "m", messages: [user("task")] };
+  p.state.busy = true;
+  p.els.input.value = "look at these";
+  p.state.pending = ["IMG1"];
+  p.state.pendingFiles = [{ name: "a.txt", text: "x" }];
+  assert.equal(p.queueMessage(), true);
+  p.state.pending = ["IMG2"];                         // a picture alone: no words of the owner's
+  assert.equal(p.queueMessage(), true);
+  p.els.input.value = "a new draft";
+  p.dropQueued();                                     // another chat is opened
+  assert.equal(p.els.input.value, "look at these\n\na new draft");
+  assert.deepEqual(p.state.pending, ["IMG1", "IMG2"]);
+  assert.deepEqual(p.state.pendingFiles.map((f) => f.name), ["a.txt"]);
+  assert.equal(p.queued.length, 0);
+
+  // Cancel on a waiting message, while the box holds other words
+  p.state.pending = []; p.state.pendingFiles = [];
+  p.els.input.value = "first";
+  p.queueMessage();
+  p.els.input.value = "second";
+  p.cancelQueued(p.queued[0]);
+  assert.equal(p.els.input.value, "first\n\nsecond");
+
+  // the reply is over and the open chat is another one: put back, and said
+  p.els.input.value = "only";
+  p.queueMessage();
+  p.state.busy = false;
+  p.state.chat = { id: "c2", model: "m", messages: [] };
+  p.els.input.value = "typed here";
+  p.sendQueued();
+  assert.equal(p.els.input.value, "only\n\ntyped here");
+  assert.ok(p.toasts.some((t) => /not sent/.test(t)));
+});
+
+// ---- 2: an old summary after New answer / Try again / Start over / Try with Big thinker
+// The chat of the review: a task, two steps, Stop, Continue (the note), two more steps, an answer.
+function stoppedTask() {
+  const big = "x".repeat(34000);
+  const msgs = [];
+  for (let i = 0; i < 5; i++) msgs.push(user("older question " + i, { at: 1765000000000 + i }), bot("older answer " + i));
+  msgs.push(user("THE OWNER'S TASK", { at: 1765000100000 }));                                       // 10
+  msgs.push(callMsg("read_file", { path: "C:/a/1" }), result("read_file", big), callMsg("read_file", { path: "C:/a/2" }),
+    result("read_file", big));                                                                      // 11-14
+  msgs.push(bot("partial", { stopped: true }));                                                     // 15
+  msgs.push(user("[The reply above was interrupted. Continue ...]", { mid: true, resume: true, at: 1765000200000 })); // 16
+  msgs.push(callMsg("read_file", { path: "C:/a/3" }), result("read_file", big), callMsg("read_file", { path: "C:/a/4" }),
+    result("read_file", big), bot("final answer of the first attempt"));                           // 17-21
+  return { id: "c1", title: "Task", model: "m", messages: msgs };
+}
+test("2: Try again drops a summary that reaches the owner's message, so it cannot come back mid-reply", async () => {
+  let round = 0;
+  const seen = [];
+  const p = makePage({ hooks: { access: true,
+    streamReply: async (chat, msg) => {
+      const upto = Budget.summaryStart(chat);
+      seen.push(chat.messages.slice(upto).some((m) => m.content === "THE OWNER'S TASK"));
+      if (round++ < 4) msg.tool_calls = [{ name: "read_file", arguments: { path: "C:/b/" + round } }];
+      else msg.content = "the new answer";
+      return { used: 0 };
+    } } });
+  const chat = stoppedTask();
+  const keep = Budget.pickKeep(chat, 65536);
+  assert.equal(keep, 16);                            // the review's case: the summary ends at the note to carry on
+  chat.summary = { text: "Summary of the first attempt", upto: keep };
+  chat.used = 30000; chat.counted = chat.messages.length;
+  p.state.chat = chat;
+  p.regenerate();
+  assert.equal(chat.messages.length, 11);
+  assert.equal(chat.summary, undefined);
+  assert.equal(chat.used, Budget.rough(chat, 4300));  // the count covered what is gone: worked out again
+  await until(() => !p.state.gen, "the new answer");
+  assert.equal(contents(chat).at(-1), "the new answer");
+  assert.deepEqual(seen, [true, true, true, true, true]);  // every request had the owner's task
+
+  // a summary that ends before the owner's message is still right, and stays
+  const again = stoppedTask();
+  again.summary = { text: "Summary of the older questions", upto: 10 };
+  p.state.chat = again;
+  round = 4;
+  p.regenerate();
+  assert.deepEqual(again.summary, { text: "Summary of the older questions", upto: 10 });
+  await until(() => !p.state.gen, "the second answer");
+});
+
+test("2: a summary that was being made while messages were taken out is not used", async () => {
+  const server = summaries();
+  const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api } });
+  const chat = fullishChat();
+  p.state.chat = chat;
+  const keep = Budget.pickKeep(chat, SMALL_ROOM);
+  assert.ok(keep > 4);
+  const run = p.compactChat(chat, "m", SMALL_ROOM);
+  chat.messages.splice(3);                                       // Edit of the 4th message (as editMessage does)
+  chat.messages.push(user("question 1, edited"));
+  server.calls[0].answer({ summary: "made from the messages before the edit" });
+  assert.equal(await run, false);
+  assert.equal(chat.summary, undefined);
+
+  // a message added at the end meanwhile changes nothing: that summary is used
+  const other = fullishChat();
+  p.state.chat = other;
+  const keep2 = Budget.pickKeep(other, SMALL_ROOM);
+  const run2 = p.compactChat(other, "m", SMALL_ROOM);
+  other.messages.push(bot("an answer"), user("one more"));
+  server.calls[1].answer({ summary: "the older part" });
+  assert.equal(await run2, true);
+  assert.deepEqual(other.summary, { text: "the older part", upto: keep2 });
+});
+
+// ---- 3 and 4: steps taken twice in one reply
+// Four results of 24,000 characters fill a room of 65,536 past 85%: the oldest are taken out before the next request.
+const SHOP = "2026-12-01,Shop 12,Dubai Mall,1250.50,AED,approved\n".repeat(470).slice(0, 24000);
+test("3: a result taken out to make room can be fetched again in the same reply; other repeats are still skipped", async () => {
+  const asked = ["a", "b", "c", "d", "a", "a"];  // a.txt again after it was taken out, then once more right away
+  let round = 0;
+  const ran = [];
+  const p = makePage({ hooks: { access: true,
+    streamReply: async (chat, msg) => {
+      const f = asked[round++];
+      if (f) msg.tool_calls = [{ name: "read_file", arguments: { path: "C:/shops/" + f + ".txt" } }];
+      else msg.content = "The four reports compared.";
+      return { used: 0 };
+    },
+    runTool: async (chat, call) => { ran.push(call.arguments.path); return { ok: true, content: SHOP, label: "Read" }; } } });
+  const chat = { id: "c1", model: "m", messages: [user("Compare the four shop reports", { at: 1765000000000 })] };
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the reply");
+  assert.equal(chat.messages[2].trimmed, true, "a.txt was taken out to make room");
+  assert.deepEqual(ran, ["C:/shops/a.txt", "C:/shops/b.txt", "C:/shops/c.txt", "C:/shops/d.txt", "C:/shops/a.txt"]);
+  const steps = chat.messages.filter((m) => m.role === "tool");
+  assert.equal(steps.length, 6);
+  assert.notEqual(steps[4].label, "Skipped: the same step again");
+  assert.equal(steps[5].label, "Skipped: the same step again");  // whole and just read: still refused
+  assert.equal(contents(chat).at(-1), "The four reports compared.");
+});
+
+test("4: steps skipped as the same step again do not make the reply look stuck; failed steps do", async () => {
+  const run = async (tool) => {
+    let round = 0;
+    const p = makePage({ hooks: { access: true, stuckOptions: () => ["thinker"], runTool: tool,
+      streamReply: async (chat, msg) => {
+        if (round < 3) msg.tool_calls = [{ name: "read_file", arguments: { path: "C:/x" + (tool.differ ? round : "") } }];
+        else msg.content = "Here it is.";
+        round++;
+        return { used: 0 };
+      } } });
+    const chat = { id: "c1", model: "m", messages: [user("Read x")] };
+    p.state.chat = chat;
+    p.startReply(chat);
+    await until(() => !p.state.gen, "the reply");
+    return chat;
+  };
+  const skipped = await run(async () => ({ ok: true, content: "x", label: "Read" }));
+  assert.equal(skipped.messages.filter((m) => /^Skipped/.test(m.label || "")).length, 2);
+  assert.equal(skipped.stuck, undefined);
+  const failing = Object.assign(async () => ({ ok: false, content: "This step failed: no", label: "This step did not work" }),
+    { differ: true });
+  const broken = await run(failing);
+  assert.deepEqual(broken.stuck && broken.stuck.why, ["steps"]);
+});
+
+// ---- 5: the stuck card's Send
+function stuckChat() {
+  return { id: "c1", model: "m", stuck: { why: ["steps"], n: 3 },
+    messages: [user("Why is the total wrong?"), bot("", { tool_calls: [] }), bot("I'm not sure.")] };
+}
+function stuckPage(answer) {
+  const asking = deferred();
+  const p = makePage({ hooks: { api: (path) => (path === "/api/pool/direct" ? asking.promise : Promise.reject(new Error(path))) } });
+  p.state.settings.pool.services = [{ name: "Groq", key: true }];
+  return { p, answer: () => asking.resolve(answer || { ok: true, content: "Answer from a free cloud model: 42", service: "Groq", model: "llama" }) };
+}
+const sendButton = (part) => part.children[2].children[0];
+test("5: the stuck card goes before free cloud help is asked, so a redraw cannot offer a second Send", async () => {
+  const { p, answer } = stuckPage();
+  const chat = stuckChat();
+  p.state.chat = chat;
+  const part = p.stuckAsk(chat);
+  const sent = sendButton(part).click();
+  assert.equal(chat.stuck, undefined);
+  assert.equal(p.saves.at(-1).stuck, undefined);  // saved without it
+  answer();
+  await sent;
+  assert.equal(contents(chat).at(-1), "Answer from a free cloud model: 42");  // nothing changed meanwhile: added
+  assert.equal(p.saves.at(-1).n, 4);
+});
+test("5: an answer that comes while a new reply is written is not pushed into it", async () => {
+  const { p, answer } = stuckPage();
+  const chat = stuckChat();
+  p.state.chat = chat;
+  const sent = sendButton(p.stuckAsk(chat)).click();
+  p.state.busy = true;                       // the owner sent a new message meanwhile
+  chat.messages.push(user("never mind, another question"));
+  const renders = p.renders.length, saves = p.saves.length;
+  answer();
+  await sent;
+  assert.deepEqual(contents(chat).slice(-1), ["never mind, another question"]);
+  assert.equal(p.renders.length, renders);   // the reply on screen is not drawn over
+  assert.equal(p.saves.length, saves);
+  assert.ok(p.toasts.some((t) => /not added/.test(t)));
+});
+test("5: an answer for a chat that was opened again is not saved over its newer copy", async () => {
+  const { p, answer } = stuckPage();
+  const chat = stuckChat();
+  p.state.chat = chat;
+  const sent = sendButton(p.stuckAsk(chat)).click();
+  p.state.chat = Object.assign({}, chat, { messages: chat.messages.concat(user("newer")) });  // opened again
+  const saves = p.saves.length;
+  answer();
+  await sent;
+  assert.equal(chat.messages.length, 3);
+  assert.equal(p.saves.length, saves);
+});
+test("5: when no free service answers, the card stays to try again", async () => {
+  const { p, answer } = stuckPage({ ok: false, content: "No free service answered (Groq: busy)." });
+  const chat = stuckChat();
+  p.state.chat = chat;
+  const part = p.stuckAsk(chat);
+  const sent = sendButton(part).click();
+  answer();
+  await sent;
+  assert.deepEqual(chat.stuck, { why: ["steps"], n: 3 });
+  assert.equal(part.children[3].textContent, "No free service answered (Groq: busy).");
+  assert.equal(sendButton(part).disabled, false);
+});
+
+// ---- 6: Auto and the note to carry on
+test("6: in Auto, Continue is routed on the owner's message, not on the note to carry on", async () => {
+  const routed = [];
+  const p = makePage({ hooks: { auto: true,
+    api: async (path, opts) => { if (path === "/api/route") { routed.push(opts.body); return { model: "coder" }; } throw new Error(path); } } });
+  p.state.models.push({ name: "coder", ctx: 65536, role: "coder" });
+  const task = "Write a python script that renames my photos by the date they were taken";
+  const chat = { id: "c1", model: "coder", messages: [user(task, { images: ["IMG"] }), bot("Here is the start", { stopped: true })] };
+  p.state.chat = chat;
+  p.resume();
+  await until(() => !p.state.gen, "the reply");
+  assert.equal(chat.messages[2].resume, true);
+  assert.equal(routed[0].text, task);
+  assert.equal(routed[0].vision, true);
+  assert.equal(chat.model, "coder");
+});
+test("6: Ask this in a new chat takes the owner's message, not the note", async () => {
+  const p = makePage();
+  p.state.chat = { id: "c1", model: "m", messages: [user("What is in my folder?"), bot("..."),
+    user("[The reply above was interrupted. Continue ...]", { mid: true, resume: true })] };
+  await p.askInNewChat();
+  assert.equal(p.els.input.value, "What is in my folder?");
+});
+test("6: a wake-up in Auto asks the router with the message being written, picture included", async () => {
+  const routed = [];
+  const p = makePage({ hooks: { auto: true,
+    api: async (path, opts) => { if (path === "/api/route") routed.push(opts.body); return { started: false, same: true }; } } });
+  p.state.engine = "up";
+  p.state.chat = { id: "c1", model: "m", messages: [user("hi"), bot("hello")] };
+  p.els.input.value = "what is this";
+  p.state.pending = ["IMG"];
+  await p.wakeModel();
+  assert.deepEqual(routed[0].messages.at(-1), { role: "user", attached: false, images: true });
+  assert.equal(routed[0].messages.length, 3);
+});
+
+// ---- 7: a message larger than the whole room
+test("7: a message larger than the room by itself: nothing is summarised, taken out or sent, and the error says why", async () => {
+  const msgs = [];
+  for (let i = 0; i < 20; i++) msgs.push(user("question " + i + " " + "words ".repeat(300), { at: 1765000000000 + i }),
+    bot("answer " + i + " " + "words ".repeat(600)));
+  msgs.push(callMsg("read_file", { path: "C:/log.txt" }), result("read_file", SHOP));
+  msgs.push(user("12:00:01 ERROR 0x8007 1234 5678\n".repeat(3400), { at: 1765100000000 }));
+  const chat = { id: "c1", model: "m", messages: msgs };
+  const p = makePage({ hooks: { access: true } });
+  assert.ok(Budget.messageTokens(msgs.at(-1)) / 1.3 + 4300 > 65536);  // too large even if counted 29% high
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the reply");
+  assert.equal(p.streamed, 0);
+  assert.deepEqual(p.paths, []);                                    // no summary was asked for
+  assert.ok(!chat.messages.some((m) => m.trimmed), "a result was taken out");
+  assert.equal(chat.summary, undefined);
+  assert.match(p.renders.at(-1).error, /larger than this model's whole memory/);
+  assert.deepEqual(p.notices, []);
+});
+
+test("7: a message only counted as too large is still tried (the count can come out 29% high)", async () => {
+  const big = user("12:00:01 ERROR 0x8007 1234 5678\n".repeat(2600), { at: 1765100000000 });
+  const n = Budget.messageTokens(big);
+  assert.ok(n + 4300 > 65536 && n / 1.3 + 4300 < 65536, "the test message counts " + n);
+  const chat = { id: "c1", model: "m", messages: [big] };
+  const p = makePage({ hooks: { access: true } });
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the reply");
+  assert.equal(p.streamed, 1);
+  assert.equal(chat.messages.at(-1).content, "An answer.");
+});
+
+// ---- 8: leaving a chat while its older part is summarised
+async function summarising() {
+  const server = summaries(async (path) => {
+    if (path.startsWith("/api/chats/")) return { id: path.slice(11), title: "Other", model: "m", messages: [user("hi")] };
+    throw new Error("no server for " + path);
+  });
+  const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api } });
+  const chat = fullishChat();
+  p.state.chat = chat;
+  p.state.engine = "up";  // so a wake-up of the model after the summary would be asked for
+  p.startReply(chat);
+  await until(() => server.calls.length === 1, "the summary after the reply");
+  return { p, chat, server };
+}
+test("8: a new chat opens at once while the summary after a reply is being made", async () => {
+  const { p, chat, server } = await summarising();
+  await quickly(p.newChat(), "New chat waited for the summary");
+  assert.equal(p.state.chat, null);
+  assert.equal(server.calls[0].signal.aborted, true);
+  await tick();
+  assert.equal(chat.summary, undefined);
+  assert.ok(!p.paths.includes("/api/warm"), "the chat that was left was woken");
+});
+test("8: another chat opens at once also while a reply waits for that summary", async () => {
+  const { p, server } = await summarising();
+  p.els.input.value = "B";
+  p.send();
+  await until(() => p.state.phase === "summarising", "the reply waits");
+  await quickly(p.openChat("c2"), "opening another chat waited for the summary");
+  assert.equal(p.state.chat.id, "c2");
+  assert.equal(p.streamed, 1);                 // the waiting reply was not sent
+  assert.equal(server.calls.length, 1);        // and no second summary was started for the chat left
+});
+test("8: opening the chat that is already open keeps its summary", async () => {
+  const { p, chat, server } = await summarising();
+  const opening = p.openChat("c1");
+  await tick();
+  assert.ok(!(server.calls[0].signal && server.calls[0].signal.aborted), "its summary was given up");
+  server.calls[0].answer({ summary: "The older part." });
+  await opening;
+  assert.equal(chat.summary.text, "The older part.");
+  assert.ok(p.saves.some((s) => s.chat === chat && s.chat.summary));
+});
+test("8: Stop ends a reply that waits for the summary; the summary goes on and is made once", async () => {
+  const { p, chat, server } = await summarising();
+  p.els.input.value = "B";
+  p.send();
+  await until(() => p.state.phase === "summarising", "the reply waits");
+  p.stop();
+  await quickly(until(() => !p.state.busy, "Stop"), "Stop waited for the summary");
+  assert.equal(server.calls[0].signal.aborted, false);
+  server.calls[0].answer({ summary: "The older part." });
+  await until(() => !p.state.gen && p.settling.get(chat) === undefined, "the summary");
+  assert.equal(server.calls.length, 1);
+  assert.equal(chat.summary.text, "The older part.");
+});
+
+// ---- 9: the free cloud help switch
+test("9: a refused switch keeps the server's reason, not 'no key is saved'", async () => {
+  const p = makePage({ hooks: { api: async () => { throw new Error("This can only be changed at the PC."); } } });
+  p.state.chat = { id: "c1", model: "m", messages: [] };
+  await p.switchPool(true);
+  assert.deepEqual(p.notes.at(-1), { text: "That could not be saved: This can only be changed at the PC.", bad: true });
+  const pc = makePage({ hooks: { api: async () => ({ pool: { services: [], chats: {} } }) } });  // taken, but no key
+  pc.state.chat = { id: "c1", model: "m", messages: [] };
+  await pc.switchPool(true);
+  assert.match(pc.notes.at(-1).text, /no key is saved/);
+});
+
+// ---- 13: the server sees which messages belong to the task before them
+test("13: the free cloud check sees messages written while it worked and the note to carry on", () => {
+  const p = makePage();
+  const chat = { id: "c1", messages: [user("task"), user("also this", { mid: true }), user("[carry on]", { mid: true, resume: true })] };
+  const sent = p.linkContext(chat, true);
+  assert.equal(sent[0].mid, undefined);
+  assert.equal(sent[0].resume, undefined);
+  assert.equal(sent[1].mid, true);
+  assert.equal(sent[1].resume, undefined);
+  assert.deepEqual([sent[2].mid, sent[2].resume], [true, true]);
+});
+
+(async () => {
+  let failed = 0;
+  for (const [name, run] of tests) {
+    try {
+      await run();
+      console.log("ok   " + name);
+    } catch (e) {
+      failed++;
+      console.log("FAIL " + name + "\n" + (e.stack || e));
+    }
+  }
+  console.log(failed ? failed + " of " + tests.length + " failed" : tests.length + " passed");
+  process.exit(failed ? 1 : 0);
+})();

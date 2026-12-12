@@ -153,6 +153,38 @@ class RunTests(Base):
         res = self.run_helper(model, clock=clock)
         self.assertLess(len(model.sent), helpers.MAX_STEPS + 1)
         self.assertIn("time", res["content"].lower())
+        # Code review, 12 Dec 2026: what it found is not thrown away; it reports once more, without tools
+        self.assertTrue(res["ok"])
+        self.assertNotIn("tools", model.sent[-1])
+        self.assertTrue(res["helper_steps"])
+
+    def test_out_of_time_before_any_step_says_so(self):
+        now = [0.0]
+
+        def clock():
+            now[0] += 1000
+            return now[0]
+
+        model = FakeModel(said("never"))
+        res = self.run_helper(model, clock=clock)
+        self.assertFalse(res["ok"])
+        self.assertEqual(model.sent, [])
+
+    def test_its_talk_stays_inside_the_models_room(self):
+        # Code review, 12 Dec 2026: results of 12,000 characters, 4 a round, outgrew the room; Ollama refused and
+        # the helper's work was lost
+        big = os.path.join(self.docs, "big.txt")
+        with open(big, "w", encoding="utf-8") as f:
+            f.write("line of the log\n" * 700)  # about 11,000 characters
+        model = FakeModel(*[calls(("read_file", {"path": big}))] * 6)
+        with mock.patch.object(helpers, "ROOM", lambda m: 6000):
+            res = self.run_helper(model)
+        self.assertTrue(res["ok"])
+        for payload in model.sent:
+            self.assertLessEqual(helpers._tokens(payload["messages"], payload.get("tools") or []), 6000 * 0.8)
+        self.assertNotIn("tools", model.sent[-1])  # it had to write its report early
+        self.assertLess(len(model.sent), helpers.MAX_STEPS + 1)
+        self.assertIn("shortened to make room", str(model.sent[-1]["messages"]))
 
     def test_a_long_report_is_cut(self):
         res = self.run_helper(FakeModel(said("x" * (helpers.REPORT_CHARS * 2))))
@@ -192,6 +224,7 @@ class ServerTests(Base):
     def test_the_server_wires_the_engine(self):
         import server
         self.assertIs(self.was, server.helper_call)
+        self.assertIs(helpers.ROOM, server.room_for)
 
     def test_a_round_gets_the_models_room_and_stops_the_wake_up(self):
         import server
@@ -202,8 +235,14 @@ class ServerTests(Base):
             reply = server.helper_call({"model": "mimo-v2.6:9b", "messages": [], "stream": False, "think": False})
         self.assertEqual(reply, {"content": "hi"})
         self.assertEqual(sent[0]["options"]["num_ctx"], server.room_for("mimo-v2.6:9b"))
+        self.assertNotIn("num_batch", sent[0]["options"])  # spec 036: the engine's own read batch
         self.assertIs(sent[0]["truncate"], False)
         self.assertEqual(sent[0]["keep_alive"], server.keep_for("mimo-v2.6:9b"))
+        with mock.patch.object(server, "_ollama_chat", lambda body: sent.append(body) or {"message": {"content": "hi"}}), \
+                mock.patch.object(server, "free_other_models", lambda m: None):
+            server.helper_call({"model": "qwen4-uncensored:35b", "messages": [], "stream": False, "think": False})
+        self.assertEqual(sent[1]["options"], server.model_options("qwen4-uncensored:35b"))
+        self.assertEqual(sent[1]["options"]["num_batch"], 4096)
         self.assertEqual(stopped, ["mimo-v2.6:9b"])
 
     def test_the_server_sees_when_the_page_has_gone(self):

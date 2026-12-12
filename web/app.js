@@ -615,7 +615,7 @@
       tip = "Ollama started without the graphics card, so every answer is many times slower. Restarting Ollama fixes it.";
     } else if (state.engine === "up" && state.waking && (state.waking === model || isAuto())) {  // Auto: whichever it picked
       cls = "busy"; text = "Waking up";
-      tip = "You started to write, so the model is loading and reading this chat. Your answer then starts at once.";
+      tip = "The model is loading and reading this chat, so your answer starts at once.";
     } else if (state.engine === "up" && model in state.loaded && state.onCard[model] < 100 && state.tooBig.includes(model)) {
       // A model that needs more memory than the card has: this is how it always runs, not a fault, and nothing
       // the owner could close would change it. How fast it answers depends on the model (the one measured on
@@ -634,7 +634,8 @@
     } else if (state.engine === "up") {
       text = "Resting";
       const info = modelInfo(model);
-      tip = "The model is put away after " + ((info && info.keep) || 5) + " minutes without use. It wakes up as soon as you start to write.";
+      tip = "The model is put away after " + ((info && info.keep) || 5) + " minutes without use. It wakes up when you open a chat "
+        + "or start to write (while a game or video holds the graphics card: when you start to write).";
     }
     els.status.className = "status " + cls;
     els.status.title = (tip ? tip + "\n" : "") + "Click to see what runs in the background";
@@ -763,6 +764,7 @@
   let statusTimer = 0;
   async function refreshStatus() {
     clearTimeout(statusTimer);
+    const was = state.engine;
     try {
       const s = await api("/api/status");
       state.engine = s.engine;
@@ -781,6 +783,8 @@
     renderModelControls();
     cardNote();
     statusTimer = setTimeout(refreshStatus, state.engine !== "up" ? 3000 : state.waking ? 1500 : 15000);
+    // spec 036: the page opened (or Ollama came back) with the message box focused: the model gets ready
+    if (was !== "up" && state.engine === "up" && document.activeElement === els.input) readySoon();
   }
 
   // Ollama started without the graphics card (it did after updating itself on 10 Dec 2026): every model then
@@ -1125,15 +1129,19 @@
     renderChip();
   }
 
+  // True if the server took the change; if not, its reason is shown.
   async function changeSettings(change) {
     accessNote("");
+    let ok = true;
     try {
       state.settings = await api("/api/settings", { method: "PUT", body: change });
     } catch (e) {
       accessNote("That could not be saved: " + e.message, true);
+      ok = false;
     }
     renderAccess();
     renderChip();
+    return ok;
   }
 
   // Opens the normal Windows folder window (the server shows it), so only a person can choose.
@@ -2404,7 +2412,9 @@
     }
     if (!state.chat) return;
     const id = state.chat.id;
-    await changeSettings({ pool_chat: { chat: id, on } });
+    // Refused (the server was not reached, or the page is on the phone): its own reason stays, not "no key"
+    // (code review, 12 Dec 2026).
+    if (!(await changeSettings({ pool_chat: { chat: id, on } }))) return;
     const now = poolOn(state.chat);
     if (on && !now) accessNote("Free cloud help could not be turned on: no key is saved.", true);
     else if (now === on) toast(on ? "Free cloud help is on in this chat. Each question waits for your Send." : "Free cloud help is off in this chat.");
@@ -4245,7 +4255,8 @@
 
   // The files/web rule refused a step: carry the owner's last question to a fresh chat.
   async function askInNewChat() {
-    const asked = state.chat && state.chat.messages.slice().reverse().find((m) => m.role === "user");
+    // the owner's own last message: a note to carry on (spec 025) is the app's (code review, 12 Dec 2026)
+    const asked = state.chat && state.chat.messages.slice().reverse().find((m) => m.role === "user" && !m.resume);
     await newChat();
     if (asked) {
       els.input.value = asked.content;
@@ -4265,6 +4276,11 @@
       ? { role: "tool", tool_name: m.tool_name, ok: m.ok !== false, allowed: m.allowed === true,
         content: m.tool_name === "web_search" || all ? m.content : "", ...(m.private === true ? { private: true } : {}) }
       : { role: "user", content: m.content, attached: !!(m.files && m.files.length),
+        images: !!(m.images && m.images.length),  // a picture keeps the chat private too (review, 12 Dec 2026)
+        // A message written while the model worked (spec 024) and the note to carry on (spec 025) belong to the
+        // task before them: the server counts the free cloud questions of one message across them (code review,
+        // 12 Dec 2026).
+        ...(m.mid === true ? { mid: true } : {}), ...(m.resume === true ? { resume: true } : {}),
         ...(all && m.files && m.files.length ? { read: m.files.map((f) => f.text || "") } : {}) }));
 
   async function runTool(chat, call, row, signal) {
@@ -4587,31 +4603,55 @@
     said.setAttribute("role", "status");
     said.hidden = true;
     const lock = (on) => { send.disabled = cancel.disabled = field.disabled = on; };
+    const stuck = chat.stuck;
     send.addEventListener("click", async () => {
       const question = field.value.trim();
       if (!question) { field.focus(); return; }
+      if (state.busy || state.chat !== chat) return;  // a reply has started: it draws the chat again
       lock(true);
       said.hidden = false;
       said.classList.remove("bad");
       said.textContent = "Asking a free cloud model. This can take up to two minutes.";
+      // The card goes now, so that a redraw while it asks cannot show it again for a second Send (code review,
+      // 12 Dec 2026).
+      const n = chat.messages.length;
+      delete chat.stuck;
+      saveChat(chat);
       let res;
       try {
         res = await api("/api/pool/direct", { method: "POST", body: { chat: chat.id, question, messages: linkContext(chat, true) } });
       } catch (e) {
         res = { ok: false, content: e.message };
       }
+      // The message box stays usable while it asks (up to two minutes). The answer joins the chat only if that
+      // chat is still the one on screen, no reply is being written and nothing was added: otherwise it would land
+      // in the middle of a reply, or an older copy of the chat would be saved over a newer one (code review,
+      // 12 Dec 2026).
+      const fresh = state.chat === chat && !state.busy && chat.messages.length === n;
       if (!res.ok) {
-        said.textContent = res.content || res.label || "No free service answered.";
+        const why = res.content || res.label || "No free service answered.";
+        if (fresh && !chat.stuck) { chat.stuck = stuck; saveChat(chat); }  // the card stays, to try again
+        if (!part.isConnected) {  // drawn again meanwhile: said here instead
+          toast(why);
+          if (fresh) renderThread({ keepScroll: true });
+          return;
+        }
+        said.textContent = why;
         said.classList.add("bad");
         lock(false);
         return;
       }
-      delete chat.stuck;
+      view.learned = null;  // the answer is kept as an example (spec 034)
+      if (!fresh) {
+        // The chat is left as it is; the server kept the answer as an example (spec 034), so it is not lost.
+        toast("The free cloud model answered, but this chat changed meanwhile, so the answer was not added to it. "
+          + "It is kept in Access, What it learned.", { label: "Show", run: async () => { await openAccess(); showTab("learned", true, "examples"); } });
+        return;
+      }
       chat.messages.push({ role: "assistant", content: res.content, model: res.service + " · " + res.model });
       chat.updated = Date.now();
+      renderThread();  // at once, while the chat is still as checked above
       await saveChat(chat);
-      view.learned = null;  // the answer is kept as an example (spec 034)
-      if (state.chat === chat) renderThread();
     });
     cancel.addEventListener("click", () => renderThread({ keepScroll: true }));
     part.append(note, field, actions, said);
@@ -4758,6 +4798,7 @@
   async function generate(chat) {
     const ctrl = new AbortController();
     state.abort = ctrl;
+    const leave = chatWork.signal;  // the owner leaves this chat: the summary after the reply is given up
     setBusy(true);
     setPhase("replying");
     await Promise.all([loadSettings(), refreshStatus()]);  // the switches and the loaded model as they are right now
@@ -4768,7 +4809,9 @@
       chat.model = once;
       renderModelControls();
     } else if (isAuto()) {
-      const asked = chat.messages.slice().reverse().find((m) => m.role === "user");
+      // The owner's own last message decides. The note to carry on (spec 025) is the app's: with its 31 words
+      // it sent every Continue of a Coder or Thinker task to the Everyday model (code review, 12 Dec 2026).
+      const asked = chat.messages.slice().reverse().find((m) => m.role === "user" && !m.resume);
       try {
         const route = await api("/api/route", { method: "POST", body: {
           text: asked ? asked.content : "", current: chat.model, vision: !!(asked && asked.images && asked.images.length),
@@ -4786,25 +4829,45 @@
     }
     const tools = anyAccess() || poolOn(chat);
     let room = roomFor(model);
-    if (settling.has(chat)) {
+    if (settling.has(chat) && !ctrl.signal.aborted) {
       // Room is still being made after the last reply (its older part is being summarised): wait for that,
-      // or the same part would be summarised twice.
+      // or the same part would be summarised twice. Stop ends the wait; the summary goes on (code review,
+      // 12 Dec 2026: Stop did nothing until the summary was done).
       setPhase("summarising");
-      await settling.get(chat);
+      await new Promise((go) => {
+        settling.get(chat).then(go, go);
+        ctrl.signal.addEventListener("abort", go, { once: true });
+      });
       setPhase("replying");
     }
     let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false;
     let failedSteps = 0, ranOut = false, escalated = false;  // spec 035: signs that the model is stuck
     const done = new Set();  // steps already taken in this reply (name + arguments)
+    const stepKey = (call) => call.name + " " + JSON.stringify(call.arguments || {});
 
     for (let round = 0; ; round++) {
+      if (ctrl.signal.aborted) break;  // stopped while it waited for the summary
       setPhase("replying");
       // The first round shows the new message; later rounds (after tool steps) keep the owner's place if they
       // scrolled up to read (bug thinking-autoscroll).
       renderThread(round > 0 ? { keepScroll: true } : {});
+      if (alone(chat, room, true)) {
+        // The owner's message is surely larger than the model's whole room by itself: making room cannot help, so
+        // nothing is taken out or summarised (code review, 12 Dec 2026: the whole older chat was summarised for
+        // nothing) and nothing is sent. The error says why. A message that might fit is tried as before.
+        failed = { code: "too_long", alone: true };
+        break;
+      }
       // Spec 021: the request has to fit in the model's room, or the engine refuses it. If the chat is still
       // too large after room was made, this is the last round: no more steps, an answer with what there is.
+      const whole = chat.messages.filter((m) => m.role === "tool" && !m.trimmed);
       const full = await makeRoom(chat, model, room, ctrl.signal);
+      // A result taken out to make room tells the model to take its step again if it needs it: that step is no
+      // longer "the same step again" (code review, 12 Dec 2026: it was refused, so it could not be read again).
+      for (const m of whole) {
+        const owner = m.trimmed && Budget.callOf(chat.messages, chat.messages.indexOf(m));
+        if (owner) done.delete(stepKey(owner.call));
+      }
       if (ctrl.signal.aborted) break;
       // The last round ("finish") asks for the answer with the same request plus a closing line, so the engine
       // reads nothing again (spec 029); a step the model asks for anyway is not run, and it is asked once more
@@ -4846,8 +4909,7 @@
       if (failed && failed.code === "too_long") {
         // Given up. If the owner's last message is larger than the room by itself, the error says that:
         // a new chat would not help. Worked out from the text, so only the wording depends on it.
-        const asked = chat.messages[chat.messages.length - 1];
-        failed.alone = !!room && !!asked && asked.role === "user" && Budget.messageTokens(asked) + fixedCost(chat) > room;
+        failed.alone = alone(chat, room);
       }
       const lastRound = mode === "finish" || mode === "final";
       const calls = !lastRound && !r.aborted && !r.failed && msg.tool_calls && msg.tool_calls.length ? msg.tool_calls : null;
@@ -4895,7 +4957,7 @@
       const rows = renderThread();
       let cancelled = false;
       for (let i = 0; i < calls.length; i++) {
-        const key = calls[i].name + " " + JSON.stringify(calls[i].arguments || {});
+        const key = stepKey(calls[i]);
         const res = cancelled
           ? { ok: false, content: "The user stopped this step.", label: "Stopped" }
           : done.has(key)
@@ -4909,8 +4971,10 @@
         const step = { role: "tool", tool_name: calls[i].name, content: String(res.content || ""), label: String(res.label || ""), ok: res.ok === true };
         if (res.allowed === true) step.allowed = true;  // a web step the owner allowed on its card (spec 010)
         if (res.private === true) step.private = true;  // spec 034: an example from a chat that read your files
+        // A step skipped as the same step again did not fail: the app did not run it (counted, two skips showed
+        // the stuck card for no real reason: code review, 12 Dec 2026).
         if (step.tool_name === "ask_free_model" && res.allowed === true) escalated = true;  // spec 035
-        else if (!step.ok && !res.cancelled && !/^(You did not|Refused|Stopped|The approval ran out)/.test(step.label)) failedSteps++;
+        else if (!step.ok && !res.cancelled && !/^(You did not|Refused|Stopped|The approval ran out|Skipped)/.test(step.label)) failedSteps++;
         if (Array.isArray(res.plan)) step.plan = res.plan;  // spec 023: the checklist above the message box
         else if (!newestPlan(chat) && stepsThisTask(chat) === 1) {
           // Spec 023: small models often skip the plan (measured 11 Dec 2026: mimo-v2.6 never called it). At the
@@ -4949,11 +5013,15 @@
       if (failed && answered) toast(friendlyError(failed));
     }
     await refreshStatus();
-    const job = settle(chat, model, room, error);
+    const full = room ? Budget.estimate(chat, fixedCost(chat)) : 0;
+    const job = settle(chat, model, room, error, leave);
     settling.set(chat, job);  // a message sent meanwhile waits for it (see the top of generate)
     const smaller = await job;
     if (settling.get(chat) === job) settling.delete(chat);
-    if (state.chat !== chat) return;
+    if (state.chat !== chat || leave.aborted) return;
+    // Spec 036: room was made (old results shortened or the older part summarised), so the start of the next
+    // request is new: the model reads it now instead of after the owner's next message.
+    if (full && Budget.estimate(chat, fixedCost(chat)) < full) wakeModel(false, true);
     if (cut && answered) {
       showNotice(smaller ? "The answer stopped early because this chat's memory was full. Room has been made now: ask the model to continue."
         : "The answer stopped early because this chat's memory is full. Start a new chat to go on.");
@@ -4980,19 +5048,27 @@
   }
 
   // `picked`: the owner just picked this model in the menu, which says as much as starting to write.
-  async function wakeModel(picked) {
+  // `ready` (spec 036): the owner opened a chat, clicked into the message box or came back to the app. That
+  // wakes the model before the first word, so a model that takes long to load (Qwen4: about 22 s, then the
+  // chat) is ready sooner. The server skips it while a game or video holds the graphics card.
+  async function wakeModel(picked, ready) {
     if (state.busy || state.engine !== "up" || state.card === "lost") return;
+    if (ready && document.hidden) return;
     const draft = els.input.value.trim();
-    if (!picked && !draft && !state.pending.length && !state.pendingFiles.length && !recorder.active) return;
+    if (!picked && !ready && !draft && !state.pending.length && !state.pendingFiles.length && !recorder.active) return;
     const chat = state.chat;
     let model = currentModel();
     if (isAuto()) {
       // Which model Auto will pick, from what is written so far. If the finished message goes to another
-      // one, the server gives this wake-up up at once.
+      // one, the server gives this wake-up up at once. Asked as generate asks it: the outline holds the message
+      // being written, so a picture or document waiting in the box keeps the chat on this PC (code review,
+      // 12 Dec 2026: without it Auto could pick Cloud here, which is never woken, while the message went to a
+      // model on this PC).
+      const next = { role: "user", images: state.pending, files: state.pendingFiles };
       try {
         const route = await api("/api/route", { method: "POST", body: {
           text: draft, current: chat ? chat.model : "", vision: state.pending.length > 0,
-          messages: chat ? chat.messages.map(outline) : [],
+          messages: (chat ? chat.messages : []).concat(next).map(outline),
         } });
         if (route.model) model = route.model;
       } catch { return; }
@@ -5008,6 +5084,7 @@
     }
     const info = modelInfo(model);
     if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
+    if (ready && !picked && !draft) body.soft = true;
     warmedFor = key;
     warmedAt = Date.now();
     try {
@@ -5017,10 +5094,22 @@
         renderStatus();
         clearTimeout(statusTimer);
         statusTimer = setTimeout(refreshStatus, 1500);  // "Waking up" until the server says it is done
-      } else if (r.why === "replying") {
+      } else if (!r.same) {
+        // Not now (a reply is being written, a game holds the graphics card, or another chat or model is being
+        // woken): the next words ask again (spec 036).
         warmedFor = "";
       }
     } catch { warmedFor = ""; }
+  }
+
+  // Spec 036: the message box got the focus (a chat was opened, the owner clicked into it, or the app came back
+  // to the front with the box focused). Not at once: passing through does not load a model.
+  let readyTimer = 0;
+  function readySoon() {
+    clearTimeout(readyTimer);
+    readyTimer = setTimeout(() => {
+      if (document.activeElement === els.input && !document.hidden) wakeModel(false, true);
+    }, 700);
   }
 
   // ---- long chats (spec 012, 021): the chat is kept inside the model's room. The counting is in budget.js.
@@ -5040,6 +5129,17 @@
   // each reply; until the first one, a number measured on 10 Dec 2026 with every access on.
   function fixedCost(chat) {
     return Number.isInteger(chat.fixed) && chat.fixed > 0 ? chat.fixed : anyAccess() ? 4300 : 200;
+  }
+
+  // The owner's newest message is larger than the model's whole room by itself (with the app's own part), so no
+  // room made in the rest of the chat can help. Worked out from the text (code review, 12 Dec 2026). `sure`: even
+  // if the count came out as high as it can (up to 29% over the engine's count, budget.js), so a message that
+  // might still fit is tried, not refused.
+  function alone(chat, room, sure) {
+    const last = chat.messages[chat.messages.length - 1];
+    if (!room || !last || last.role !== "user") return false;
+    const n = Budget.messageTokens(last);
+    return (sure ? n / 1.3 : n) + fixedCost(chat) > room;
   }
 
   // Results of earlier steps leave the model's memory until `need` tokens are free. The chat keeps showing
@@ -5073,14 +5173,21 @@
   }
 
   // After a reply that left the room more than 70% full: the same, so the next message has room. True if the
-  // chat is under that line again (or was).
-  async function settle(chat, model, room, error) {
+  // chat is under that line again (or was). `signal`: the owner left the chat, and its summary is given up
+  // (code review, 12 Dec 2026: opening another chat waited for it).
+  async function settle(chat, model, room, error, signal) {
     if (!room) return true;
+    // The summary after the reply before may still be under way (this reply was stopped while it waited for
+    // it): that one comes first, or the same part would be summarised twice.
+    if (settling.has(chat)) await settling.get(chat);
     const base = fixedCost(chat);
     const over = () => Budget.estimate(chat, base) > room * Budget.AFTER_REPLY;
     if (!over()) return true;
+    // Nothing is made smaller for a message that is larger than the room by itself: it has to change first,
+    // and summarising the older part would be for nothing (code review, 12 Dec 2026).
+    if ((signal && signal.aborted) || alone(chat, room)) return false;
     takeOut(chat, Budget.estimate(chat, base) - room * Budget.TRIM_TO, undefined, error);
-    if (over()) await compactChat(chat, model, room, undefined, error);
+    if (over()) await compactChat(chat, model, room, signal, error);
     return !over();
   }
 
@@ -5113,6 +5220,7 @@
     const from = summaryStart(chat);
     const keep = Budget.pickKeep(chat, room);
     if (keep < 0) return false;  // nothing old enough to summarise
+    const first = chat.messages[keep], before = chat.summary;  // where the kept part starts, and what it follows
     const sameChat = () => state.chat === chat;
     if (sameChat()) setPhase("summarising");
     try {
@@ -5120,6 +5228,10 @@
         model, summary: from ? chat.summary.text : "", messages: chat.messages.slice(from, keep).map(wire),
       } });
       if (!res.summary) return false;
+      // Messages were taken out while the model summarised (Edit, Try again, Start over), or another summary
+      // came first: this one no longer fits the chat and is not used (code review, 12 Dec 2026: it hid the
+      // owner's new question and steps in the middle of the next reply). Messages added at the end change nothing.
+      if (chat.messages[keep] !== first || chat.summary !== before) return false;
       chat.summary = { text: res.summary, upto: keep };
       // the room is emptier now: worked out from the text until the next reply is counted by the engine
       chat.used = Budget.rough(chat, fixedCost(chat));
@@ -5156,16 +5268,25 @@
     state.gen = gen;
   }
 
-  async function stop() {
+  // `leaving` (another chat or a new one is opened, or this one is deleted): the summary that may follow the
+  // reply is given up too, so the click does not wait for it (code review, 12 Dec 2026: such clicks did
+  // nothing for minutes, then all ran at once). The server finishes it anyway, but nothing comes of it: its
+  // chat object is no longer on screen, and a later save of it could overwrite newer messages.
+  let chatWork = new AbortController();
+  async function stop(leaving) {
     speaker.stop();
     if (state.abort) state.abort.abort();
+    if (leaving) {
+      chatWork.abort();
+      chatWork = new AbortController();
+    }
     if (state.gen) await state.gen;
   }
 
   // Spec 024: the owner's messages written while the assistant works. Shown at once under the steps; they join
   // the chat at the next step, so the model reads them before it goes on. Any left when it is done (or
   // stopped) are sent then as a new message.
-  const queued = [];  // { chat: id, msg }
+  const queued = [];  // { chat: id, msg, text: what the owner typed (msg.content may be words put in for an attachment) }
   function takeBox() {
     const text = els.input.value.trim();
     const images = state.pending.slice();
@@ -5186,7 +5307,7 @@
     if (!state.busy || !state.chat || recorder.active) return false;
     const taken = takeBox();
     if (!taken) return false;
-    queued.push({ chat: state.chat.id, msg: taken.msg });
+    queued.push({ chat: state.chat.id, msg: taken.msg, text: taken.text });
     renderThread({ keepScroll: true });
     updateSend();
     return true;
@@ -5204,34 +5325,48 @@
   }
   // The reply is over: what still waits for the open chat is sent now; for another chat it is put back in the box.
   function sendQueued() {
+    // Another reply is being written (one sent while this reply's older part was summarised): it takes the
+    // waiting messages at its next step, or sends them when it is over (code review, 12 Dec 2026: they were
+    // cleared here and lost).
+    if (state.busy) { updateSend(); return; }
     const chat = state.chat, mine = chat ? queued.filter((q) => q.chat === chat.id) : [];
     const lost = queued.filter((q) => !chat || q.chat !== chat.id);
     queued.length = 0;
-    if (lost.length && !els.input.value.trim()) {
-      els.input.value = lost.map((q) => q.msg.content).join("\n\n");
-      autoGrow();
+    if (lost.length) {
+      putBack(lost);
       toast("Your message was not sent: the chat changed. It is back in the message box.");
     }
-    if (!mine.length || state.busy) { updateSend(); return; }
+    if (!mine.length) { updateSend(); return; }
     for (const q of mine) chat.messages.push(q.msg);
     chat.updated = Date.now();
     saveChat(chat);
     startReply(chat);
   }
+  // Waiting messages that are not sent go back into the message box with their pictures and documents, before
+  // what the box holds now (code review, 12 Dec 2026: the pictures and documents were dropped, and so was the
+  // text when the box was not empty).
+  function putBack(list) {
+    const words = list.map((q) => q.text).filter(Boolean);
+    const now = els.input.value.trim();
+    if (words.length) els.input.value = words.concat(now ? [now] : []).join("\n\n");
+    for (const q of list) {
+      state.pending.push(...(q.msg.images || []));
+      state.pendingFiles.push(...(q.msg.files || []));
+    }
+    autoGrow();
+    renderPending();  // (and the Send button)
+  }
   function dropQueued() {
     if (!queued.length) return;
-    const words = queued.map((q) => q.msg.content).join("\n\n");
-    queued.length = 0;
-    if (!els.input.value.trim()) { els.input.value = words; autoGrow(); }
-    updateSend();
+    putBack(queued.splice(0));
   }
   function cancelQueued(q) {
     const i = queued.indexOf(q);
     if (i < 0) return;
     queued.splice(i, 1);
-    if (!els.input.value.trim()) { els.input.value = q.msg.content; autoGrow(); els.input.focus(); }
+    putBack([q]);
+    els.input.focus();
     renderThread({ keepScroll: true });
-    updateSend();
   }
 
   function send() {
@@ -5263,8 +5398,20 @@
   function regenerate() {
     const chat = state.chat;
     if (state.busy || !chat) return;
+    const was = chat.messages.length;
     // back to the owner's last own message (a note to carry on, spec 025, is not one)
     while (chat.messages.length && !(chat.messages[chat.messages.length - 1].role === "user" && !chat.messages[chat.messages.length - 1].resume)) chat.messages.pop();
+    // A summary that reaches that message summarised the answer being replaced (it can end at a note to carry
+    // on): kept, it came back in the middle of the new reply and hid the owner's question and the new steps
+    // (code review, 12 Dec 2026). As after Edit, the engine's last count covered what is gone: worked out again.
+    const last = chat.messages.length - 1;
+    const dropped = !!chat.summary && chat.summary.upto > last;
+    if (dropped) delete chat.summary;
+    if (dropped || chat.messages.length < was) {
+      chat.used = Budget.rough(chat, fixedCost(chat));
+      chat.counted = chat.messages.length;
+      workedOut.add(chat);
+    }
     if (!chat.messages.length) { renderThread(); return; }
     if (!modelInfo(chat.model)) chat.model = currentModel();
     if (!chat.model) { toast("Ollama is not ready yet. Try again in a few seconds."); renderThread(); return; }
@@ -5279,7 +5426,7 @@
 
   async function openChat(id) {
     dropQueued();  // spec 024: not sent into the chat being left
-    await stop();
+    await stop(!state.chat || state.chat.id !== id);  // the open chat again: its summary is kept, and waited for
     state.pick = "";
     try {
       state.chat = await api("/api/chats/" + id);
@@ -5322,7 +5469,7 @@
 
   async function newChat() {
     dropQueued();  // spec 024: not sent into the chat being left
-    await stop();
+    await stop(true);
     state.pick = "";
     state.chat = null;
     renderChip();
@@ -5337,7 +5484,7 @@
 
   async function deleteChat(c) {
     const wasOpen = !!state.chat && state.chat.id === c.id;
-    if (wasOpen) { dropQueued(); await stop(); }
+    if (wasOpen) { dropQueued(); await stop(true); }
     try {
       await api("/api/chats/" + c.id, { method: "DELETE" });
     } catch (e) {
@@ -5657,6 +5804,8 @@
     if (state.busy) { if (!queueMessage()) stop(); } else send();
   });
   els.input.addEventListener("input", () => { autoGrow(); updateSend(); wakeSoon(); });
+  els.input.addEventListener("focus", readySoon);  // spec 036
+  window.addEventListener("focus", () => { if (document.activeElement === els.input) readySoon(); });
   els.workingBar.addEventListener("click", () => { scrollToEnd(); renderWorking(); });
   els.input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -5754,7 +5903,11 @@
     if (els.app.classList.contains("side-open")) closeSide();
     else if (state.busy) stop();
   });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshStatus(); loadSettings(); pollBackground(); } });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    refreshStatus(); loadSettings(); pollBackground();
+    if (document.activeElement === els.input) readySoon();  // spec 036: back in the app, the model gets ready
+  });
   // spec 027: the status opens the Background section (Ctrl+K "Show background tasks" does the same)
   els.status.classList.add("clickable");
   els.status.addEventListener("click", showBackground);

@@ -292,8 +292,25 @@ class CardTests(Base):
         self.assertEqual(self.tool(messages=[said("hi", attached=True)])["label"],
                          "Refused: only Google Gemini has a key, and this chat read your files")
         self.assertEqual(self.tool()["to"], ["Google Gemini"])  # a plain chat may use it
+        # Code review, 12 Dec 2026: a command's output, a picture and a stopped command's output count too
+        for messages in ([said("read it"), step("run_command", "salary 9,000 AED")],
+                         [said("what is this?", images=True)],
+                         [said("go"), step("run_command", "Stopped. Output so far: salary 9,000", ok=False)],
+                         [said("disk?"), step("pc_info", "PC name DESKTOP-1")]):
+            self.assertEqual(self.tool(messages=messages)["label"],
+                             "Refused: only Google Gemini has a key, and this chat read your files", messages)
+        self.assertEqual(self.tool(messages=[said("go"), step("run_command", "refused", ok=False)])["to"],
+                         ["Google Gemini"])  # a refused command brought nothing into the chat
         pool.set_key("groq", KEY)
         self.assertEqual(self.tool(messages=private)["to"], ["Groq"])
+
+    def test_the_card_count_goes_on_across_notes_of_the_same_task(self):
+        # Code review, 12 Dec 2026: a message written while the model worked (spec 024) or the note to carry on
+        # (spec 025) started the count of 2 cards again
+        self.turn_on()
+        twice = [said("hard one"), step("ask_free_model", "a"), said("also this", mid=True),
+                 step("ask_free_model", "b"), said("Carry on.", resume=True)]
+        self.assertEqual(self.tool(messages=twice)["label"], "Refused: enough questions for one message")
 
     def test_the_tool_is_offered_with_every_access_switch_off(self):
         self.allow()  # all off
@@ -394,6 +411,18 @@ class AnswerTests(Base):
         out = pool.answer(self.card(messages=[said("look"), step("search_mail", "mail")]), True)
         self.assertFalse(out["ok"])
         self.assertFalse([c for c in self.net.calls if c["url"].startswith(GEMINI)])
+
+    def test_the_answer_is_kept_as_private_as_its_chat(self):
+        # Code review, 12 Dec 2026: answers were always kept as not private, so a chat that uses the web could
+        # be given what a file chat asked (spec 034)
+        import learned
+        self.turn_on()
+        self.net.lists[GROQ] = listing("openai/gpt-oss-120b")
+        self.net.answers[(GROQ, "openai/gpt-oss-120b")] = [reply("First."), reply("Second.")]
+        self.assertTrue(pool.answer(self.card(messages=[said("look"), step("read_file", "notes")]), True)["ok"])
+        self.assertTrue(pool.answer(self.card(), True)["ok"])
+        kept = {x["answer"]: x["private"] for x in learned._load()["examples"]}
+        self.assertEqual(kept, {"First.": True, "Second.": False})
 
     def test_each_card_works_once_and_runs_out(self):
         self.turn_on()

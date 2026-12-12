@@ -682,6 +682,16 @@ class PlanTests(Base):  # spec 023
         self.assertIn("Never tell the user to run a command themselves", prompt)
         self.assertEqual(t.COMMAND_SECONDS, 180)
 
+    def test_a_sum_too_large_to_work_out_does_not_stop_the_reply(self):
+        # Code review, 12 Dec 2026: OverflowError and the like came out of calculate as an error of the server
+        import exact_tools
+        for error in (OverflowError("int too large"), ValueError("too many digits"), ArithmeticError("overflow")):
+            with mock.patch.object(exact_tools, "calculate", side_effect=error):
+                res = t.run_tool("calculate", {"expression": "2 ** 10 ** 400"}, [])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["label"], "Could not work that out")
+            self.assertIn("too large", res["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

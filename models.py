@@ -53,9 +53,18 @@ FOLLOW_UP_WORDS = 25
 # room, about 31% of it on the card and the rest on the processor. That split and its speed do not depend on
 # the room: at 64K with 47,300 tokens in it, it read 1,500 tokens/s and wrote 43/s (48 to 52 at 16K), with the
 # card at 11.6 GB and about 6 GB of the PC's 31 GB of memory left free. With 16K the app's own instructions
-# (4,400 tokens for it) took a quarter of the room, so it gets 64K. Its own Modelfile sets the read batch.
+# (4,400 tokens for it) took a quarter of the room, so it gets 64K. Its own Modelfile sets the read batch (2048);
+# the app asks for 4096 (BATCH_BY_MODEL below).
 CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152,
                 "qwen4-uncensored:35b": 65536}
+# Spec 036, the read batch (how many tokens the engine reads in one go), measured 12 Dec 2026 on the idle PC with
+# a 32,000-token chat, the model loaded fresh each time:
+#   qwen4 2048 (its Modelfile): reads 1,142 and 1,148 tokens/s; 4096: 1,292 and 1,307 (13% faster, 3 s less
+#     for this chat), writes 41 tokens/s either way, 31% vs 30% of it on the card, 192 MiB more of the card.
+#   gemma4, mimo, bonsai at 512 (Ollama's default) vs 2048: no gain (2,559 vs 2,462; 4,112 vs 4,054; 1,306 vs
+#     1,194 tokens/s) and bonsai no longer fit on the card (92%), so they keep the default.
+# Every request of the app to a model sends the same batch: a different one makes Ollama load the model again.
+BATCH_BY_MODEL = {"qwen4-uncensored:35b": 4096}
 CLOUD_CTX = 128000  # a cloud model's room when Ollama does not say (the page needs one to know when a chat is long)
 
 _THINK = re.compile(
@@ -165,3 +174,8 @@ def context_for(size_bytes: int | None, name: str = "") -> int:
     if name in CTX_BY_MODEL:
         return CTX_BY_MODEL[name]
     return BIG_MODEL_CTX if size_bytes and size_bytes > BIG_MODEL_BYTES else DEFAULT_CTX
+
+
+def batch_for(name: str) -> int | None:
+    """Spec 036: the read batch to ask for, or None for the model's own (BATCH_BY_MODEL)."""
+    return BATCH_BY_MODEL.get(name)

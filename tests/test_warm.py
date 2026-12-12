@@ -117,6 +117,34 @@ class WarmRequestTests(Base):
         self.assertEqual(payload["options"]["num_predict"], 1)
         self.assertIs(payload["stream"], False)
 
+    def test_qwen4_reads_in_larger_batches_in_every_request(self):
+        # Spec 036: 4096 tokens at a time read 13% faster than its Modelfile's 2048; the wake-up must ask for the
+        # same, or Ollama would load the model again for the real request.
+        server._sizes["qwen4-uncensored:35b"] = 30 * 1024 ** 3
+        data = self.chat(model="qwen4-uncensored:35b")
+        real = server.chat_payload(dict(data, messages=data["messages"] + [{"role": "user", "content": "go on"}]))
+        self.assertEqual(real["options"], {"num_ctx": 65536, "num_batch": 4096})
+        warm = server.warm_payload(data)
+        self.assertEqual({k: v for k, v in warm["options"].items() if k != "num_predict"}, real["options"])
+        self.assertNotIn("num_batch", server.chat_payload(self.chat())["options"])  # the others keep the default
+
+    def test_the_phone_is_woken_with_the_phones_tools(self):
+        # Code review, 12 Dec 2026: the wake-up used the PC's tools, so every phone message read the chat again.
+        t.save_settings({"model_roles": {"everyday": "m", "coder": "n"},
+                         "access": {"commands": True, "web": True}})  # commands: at the PC only
+        data = self.chat(tools=True)
+        ask = dict(data, messages=data["messages"] + [{"role": "user", "content": "go on"}])
+        with mock.patch.object(server, "capabilities", lambda name, key: ["completion", "tools"]):
+            phone, pc = server.chat_payload(ask, remote=True), server.chat_payload(ask)
+            self.assertTrue(phone.get("tools"))
+            self.assertNotEqual(phone.get("tools"), pc.get("tools"))  # else this test proves nothing
+            warm = server.warm_payload(data, remote=True)
+            self.assertEqual(warm.get("tools"), phone.get("tools"))
+            self.assertEqual(warm["messages"], phone["messages"][:-1])
+            server.warm(data, remote=True)
+            self.started()
+        self.assertEqual(self.engine.calls[0].get("tools"), phone.get("tools"))
+
     def test_a_new_chat_is_woken_with_the_instructions_alone(self):
         payload = server.warm_payload({"model": "m", "messages": []})
         self.assertEqual([m["role"] for m in payload["messages"]], ["system"])
@@ -167,6 +195,66 @@ class WarmTests(Base):
         answer = server.warm(self.chat(model="n"))
         self.assertFalse(answer["started"])
         self.assertEqual(len(self.engine.calls), 1)
+
+    def wait_done(self):
+        deadline = time.monotonic() + 2
+        while server.warming() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    # Spec 036: the model wakes when a chat is opened or the owner comes back to the app (soft), not only on words.
+    def test_a_soft_wake_up_waits_while_a_game_holds_the_card(self):
+        with mock.patch.object(server, "card_busy", return_value=True):
+            answer = server.warm(self.chat(soft=True))
+            self.assertEqual(answer, {"started": False, "why": "card busy"})
+            self.assertEqual(self.engine.calls, [])
+            # the owner's words wake it all the same
+            self.assertTrue(server.warm(self.chat())["started"])
+        self.started()
+
+    def test_a_soft_wake_up_gives_way_to_another_chat_or_model(self):
+        with mock.patch.object(server, "card_busy", return_value=False):
+            server.warm(self.chat(soft=True))
+            self.started()
+            self.engine.started.clear()
+            answer = server.warm(self.chat(model="n"))  # the first words go to another model
+        self.assertTrue(answer["started"])
+        self.started()
+        self.assertEqual(self.engine.stopped, ["m"])
+        self.assertEqual([c["model"] for c in self.engine.calls], ["m", "n"])
+        self.assertEqual(server.warming(), "n")
+
+    def test_the_same_chat_is_not_read_twice(self):
+        with mock.patch.object(server, "card_busy", return_value=False):
+            server.warm(self.chat(soft=True))
+            self.started()
+            answer = server.warm(self.chat())  # the owner starts to write in it
+        self.assertFalse(answer["started"])
+        self.assertTrue(answer["same"])  # the page counts it as woken
+        self.assertEqual(len(self.engine.calls), 1)
+        self.assertEqual(self.engine.stopped, [])
+
+    def test_words_are_not_given_up_for_a_soft_wake_up(self):
+        server.warm(self.chat())
+        self.started()
+        with mock.patch.object(server, "card_busy", return_value=False):
+            answer = server.warm(self.chat(model="n", soft=True))
+        self.assertFalse(answer["started"])
+        self.assertNotIn("same", answer)
+        self.assertEqual(self.engine.stopped, [])
+
+    def test_the_card_is_busy_only_when_others_hold_it_and_no_model_is_on_it(self):
+        gb = 1024 ** 3
+        cases = ((0, 3 * gb, True),           # a game holds 3 GB, no model loaded
+                 (0, 1 * gb, False),          # the desktop alone
+                 (8 * gb, 11 * gb, False),    # a model is on the card: waking it costs nothing more
+                 (0, 0, False))               # the card cannot be read: as before
+        for on_card, used, busy in cases:
+            ps = {"models": [{"name": "m", "size_vram": on_card}]} if on_card else {"models": []}
+            with mock.patch.object(server, "ollama", return_value=ps), \
+                    mock.patch.object(server.background, "_card", return_value=(used, 12 * gb if used else 0)):
+                self.assertIs(server.card_busy(), busy, (on_card, used))
+        with mock.patch.object(server, "ollama", side_effect=OSError):
+            self.assertFalse(server.card_busy())
 
     def test_nothing_is_woken_while_a_reply_is_being_written(self):
         with server.replying():

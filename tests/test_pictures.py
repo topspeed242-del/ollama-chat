@@ -48,7 +48,10 @@ class DescribeTests(Base):
         self.assertIn("Sign in", m["content"])
         self.assertTrue(m["content"].startswith("what is this?"))
         self.assertEqual(len(self.calls), 1)  # the second time the kept description is used
-        self.assertEqual(self.calls[0]["keep_alive"], 0)  # the reader leaves the card at once
+        # Spec 036: the reader is asked like in its own chats (same room, same keep time), so a reader that is also
+        # the chat's model is not loaded again; the chat's own request then frees the card for a model that cannot see
+        self.assertEqual(self.calls[0]["keep_alive"], server.keep_for("seer"))
+        self.assertEqual(self.calls[0]["options"], dict(server.model_options("seer"), temperature=0.2))
         self.assertIn("Sign in", again["messages"][0]["content"])
 
     def test_a_model_that_sees_keeps_the_picture(self):
@@ -93,6 +96,30 @@ class LookAtFileTests(Base):
             out = t.look_at_file({"path": path, "question": "what colour?"}, t.load_settings(), {})
         self.assertIn("A red button.", out["content"])
         self.assertEqual(out["label"], "Looked at shot.png")
+
+    def test_a_model_that_sees_looks_itself(self):
+        # Spec 036: no other picture reader takes its place on the card (it would load again and read the chat again)
+        self.allow(read=True)
+        path = os.path.join(self.docs, "shot.png")
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG fake")
+        asked = []
+
+        def post(path_, payload, timeout):
+            asked.append(payload["model"])
+            return {"message": {"content": "A red button."}}
+
+        for lead, reader in (("seer", "seer"), ("m", "everyday-seer")):
+            pictures._cache.clear()
+            with mock.patch.dict(server._sizes, {"seer": 5 * 1024 ** 3, "m": 5 * 1024 ** 3}), \
+                    mock.patch.object(server, "capabilities", fake_caps), \
+                    mock.patch.object(pictures, "seer_for", lambda: "everyday-seer"), \
+                    mock.patch.object(pictures, "free_others", None), mock.patch.object(pictures, "_post", post):
+                out = t.look_at_file({"path": path}, t.load_settings(), {"model": lead})
+            self.assertEqual(asked[-1], reader)
+            self.assertIn(f"picture reader ({reader})", out["content"])
+        with mock.patch.object(server, "is_cloud", return_value=True), mock.patch.object(server, "capabilities", fake_caps):
+            self.assertFalse(pictures.sees_itself("seer"))  # a cloud model never gets the owner's picture
 
     def test_offered_with_file_reading(self):
         self.allow(read=True)

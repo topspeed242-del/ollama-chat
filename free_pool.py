@@ -510,12 +510,14 @@ def read_here(messages) -> list[str]:
 
 
 def _asked_already(messages) -> int:
-    """Cards the model already raised for the owner's newest message (answered either way)."""
+    """Cards the model already raised for the owner's newest message (answered either way). A message written
+    while the model worked (spec 024) or the note to carry on (spec 025) is part of the same task: the count goes
+    on across it (code review, 12 Dec 2026: it started again there)."""
     count = 0
     for m in reversed(messages if isinstance(messages, list) else []):
         if not isinstance(m, dict):
             continue
-        if m.get("role") == "user":
+        if m.get("role") == "user" and not (m.get("mid") is True or m.get("resume") is True):
             break
         if m.get("role") == "tool" and m.get("tool_name") == "ask_free_model":
             count += 1
@@ -588,14 +590,16 @@ def answer(ask: str, allow: bool, gone=None) -> dict:
     if len(text) > ANSWER_CHARS:
         text = text[:ANSWER_CHARS] + "\n[The answer was longer; the rest was cut.]"
     who = result["service"] + ", " + result["model"]
-    _keep(item["question"], text, who)
+    _keep(item["question"], text, who, item["private"])
     return {"ok": True, "allowed": True, "service": result["service"], "model": result["model"], "left": left,
             "label": "You allowed: asked " + who, "content": HEAD.format(who=who) + text}
 
 
-def _keep(question: str, text: str, who: str) -> None:
+def _keep(question: str, text: str, who: str, private: bool) -> None:
     import learned  # spec 034: the answer becomes an example the models on this PC can look up
-    learned.keep_from_pool(question, text, who)
+    # private: the question came from a chat that read the owner's material, so the example is never given to
+    # a chat that uses the web (it was kept as not private until the code review of 12 Dec 2026)
+    learned.keep_from_pool(question, text, who, private)
 
 
 def direct(question, messages, gone=None) -> dict:
@@ -628,6 +632,6 @@ def direct(question, messages, gone=None) -> dict:
     if len(text) > ANSWER_CHARS:
         text = text[:ANSWER_CHARS] + "\n[The answer was longer; the rest was cut.]"
     who = result["service"] + ", " + result["model"]
-    _keep(question, text, who)
+    _keep(question, text, who, private)
     return {"ok": True, "service": result["service"], "model": result["model"], "label": "Asked " + who,
             "content": HEAD.format(who=who) + text}

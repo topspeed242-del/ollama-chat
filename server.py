@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import hashlib
 import http.client
 import json
 import logging
@@ -86,7 +87,9 @@ def configure(port: int, data_dir: str) -> None:
     TRASH_DIR = os.path.join(CHATS_DIR, "deleted")
     agent_tools.configure(DATA_DIR)
     # spec 026; lambdas because this runs before those functions are defined
-    pictures.configure(DATA_DIR, lambda m: free_other_models(m), lambda: seer_model())
+    pictures.configure(DATA_DIR, lambda m: free_other_models(m), lambda: seer_model(),
+                       lambda m: {"options": model_options(m), "keep_alive": keep_for(m)},  # spec 036
+                       lambda m: not is_cloud(m) and "vision" in capabilities(m, m))  # never a cloud model
 
 
 configure(PORT, APP_DIR)
@@ -493,6 +496,18 @@ def room_for(model: str) -> int:
     return model_roles.context_for(_sizes.get(model), model)
 
 
+def model_options(model: str, **more) -> dict:
+    """The options of every request to a model on this PC: its room and, for some, the read batch (spec 036).
+    They must be the same in each request (a chat, a wake-up, a summary, a helper): Ollama loads the model
+    again when they differ."""
+    options = {"num_ctx": room_for(model)}
+    batch = model_roles.batch_for(model)
+    if batch:
+        options["num_batch"] = batch
+    options.update(more)
+    return options
+
+
 def seer_model() -> str:
     """Spec 026: the model on this PC that looks at pictures for a model that cannot: the Everyday model if it
     can see, otherwise the smallest installed one that can. '' if none can."""
@@ -577,7 +592,7 @@ _warm_state = {"model": "", "stop": None}
 _replying = 0  # chat and summary requests running right now
 
 
-def warm_payload(data, blank: bool = False) -> dict | None:
+def warm_payload(data, blank: bool = False, remote: bool = False) -> dict | None:
     """The request that wakes the model: the chat's next request up to where the owner's new message will
     start, which writes one token and is not streamed. None if `data` is not a valid chat.
 
@@ -585,13 +600,15 @@ def warm_payload(data, blank: bool = False) -> dict | None:
     saved now and then, the last one just before the end of what it read; an empty message of the owner at the
     end made the real request start before that point and read up to 2,048 tokens again (measured 11 Dec
     2026: 9.6 s on Qwen4). `blank`: with an empty message of the owner after all, for a new chat of a model
-    that refuses a chat without one ("no user query found")."""
+    that refuses a chat without one ("no user query found"). `remote`: the page is the phone, which gets fewer
+    tools; the wake-up must have the same ones as the real request, or that one reads the whole chat again
+    (code review, 12 Dec 2026: every phone message did)."""
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
         return None
     ask = dict(data, messages=data["messages"] + ([{"role": "user", "content": ""}] if blank else []))
     ask["tools"] = data.get("tools") is True
     try:
-        payload = chat_payload(ask)
+        payload = chat_payload(ask, remote=remote)
     except Refused:
         return None
     if payload is None or "options" not in payload:  # a cloud model has no room here: it is never woken
@@ -682,12 +699,13 @@ def helper_call(payload: dict) -> dict:
     model = payload["model"]
     stop_warm(unless=model)
     free_other_models(model)
-    body = dict(payload, options={"num_ctx": room_for(model)}, keep_alive=keep_for(model), **WHOLE)
+    body = dict(payload, options=model_options(model), keep_alive=keep_for(model), **WHOLE)
     with replying():
         return _ollama_chat(body).get("message") or {}
 
 
 helpers.CALL = helper_call
+helpers.ROOM = room_for  # the helper's talk stays inside the model's room
 
 
 def page_gone(sock) -> bool:
@@ -699,38 +717,72 @@ def page_gone(sock) -> bool:
         return True
 
 
-def warm(data) -> dict:
+def card_busy() -> bool:
+    """Spec 036: no chat model is on the graphics card and other programs hold more of it than the desktop
+    usually does: a game or a video is running. A wake-up the owner did not ask for in words would push it aside."""
+    try:
+        if any(int(m.get("size_vram") or 0) > 0 for m in ollama("api/ps", timeout=3).get("models", [])):
+            return False  # a model is on the card already
+    except (OSError, ValueError, TypeError):
+        return False
+    used, total = background._card()
+    return bool(total) and used > background.OTHERS_ON_CARD
+
+
+def warm(data, remote: bool = False) -> dict:
     """Wake a model on this PC for the chat the owner is writing in (in the background).
 
     {"started": True} when it began; else {"started": False, "why": ...}. Never while a reply is being written,
-    never two at once, never the cloud model."""
+    never two at once, never the cloud model.
+
+    `soft` (spec 036): the owner opened the chat, clicked into the message box or came back to the app, and has
+    not written yet. That wakes the model too, unless a game or video holds the graphics card (card_busy): then
+    the wake-up waits for the owner's first words."""
     model = data.get("model") if isinstance(data, dict) else None
     if not isinstance(model, str) or not model or is_cloud(model):
         return {"started": False, "why": "not a model on this PC"}
-    payload = warm_payload(data)
+    payload = warm_payload(data, remote=remote)
     if payload is None:
         return {"started": False, "why": "bad request"}
+    soft = data.get("soft") is True
+    if soft and card_busy():
+        return {"started": False, "why": "card busy"}
+    sig = hashlib.sha1(json.dumps([model, payload["messages"], payload.get("tools")], sort_keys=True,
+                                  ensure_ascii=False).encode("utf-8")).hexdigest()  # what the engine will read
     stop = threading.Event()
-    with _warm_lock:
-        if _replying:
-            return {"started": False, "why": "replying"}
-        if _warm_state["stop"] is not None:
-            return {"started": False, "why": "already waking " + _warm_state["model"]}
-        _warm_state.update(model=model, stop=stop)
+    before: list = []  # a wake-up this one replaces (spec 036)
 
     def run():
         try:
+            for thread in before:
+                thread.join(timeout=30)  # it gives up at once; then its model goes like any other
             free_other_models(model)
             if not stop.is_set() and not _warm_call(payload, stop) and not data["messages"] and not stop.is_set():
-                again = warm_payload(data, blank=True)  # a new chat this model refuses without a message
+                again = warm_payload(data, blank=True, remote=remote)  # a new chat this model refuses without a message
                 if again is not None:
                     _warm_call(again, stop)
         finally:
             with _warm_lock:
                 if _warm_state["stop"] is stop:
-                    _warm_state.update(model="", stop=None)
+                    _warm_state.update(model="", stop=None, soft=False, thread=None, sig="")
 
-    threading.Thread(target=run, daemon=True).start()
+    with _warm_lock:
+        if _replying:
+            return {"started": False, "why": "replying"}
+        if _warm_state["stop"] is not None:
+            if _warm_state.get("sig") == sig:  # this very chat is being read already
+                return {"started": False, "why": "already waking " + _warm_state["model"], "same": True}
+            if not _warm_state.get("soft"):
+                return {"started": False, "why": "already waking " + _warm_state["model"]}
+            # Spec 036: a wake-up made when a chat was opened (soft) gives way to one for another chat or model:
+            # the owner opened another chat, or their first words go to another model (Auto guessed from no words
+            # at all). It is given up; this one starts when it has ended.
+            _warm_state["stop"].set()
+            if _warm_state.get("thread") is not None:
+                before.append(_warm_state["thread"])
+        thread = threading.Thread(target=run, daemon=True)
+        _warm_state.update(model=model, stop=stop, soft=soft, thread=thread, sig=sig)
+        thread.start()
     return {"started": True}
 
 
@@ -854,7 +906,7 @@ def chat_payload(data, remote: bool = False) -> dict | None:
             raise Refused(no)
     payload = {"model": model, "messages": messages, "stream": True}
     if not cloud:
-        payload["options"] = {"num_ctx": room_for(model)}
+        payload["options"] = model_options(model)
         payload.update(WHOLE)  # too large for the room: refused with its size, never cut by the engine
         payload["keep_alive"] = keep_for(model)  # spec 029: a model larger than the card stays longer
     if isinstance(data.get("think"), bool):
@@ -881,7 +933,7 @@ def chat_payload(data, remote: bool = False) -> dict | None:
                 payload["messages"].append({"role": "user", "content": FINISH_NUDGE})
     if payload["messages"] is messages:
         # No tools in this chat: it still gets the honesty rules (spec 011: "not sure" beats a wrong answer).
-        prompt = agent_tools.plain_prompt(cloud) + summary_note(earlier["text"])
+        prompt = agent_tools.plain_prompt(cloud, history) + summary_note(earlier["text"])
         payload["messages"] = [{"role": "system", "content": prompt}] + messages
     return payload
 
@@ -1039,7 +1091,7 @@ def compact(data) -> dict:
         # A low temperature: this is a record, not an answer (the Everyday model's own setting is 1.0).
         payload = {"model": model, "stream": False,
                    "messages": [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": text}],
-                   "options": {"num_ctx": room, "temperature": 0.2, "num_predict": SUMMARY_TOKENS},
+                   "options": model_options(model, temperature=0.2, num_predict=SUMMARY_TOKENS),
                    "keep_alive": keep_for(model)}  # or this request would set Ollama's 5 minutes again
         payload.update(WHOLE)
         if "thinking" in capabilities(model, model):
@@ -1541,7 +1593,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/api/warm":
             # The owner started to write: load the model and let it read the chat so far (spec 021).
-            result = warm(self.read_dict())
+            result = warm(self.read_dict(), remote=self.remote)  # the phone's tools, as its real request
             self.send_json(400 if result.get("why") == "bad request" else 200, result)
             return True
         if path == "/api/engine/restart":

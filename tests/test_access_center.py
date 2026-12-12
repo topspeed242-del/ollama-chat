@@ -201,6 +201,8 @@ class ActivityTests(Base):
         self.assertEqual(out["counts"], {"files": 3, "web": 3, "commands": 2, "documents": 1, "mail": 1, "skills": 1})
         self.assertEqual((out["scanned"], out["total"], out["steps"]), (3, 3, 11))
         self.assertNotIn("what the model saw", repr(out))  # what a step returned stays in its chat
+        # Code review, 12 Dec 2026: a helper's look at files, mail or the PC was missing from the list
+        self.assertEqual(ac.SECTION_OF["ask_helper"], "files")
 
     def test_only_the_newest_chats_and_steps_are_read(self):
         for i in range(ac.MAX_CHATS + 5):

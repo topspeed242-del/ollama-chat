@@ -35,6 +35,31 @@ STEP_CHARS = 12000     # one tool result as the helper reads it
 
 FINISH = "You have used all your steps. Write your report now with what you have found."
 
+# Code review, 12 Dec 2026: a helper's talk had no size limit (up to 4 results of 12,000 characters a round, 6
+# rounds), so it could outgrow the model's room; Ollama then refused it and all the work was lost. The server
+# sets ROOM (model -> its room in tokens). Counted at 2.5 characters a token, as the summary pieces, so Arabic
+# fits too. Past FULL of the room the older results are shortened, and if it still does not fit, the helper
+# writes its report now.
+ROOM = None
+CHARS_PER_TOKEN = 2.5
+FULL = 0.75
+SHORT_STEP = 1500
+
+
+def _tokens(talk: list, tools: list) -> int:
+    return int((len(json.dumps(talk, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False)))
+               / CHARS_PER_TOKEN)
+
+
+def _make_room(talk: list, tools: list, limit: float) -> bool:
+    """Shorten the oldest tool results, one at a time, until the talk fits in `limit` tokens. True if it does."""
+    for m in talk:
+        if _tokens(talk, tools) <= limit:
+            return True
+        if m.get("role") == "tool" and len(m.get("content") or "") > SHORT_STEP:
+            m["content"] = m["content"][:SHORT_STEP] + "\n[shortened to make room: you have read this already]"
+    return _tokens(talk, tools) <= limit
+
 
 def tools_for(settings: dict, messages, remote: bool = False) -> list[dict]:
     """The tools a helper gets: the lead's own, as Access allows them, kept to those that only look."""
@@ -97,16 +122,23 @@ def run(task: str, model: str, label: str, settings: dict, messages, call, remot
     title = f"Helper ({label}): " + (task if len(task) <= 80 else task[:77].rstrip() + "...")
     deadline = clock() + MAX_SECONDS
     report = ""
+    late = False
     for round_ in range(MAX_STEPS + 1):
         if gone():
             return {"ok": False, "content": "Stopped: the user stopped the reply.", "label": "Helper stopped",
                     "helper_steps": steps}
-        if clock() > deadline:
-            return {"ok": False, "label": f"Helper ({label}) ran out of time",
-                    "content": f"The helper ran out of time ({MAX_SECONDS // 60} minutes) after {len(steps)} steps, "
-                               "before it wrote a report. Do the rest yourself or give it a smaller task.",
-                    "helper_steps": steps}
         last = round_ == MAX_STEPS or not tools
+        if clock() > deadline:
+            if not steps:
+                return {"ok": False, "label": f"Helper ({label}) ran out of time",
+                        "content": f"The helper ran out of time ({MAX_SECONDS // 60} minutes) before it took a step. "
+                                   "Do the task yourself or give it a smaller one.",
+                        "helper_steps": steps}
+            last, late = True, True  # one more round, without tools: its report on what it found so far
+        room = ROOM(model) if ROOM else 0
+        if room and not _make_room(talk, [] if last else tools, room * FULL):
+            last = True  # too full for another step: the report now
+            _make_room(talk, [], room * FULL)
         payload = {"model": model, "messages": talk + ([{"role": "user", "content": FINISH}] if last and tools else []),
                    "stream": False, "think": think}
         if not last:
@@ -139,6 +171,9 @@ def run(task: str, model: str, label: str, settings: dict, messages, call, remot
             talk.append({"role": "tool", "tool_name": str(name), "content": _cut(str(result.get("content") or ""),
                                                                                   STEP_CHARS)})
     report = _cut(report or "The helper wrote no report.", REPORT_CHARS)
+    if late:
+        report = (f"[The helper ran out of time ({MAX_SECONDS // 60} minutes); this is its report on what it found "
+                  "so far.]\n" + report)
     done = ("Its steps: " + "; ".join(steps) + "\n\n") if steps else ""  # the owner sees them when opening the step
     return {"ok": True, "label": title, "helper_steps": steps,
             "content": f"Report from the helper ({label}, {len(steps)} steps):\n{done}{report}"}

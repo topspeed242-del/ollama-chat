@@ -10,6 +10,7 @@ import os
 import secrets
 import shutil
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -163,6 +164,27 @@ class RuleTests(Base):
         with open(os.path.join(self.root, learned.FILE), "w") as f:
             f.write("{not json")
         self.assertEqual(learned.lessons(), [])
+        # Code review, 12 Dec 2026: parts of the wrong shape made every chat on this PC fail
+        for broken in ('{"lessons": 5}', '{"examples": true}', '{"lessons": "be brief", "examples": {"a": 1}}'):
+            with open(os.path.join(self.root, learned.FILE), "w") as f:
+                f.write(broken)
+            self.assertEqual(learned.lessons(), [], broken)
+            self.assertEqual(learned.prompt_lines(), [], broken)
+            self.assertIn("Rules:", t.plain_prompt())
+
+    def test_a_rule_saved_during_a_reply_counts_from_the_next_message(self):
+        # Code review, 12 Dec 2026: saved on its card in the middle of a reply, it changed the instructions at
+        # once, and the model read the whole chat again for the next step of the same reply
+        asked = [{"role": "user", "content": "check the refunds", "at": int(time.time() * 1000) - 60000}]
+        before = t.system_prompt(t.load_settings(), asked)
+        card = t.run_tool("save_lesson", {"rule": "Refunds over 500 AED need a manager."}, asked, chat=CHAT, model="m")
+        learned.answer(card["lesson_ask"], True)
+        self.assertEqual(t.system_prompt(t.load_settings(), asked), before)  # this reply: unchanged
+        self.assertNotIn("Refunds over 500", t.plain_prompt(messages=asked))
+        nxt = asked + [{"role": "assistant", "content": "Done."},
+                       {"role": "user", "content": "and now?", "at": learned.lessons()[0]["created"] + 1000}]
+        self.assertIn("- Refunds over 500 AED need a manager.", t.system_prompt(t.load_settings(), nxt))
+        self.assertIn("- Refunds over 500 AED need a manager.", t.system_prompt(t.load_settings(), []))  # no times
 
 
 class ExampleTests(Base):

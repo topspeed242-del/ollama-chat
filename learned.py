@@ -70,8 +70,13 @@ def _load() -> dict:
                 with open(path, encoding="utf-8") as f:
                     raw = json.load(f)
                 if isinstance(raw, dict):
-                    data["lessons"] = [x for x in raw.get("lessons") or [] if _good_lesson(x)][:LESSONS]
-                    data["examples"] = [x for x in raw.get("examples") or [] if _good_example(x)][-EXAMPLES:]
+                    # a part of the wrong shape counts as empty: {"lessons": 5} made every chat on this PC fail
+                    # (code review, 12 Dec 2026)
+                    lessons, examples = raw.get("lessons"), raw.get("examples")
+                    data["lessons"] = [x for x in (lessons if isinstance(lessons, list) else [])
+                                       if _good_lesson(x)][:LESSONS]
+                    data["examples"] = [x for x in (examples if isinstance(examples, list) else [])
+                                        if _good_example(x)][-EXAMPLES:]
             except (OSError, ValueError):
                 t.log.warning("learned.json could not be read; starting empty")
         _cache.update(path=path, stamp=stamp, data=data)
@@ -155,10 +160,16 @@ def remove_lesson(lesson_id) -> None:
         _save({"lessons": kept, "examples": data["examples"]})
 
 
-def prompt_lines() -> list[str]:
+def prompt_lines(before: int | None = None) -> list[str]:
     """The saved rules, for the instructions of a model on this PC. The same text until a rule changes, so the
-    engine keeps what it has read (spec 021)."""
+    engine keeps what it has read (spec 021).
+
+    `before` (ms): only rules saved before the owner's newest message of the chat. A rule saved on its card in
+    the middle of a reply counts "from the next message on", as the tool says; added at once, it changed the
+    instructions in the middle of the reply and the model read the whole chat again (code review, 12 Dec 2026)."""
     rules = _load()["lessons"]
+    if before is not None:
+        rules = [x for x in rules if not isinstance(x.get("created"), int) or x["created"] <= before]
     if not rules:
         return []
     return (["", "Rules the user gave you (saved after earlier chats; follow them in every chat unless the user "
@@ -207,8 +218,13 @@ def answer(ask: str, allow: bool) -> dict:
         return {"ok": False, "label": "The approval ran out",
                 "content": "That approval is no longer valid. Ask again if it is still needed."}
     if not allow:
+        # Said plainly: on 12 Dec 2026, after a declined card, Gemma said it would follow the rule "in this and all
+        # future chats".
         return {"ok": False, "label": "You did not save the rule",
-                "content": "The user did not save this rule. Do not ask to save it again in this chat."}
+                "content": "The user chose not to save this rule, so it is NOT saved and not part of your "
+                           "instructions. Do not say it was saved, noted or that you updated your instructions; other "
+                           "chats will not follow it. If you follow it here, say it is for this chat only. Do not ask "
+                           "to save it again in this chat."}
     try:
         add_lesson(item["rule"], "card")
     except LearnError as exc:
@@ -334,9 +350,10 @@ def find_tool(args: dict, settings: dict, ctx: dict) -> dict:
     return out
 
 
-def keep_from_pool(question: str, text: str, who: str) -> None:
-    """Spec 034: an answer a free service gave to a question the owner sent becomes an example. Never fails."""
+def keep_from_pool(question: str, text: str, who: str, private: bool = False) -> None:
+    """Spec 034: an answer a free service gave to a question the owner sent becomes an example. Never fails.
+    `private`: the question was asked in a chat that read the owner's material."""
     try:
-        add_example(question, text, "free", who, private=False)
+        add_example(question, text, "free", who, private=private)
     except (LearnError, OSError, ValueError):
         t.log.warning("an answer from the free pool could not be kept as an example", exc_info=True)
