@@ -82,7 +82,7 @@ for (const name of FUNCTIONS.concat(CONSTS)) {
 const PRELUDE = `
   const { Budget, state, els, recorder, speaker, view, document, hooks, FakeNode } = env;
   const MAX_ROUNDS = 8, PLAN_ROUNDS = 25, WARM_AGAIN = 4 * 60 * 1000;
-  const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);
+  const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);  // as in web/app.js
   const settling = new WeakMap(), workedOut = new WeakSet(), realRoom = new Map(), queued = [];
   let live = null, chatWork = new AbortController(), warmTimer = 0, warmedFor = "", warmedAt = 0, statusTimer = 0;
   const api = (path, opts) => hooks.api(path, opts || {});
@@ -380,6 +380,58 @@ test("3: a result taken out to make room can be fetched again in the same reply;
   assert.notEqual(steps[4].label, "Skipped: the same step again");
   assert.equal(steps[5].label, "Skipped: the same step again");  // whole and just read: still refused
   assert.equal(contents(chat).at(-1), "The four reports compared.");
+});
+
+test("3b: a command that may change things lets a looking step run again; a read-only one does not", async () => {
+  // spec 038, watched 12 Dec 2026: after a delete, listing the folder to check was skipped as the same step
+  const calls = [["list_folder", { path: "out" }], ["run_command", { command: "Remove-Item out\\*" }],
+    ["list_folder", { path: "out" }], ["run_command", { command: "Get-ChildItem out" }], ["list_folder", { path: "out" }]];
+  let round = 0;
+  const ran = [];
+  const p = makePage({ hooks: { access: true,
+    streamReply: async (chat, msg) => {
+      const c = calls[round++];
+      if (c) msg.tool_calls = [{ name: c[0], arguments: c[1] }];
+      else msg.content = "The out folder is empty now.";
+      return { used: 0 };
+    },
+    runTool: async (chat, call) => {
+      ran.push(call.name);
+      return { ok: true, content: "done", label: "Ran", may_change: call.name === "run_command" && /remove/i.test(call.arguments.command) };
+    } } });
+  const chat = { id: "c1", model: "m", messages: [user("Empty the out folder", { at: 1765000000000 })] };
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the reply");
+  assert.deepEqual(ran, ["list_folder", "run_command", "list_folder", "run_command"]);
+  const steps = chat.messages.filter((m) => m.role === "tool");
+  assert.notEqual(steps[2].label, "Skipped: the same step again");  // listed again after the delete
+  assert.equal(steps[4].label, "Skipped: the same step again");  // a read-only command changed nothing
+});
+
+test("3c: an engine error is asked once more, quietly; a second one is shown", async () => {
+  // spec 038: "qwen tool call parsing failed: XML syntax error" from the Coder model (12 Dec 2026)
+  for (const [fails, shown] of [[1, false], [2, true]]) {
+    let round = 0;
+    const p = makePage({ hooks: { access: true,
+      streamReply: async (chat, msg) => {
+        if (round++ < fails) {
+          const err = new Error("XML syntax error on line 1: unexpected EOF");
+          err.status = 500;
+          return { used: 0, failed: err };
+        }
+        msg.content = "Done.";
+        return { used: 0 };
+      },
+      runTool: async () => ({ ok: true, content: "", label: "" }) } });
+    const chat = { id: "c1", model: "m", messages: [user("Change the timeout", { at: 1765000000000 })] };
+    p.state.chat = chat;
+    p.startReply(chat);
+    await until(() => !p.state.gen, "the reply");
+    if (shown) assert.notEqual(contents(chat).at(-1), "Done.", "a second error is not hidden");
+    else assert.equal(contents(chat).at(-1), "Done.");
+    assert.equal(round, 2, "asked once more, never twice");
+  }
 });
 
 test("4: steps skipped as the same step again do not make the reply look stuck; failed steps do", async () => {

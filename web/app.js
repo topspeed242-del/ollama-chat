@@ -2,6 +2,10 @@
 /* Ollama Chat - the page. It talks only to the local server that serves it.
    The server decides what the assistant may do (see agent_tools.py); this page shows it and asks the owner. */
 (() => {
+  // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
+  // restarted with changes while this page stayed open), Settings says so and asks once to reload.
+  const PAGE_VERSION = "38.1";
+
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
 
@@ -777,6 +781,7 @@
       state.card = s.card || "";
       state.defaultModel = s.default || "";
       state.autoOffered = !!s.auto;
+      if (typeof s.app === "string") showVersion(s.app, s.app_date);
     } catch {
       state.engine = "offline";
     }
@@ -786,6 +791,23 @@
     statusTimer = setTimeout(refreshStatus, state.engine !== "up" ? 3000 : state.waking ? 1500 : 15000);
     // spec 036: the page opened (or Ollama came back) with the message box focused: the model gets ready
     if (was !== "up" && state.engine === "up" && document.activeElement === els.input) readySoon();
+  }
+
+  // Spec 038: the version line in Settings. A page left open while the app was updated runs the old page: it says
+  // so in Settings and, once, in a toast.
+  let newerTold = false;
+  function showVersion(app, date) {
+    const line = $("versionLine");
+    const newer = app !== PAGE_VERSION;
+    if (line) {
+      line.textContent = newer
+        ? "This page is version " + PAGE_VERSION + ". The app on this PC is version " + app + ": reload the page to update."
+        : "Version " + app + (date ? " · " + date : "");
+    }
+    if (newer && !newerTold) {
+      newerTold = true;
+      toast("A newer version of Ollama Chat is ready (version " + app + "). Reload the page to use it.");
+    }
   }
 
   // Ollama started without the graphics card (it did after updating itself on 10 Dec 2026): every model then
@@ -2706,6 +2728,18 @@
     if (chat.pinned) meta.pinned = true;  // spec 022
     state.chats = [meta, ...state.chats.filter((c) => c.id !== chat.id)].sort((a, b) => (b.updated || 0) - (a.updated || 0));
     renderChatList();
+  }
+
+  // Spec 037: a model picked in the menu is saved with the chat at once, so a page that opens this chat later (after
+  // a reload, or on the phone) wakes this model and not the one the chat had before. Only the model is sent, never
+  // the whole chat: another page may hold newer messages. A chat not saved yet has no file: nothing to do.
+  function saveModelPick(chat) {
+    if (!chat.id || !chat.messages.length || !chat.model) return;
+    const meta = state.chats.find((c) => c.id === chat.id);
+    if (meta && meta.model === chat.model) return;
+    api("/api/chats/" + chat.id + "/model", { method: "PUT", body: { model: chat.model } })
+      .then(() => { if (meta) meta.model = chat.model; })
+      .catch(() => { /* the next message saves it anyway */ });
   }
 
   // ------------------------------------------------------------ spec 022: find, organise and act
@@ -4843,7 +4877,7 @@
       });
       setPhase("replying");
     }
-    let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false;
+    let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false, reread = false;
     let failedSteps = 0, ranOut = false, escalated = false;  // spec 035: signs that the model is stuck
     const done = new Set();  // steps already taken in this reply (name + arguments)
     const stepKey = (call) => call.name + " " + JSON.stringify(call.arguments || {});
@@ -4909,6 +4943,16 @@
         round--;
         continue;
       }
+      if (failed && failed.code !== "too_long" && !reread && !cloud
+          && (failed.status === 500 || /tool call|XML syntax|unexpected EOF/i.test(failed.message || ""))) {
+        // Spec 038: the engine could not read what the model wrote (a broken step: "qwen tool call parsing
+        // failed: XML syntax error", 1 request in about 150 of the Coder model, 12 Dec 2026). Asked once more,
+        // the model writes it afresh; the request starts with what the engine has already read.
+        reread = true;
+        failed = null;
+        round--;
+        continue;
+      }
       if (failed && failed.code === "too_long") {
         // Given up. If the owner's last message is larger than the room by itself, the error says that:
         // a new chat would not help. Worked out from the text, so only the wording depends on it.
@@ -4968,8 +5012,9 @@
               content: "Not run: you already took exactly this step in this reply and nothing has changed since; its "
                 + "result is above. Do not repeat it. Change it, try another way, or answer with what you have." }
             : await runTool(chat, calls[i], rows[i], ctrl.signal);
-        // The same step twice in one reply is skipped, unless a file was saved or changed in between.
-        if (CHANGES_FILES.has(calls[i].name) && res.ok) done.clear(); else done.add(key);
+        // The same step twice in one reply is skipped, unless a file was saved or changed in between, or a command
+        // that may change things ran (spec 038: a folder listed again after a delete was skipped).
+        if ((CHANGES_FILES.has(calls[i].name) || res.may_change === true) && res.ok) done.clear(); else done.add(key);
         if (res.cancelled) cancelled = true;
         const step = { role: "tool", tool_name: calls[i].name, content: String(res.content || ""), label: String(res.label || ""), ok: res.ok === true };
         if (res.allowed === true) step.allowed = true;  // a web step the owner allowed on its card (spec 010)
@@ -5857,6 +5902,7 @@
     if (els.model.value === "auto" && state.chat && !state.busy && pickedByHand(state.chat)) {
       state.chat.model = state.defaultModel;
     }
+    if (state.chat && !state.busy) saveModelPick(state.chat);
     renderStatus();
     renderModelControls();
     if (els.model.value !== "auto") wakeModel(true);  // spec 021: picking a model wakes it (Auto waits for words)

@@ -100,6 +100,17 @@ class Base(unittest.TestCase):
         self.assertTrue(self.engine.started.wait(2), "the wake-up never reached the engine")
 
 
+class VersionTests(unittest.TestCase):
+    def test_the_page_and_the_server_carry_the_same_version(self):
+        # spec 038: Settings shows it; a page older than the server asks to be reloaded
+        import re
+        with open(os.path.join(os.path.dirname(HERE), "web", "app.js"), encoding="utf-8") as f:
+            page = re.search(r'const PAGE_VERSION = "([^"]+)"', f.read())
+        self.assertIsNotNone(page)
+        self.assertEqual(page.group(1), server.APP_VERSION)
+        self.assertRegex(server.APP_DATE, r"^\d{1,2} [A-Z][a-z]{2} \d{4}$")
+
+
 class WarmRequestTests(Base):
     def test_it_is_the_next_request_without_the_owners_message(self):
         data = self.chat()
@@ -241,6 +252,71 @@ class WarmTests(Base):
         self.assertFalse(answer["started"])
         self.assertNotIn("same", answer)
         self.assertEqual(self.engine.stopped, [])
+
+    # Spec 038: watched 12 Dec 2026, Qwen4 and the Big thinker swapped four times in a minute: a page opened before
+    # the owner picked Qwen4 still showed the Big thinker and woke it when the chat was opened.
+    def use_store(self):
+        os.makedirs(server.CHATS_DIR, exist_ok=True)
+        patcher = mock.patch.object(server, "STORE", server.Store())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_soft_wake_up_for_a_model_the_chat_no_longer_uses_is_skipped(self):
+        self.use_store()
+        self.assertTrue(server.STORE.put("abcdefgh12", self.chat()))
+        self.assertTrue(server.STORE.set_model("abcdefgh12", "n"))  # picked in the menu on another page
+        with mock.patch.object(server, "card_busy", return_value=False):
+            answer = server.warm(self.chat(soft=True))  # this page still shows "m"
+            self.assertEqual(answer, {"started": False, "why": "the chat uses another model now"})
+            self.assertEqual(self.engine.calls, [])
+            self.assertTrue(server.warm(self.chat(model="n", soft=True))["started"])  # the chat's own model wakes
+        self.started()
+        self.assertEqual([c["model"] for c in self.engine.calls], ["n"])
+
+    def test_a_soft_wake_up_does_not_push_aside_a_model_at_work(self):
+        # watched 12 Dec 2026: a test copy of the app, opened, woke the Everyday model and pushed aside Qwen4,
+        # which was waiting for the owner's answer. Ollama says when each model's keep time ends.
+        from datetime import datetime, timedelta, timezone
+        def ps(minutes_ago):
+            ends = datetime.now(timezone.utc) + timedelta(minutes=5 - minutes_ago)  # "n" is kept 5 minutes
+            stamp = ends.isoformat().replace("+00:00", "Z")[:-1] + "123Z"  # Go writes nanoseconds
+            return {"models": [{"name": "n", "size_vram": 5 * 1024 ** 3, "expires_at": stamp},
+                               {"name": "bge-m3", "size_vram": 0, "expires_at": stamp}]}
+        with mock.patch.object(server, "card_busy", return_value=False):
+            with mock.patch.object(server, "ollama", return_value=ps(2)):
+                self.assertEqual(server.warm(self.chat(soft=True)), {"started": False, "why": "n is in use"})
+                self.assertEqual(server.in_use_elsewhere("n"), "")  # its own model is not "another"
+                self.assertTrue(server.warm(self.chat())["started"])  # the owner's words still wake it
+            self.started()
+            self.wait_done()
+            self.engine.release.set()
+            with mock.patch.object(server, "ollama", return_value=ps(12)):  # idle for 12 minutes
+                self.assertEqual(server.in_use_elsewhere("m"), "")
+
+    def test_the_owners_words_wake_the_model_the_page_shows(self):
+        self.use_store()
+        server.STORE.put("abcdefgh12", dict(self.chat(), model="n"))
+        self.assertTrue(server.warm(self.chat())["started"])  # not soft: the owner writes to "m" on this page
+        self.started()
+
+    def test_a_pick_saves_only_the_model_and_keeps_the_chats_place(self):
+        self.use_store()
+        server.STORE.put("abcdefgh12", dict(self.chat(), updated=5, title="Old"))
+        req = FakeRequest("/api/chats/abcdefgh12/model", {"model": "n"})
+        req.command = "PUT"
+        self.assertEqual(req.go(), (200, {"ok": True}))
+        saved = server.STORE.get("abcdefgh12")
+        self.assertEqual((saved["model"], saved["updated"], saved["title"], len(saved["messages"])), ("n", 5, "Old", 2))
+        self.assertEqual(server.STORE.model_of("abcdefgh12"), "n")
+        for body in ({"model": ""}, {"model": 5}, {}):
+            req = FakeRequest("/api/chats/abcdefgh12/model", body)
+            req.command = "PUT"
+            self.assertEqual(req.go()[0], 404)
+        req = FakeRequest("/api/chats/zzzzzzzz99/model", {"model": "n"})  # no such chat
+        req.command = "PUT"
+        self.assertEqual(req.go()[0], 404)
+        req = FakeRequest("/api/chats/abcdefgh12/model", {})  # POST is not a restore
+        self.assertEqual(req.go()[0], 404)
 
     def test_the_card_is_busy_only_when_others_hold_it_and_no_model_is_on_it(self):
         gb = 1024 ** 3

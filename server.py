@@ -36,6 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import access_center
@@ -50,6 +51,10 @@ import models as model_roles
 import voice
 
 APP_ID = "ollama-chat"
+# Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
+# at the top of web/app.js, which must match) with every change that reaches the owner.
+APP_VERSION = "38.1"
+APP_DATE = "13 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
 
@@ -57,7 +62,7 @@ HOST = "127.0.0.1"
 OLLAMA = "http://127.0.0.1:11434"
 NUM_CTX = 16384  # measured on this PC: still fully on the GPU, same speed as Ollama's 4096 default
 MAX_BODY = 64 * 1024 * 1024
-CHAT_PATH = re.compile(r"^/api/chats/([a-z0-9]{8,32})(/restore)?$")
+CHAT_PATH = re.compile(r"^/api/chats/([a-z0-9]{8,32})(/restore|/model)?$")
 CHAT_FILE = re.compile(r"^([a-z0-9]{8,32})\.json$")
 CHAT_ID = re.compile(r"^[a-z0-9]{8,32}$")
 COMMAND_PATH = re.compile(r"^/api/command/([0-9a-f]{32})(/stop)?$")
@@ -306,7 +311,8 @@ def status() -> dict:
     try:
         version = ollama("api/version", timeout=2.5).get("version", "")
     except (OSError, ValueError):
-        return {"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {}, "waking": warming()}
+        return {"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {}, "waking": warming(),
+                "app": APP_VERSION, "app_date": APP_DATE}
     models: list[dict] = []
     loaded: dict[str, int] = {}
     on_card: dict[str, int] = {}  # each loaded chat model: how many percent of it sits on the graphics card
@@ -369,7 +375,8 @@ def status() -> dict:
             "ctx": cloud["ctx"],
         })
     return {"engine": "up", "version": version, "models": models, "loaded": loaded, "default": default, "auto": auto,
-            "card": card_state(), "on_card": on_card, "too_big": too_big, "waking": warming()}
+            "card": card_state(), "on_card": on_card, "too_big": too_big, "waking": warming(),
+            "app": APP_VERSION, "app_date": APP_DATE}
 
 
 _sizes: dict[str, int] = {}  # model name -> bytes on disk, learned from Ollama's list
@@ -729,6 +736,34 @@ def card_busy() -> bool:
     return bool(total) and used > background.OTHERS_ON_CARD
 
 
+IN_USE_SECONDS = 600
+
+
+def in_use_elsewhere(model: str) -> str:
+    """Spec 038: another chat model on the graphics card that was asked something in the last 10 minutes, or ''.
+    Read from Ollama (its keep time ends `keep_for` after the last request), so it also counts work started by
+    another page, the phone or a test copy of the app. Watched 12 Dec 2026: opening a page (a new chat, a test
+    copy) woke the Everyday model and pushed aside Qwen4, which was waiting for the owner's answer."""
+    try:
+        running = ollama("api/ps", timeout=3).get("models", [])
+    except (OSError, ValueError, TypeError):
+        return ""
+    now = time.time()
+    for m in running:
+        name = m.get("name") or m.get("model") or ""
+        if not name or name == model or not int(m.get("size_vram") or 0):
+            continue  # this model, or one on the processor only (the search model)
+        until = re.sub(r"(\.\d{6})\d+", r"\1", str(m.get("expires_at") or ""))  # Go writes nanoseconds
+        try:
+            ends = datetime.fromisoformat(until.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        minutes = int(keep_for(name).rstrip("m") or 5)
+        if ends - minutes * 60 > now - IN_USE_SECONDS:
+            return name
+    return ""
+
+
 def warm(data, remote: bool = False) -> dict:
     """Wake a model on this PC for the chat the owner is writing in (in the background).
 
@@ -747,6 +782,16 @@ def warm(data, remote: bool = False) -> dict:
     soft = data.get("soft") is True
     if soft and card_busy():
         return {"started": False, "why": "card busy"}
+    saved = STORE.model_of(data.get("chat")) if soft else ""
+    if saved and saved != model:
+        # Spec 038: this page shows the chat with an older model (it was opened before the owner picked another
+        # one, here or on the phone). Waking that one would push the model in use off the card (watched 12 Dec
+        # 2026: Qwen4 and the Big thinker swapped four times in a minute). The owner's first words still wake it.
+        return {"started": False, "why": "the chat uses another model now"}
+    busy = in_use_elsewhere(model) if soft else ""
+    if busy:
+        # Spec 038: opening a page is a guess; it does not push aside a model at work. Words still wake.
+        return {"started": False, "why": busy + " is in use"}
     sig = hashlib.sha1(json.dumps([model, payload["messages"], payload.get("tools")], sort_keys=True,
                                   ensure_ascii=False).encode("utf-8")).hexdigest()  # what the engine will read
     stop = threading.Event()
@@ -1329,6 +1374,38 @@ class Store:
             index[chat_id] = self._meta(chat)
         return True
 
+    def model_of(self, chat_id) -> str:
+        """The model this chat's file names, or '' (no such chat)."""
+        if not isinstance(chat_id, str) or not chat_id:
+            return ""
+        with self.lock:
+            try:
+                return (self._load().get(chat_id) or {}).get("model") or ""
+            except OSError:
+                return ""  # no chats folder yet: a wake-up does not fail for it
+
+    def set_model(self, chat_id: str, model) -> bool:
+        """Spec 037: the owner picked another model in the menu. Only the model is written, never the chat the
+        page holds: another page (the phone) may have newer messages in it. The chat keeps its place in the list."""
+        if not isinstance(model, str) or not model.strip():
+            return False
+        with self.lock:
+            index = self._load()
+            try:
+                with open(self._path(chat_id), encoding="utf-8") as f:
+                    chat = clean_chat(chat_id, json.load(f))
+            except (OSError, ValueError):
+                return False
+            if not chat:
+                return False
+            chat["model"] = model[:200]
+            tmp = self._path(chat_id) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(chat, f, ensure_ascii=False)
+            os.replace(tmp, self._path(chat_id))
+            index[chat_id] = self._meta(chat)
+        return True
+
     def delete(self, chat_id: str) -> bool:
         """Move the chat to chats/deleted (it can be restored)."""
         with self.lock:
@@ -1562,6 +1639,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, result)
             return True
         m = CHAT_PATH.match(path)
+        if m and m.group(2) == "/model":  # spec 037: the model picked in the menu, saved at once
+            body = self.read_dict()
+            if STORE.set_model(m.group(1), body.get("model")):
+                self.send_json(200, {"ok": True})
+            else:
+                self.send_json(404, {"error": "chat not found"})
+            return True
         if not m or m.group(2):
             return False
         if STORE.put(m.group(1), self.read_json()):
@@ -1782,7 +1866,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, result)
             return True
         m = CHAT_PATH.match(path)
-        if m and m.group(2):
+        if m and m.group(2) == "/restore":
             if STORE.restore(m.group(1)):
                 self.send_json(200, {"ok": True})
             else:

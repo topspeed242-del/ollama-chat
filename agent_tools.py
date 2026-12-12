@@ -1004,7 +1004,12 @@ def look_at_file(args: dict, settings: dict, ctx: dict) -> dict:
 
 
 WRITE_EXT = {".txt", ".md", ".csv", ".tsv", ".json", ".html", ".htm", ".xml", ".yaml", ".yml", ".log", ".srt",
-             ".vtt", ".tex", ".py", ".sql", ".css", ".ini", ".toml"}
+             ".vtt", ".tex", ".py", ".sql", ".css", ".ini", ".toml",
+             # Spec 038: a PowerShell script, for a command too long or too tangled to send inline (the Big thinker
+             # lost its last two steps on 12 Dec 2026 when this was refused). A .ps1 opens in Notepad when
+             # double-clicked; it runs only through run_command, with its card. .bat, .cmd, .js and .vbs run when
+             # double-clicked, so they stay out.
+             ".ps1"}
 
 
 def write_file(args: dict, settings: dict, ctx: dict) -> dict:
@@ -1026,6 +1031,8 @@ def write_file(args: dict, settings: dict, ctx: dict) -> dict:
                         "Refused: outside this chat's folder" if own else "Refused: outside the work folder")
     if is_private(target):
         raise ToolError("Refused: that name is reserved for private or hidden files.", "Refused: reserved name")
+    if os.path.splitext(name)[1].lower() not in WRITE_EXT and os.path.isfile(target):
+        raise ToolError(NOT_TEXT_FILE.format(name=name), "Refused: not a text file type")
     if os.path.splitext(name)[1].lower() not in WRITE_EXT:
         raise ToolError("Refused: only text files can be saved, with one of these endings: "
                         + " ".join(sorted(WRITE_EXT)) + ".", "Refused: not a text file type")
@@ -1064,6 +1071,33 @@ def write_file(args: dict, settings: dict, ctx: dict) -> dict:
               f"Replaced {name} (old version kept)" if replaced else f"Saved {name}")
 
 
+def already_says(text: str, old: str, new: str) -> bool:
+    """True when `new` is `old` with text around it, and the file has that same text around `old` already.
+
+    Spec 038, watched 13 Dec 2026: the Coder model searched a CSV for 'rder ID' (its own way of writing the
+    pattern), took that for a typo in the header and "fixed" it, 'rder ID' -> 'Order ID'. The header said
+    'Order ID' all along; the edit made it 'OOrder ID', and the model told the user it had fixed a typo.
+    """
+    if old not in new:
+        return False
+    cut = new.index(old)
+    before, after = new[:cut], new[cut + len(old):]
+    at = text.find(old)
+    while at >= 0:
+        end = at + len(old)
+        if at >= len(before) and text[at - len(before):at] == before and text[end:end + len(after)] == after:
+            return True
+        at = text.find(old, at + 1)
+    return False
+
+
+# Spec 038, 13 Dec 2026: write_file refused app.dex and two .class files, so the Coder model saved a .ps1 that
+# wrote comments into them as text, and ran it. Text written into a program, picture or document breaks it.
+NOT_TEXT_FILE = ("Refused: {name} is not a text file that can be saved here (a program, picture, archive or "
+                 "document breaks when text is written into it). Leave it as it is, and do not change it with a "
+                 "command either, unless the user asked for that file to change.")
+
+
 def edit_file(args: dict, settings: dict, ctx: dict) -> dict:
     """Change part of a text file that write_file may save: old_string -> new_string. Coding models expect this
     tool (they kept calling it when it did not exist). The save itself goes through write_file, so the same
@@ -1080,8 +1114,10 @@ def edit_file(args: dict, settings: dict, ctx: dict) -> dict:
     if not inside(target, work) or not os.path.isfile(target):
         raise ToolError(f"There is no such file inside {work} to change. To make a new file, use write_file.",
                         f"Not changed: {name} not found")
-    if os.path.splitext(name)[1].lower() not in WRITE_EXT or is_private(target):
-        raise ToolError("Refused: only text files that write_file may save can be changed.", "Refused: not a text file type")
+    if is_private(target):
+        raise ToolError("Refused: that name is reserved for private or hidden files.", "Refused: reserved name")
+    if os.path.splitext(name)[1].lower() not in WRITE_EXT:
+        raise ToolError(NOT_TEXT_FILE.format(name=name), "Refused: not a text file type")
     try:
         with open(target, "rb") as f:
             raw = f.read(WRITE_CHARS * 4 + 1)
@@ -1098,6 +1134,11 @@ def edit_file(args: dict, settings: dict, ctx: dict) -> dict:
     if count > 1 and args.get("replace_all") is not True:
         raise ToolError(f"old_string is in the file {count} times. Give more of the text around it so it is found "
                         "once, or set replace_all to true.", f"Not changed: text found {count} times in {name}")
+    if already_says(text, old, new):
+        shown = new if len(new) <= 80 else new[:77] + "..."
+        raise ToolError(f"Not changed: the file already says {shown!r} at that place, so this change would write "
+                        "part of it twice. Read the file again before changing it. To change more than that, give "
+                        "old_string with the text around it.", f"Not changed: {name} already says that")
     changed = text.replace(old, new)
     result = write_file({"path": target, "content": changed.replace("\n", newline), "_newline": "\n"}, settings, ctx)
     times = f" ({count} places)" if count > 1 else ""
@@ -1638,6 +1679,257 @@ def _wide_delete(command: str) -> bool:
     return False
 
 
+# Spec 038: what still gets a card where commands run without one (a project allowed for commands, spec 016, or a
+# chat in "Allow in this chat" mode, spec 018). Watched 12 Dec 2026: a command for "probe the app label another
+# way" also ran `adb shell "pm clear <app>"`, which erased that app's data in the emulator, and no card showed it.
+WIPES = [
+    (r"\bpm\s+(clear|uninstall|reset-permissions)\b|\bcmd\s+package\s+(clear|uninstall)\b"
+     r"|\badb(\.exe)?\b[^\n;]*\s(uninstall|emu\s+kill)\b",
+     "it erases or removes an app on the phone or emulator"),
+    (r"\badb(\.exe)?\b[^\n;]*\bshell\b[^\n;]*\b(rm|rmdir|wipe)\s", "it deletes files on the phone or emulator"),
+    (r"\b(clear-content|clear-recyclebin|clear-item|remove-itemproperty|remove-service|unregister-scheduledtask"
+     r"|uninstall-package|uninstall-module)\b|\bwinget\s+uninstall\b|\bmsiexec\b[^\n;]*\s/x|\bsc(\.exe)?\s+delete\b"
+     r"|\breg(\.exe)?\s+delete\b|\bgit\s+(clean|reset\s+--hard)\b|::delete\s*\(|\.delete\s*\(\s*\)",
+     "it deletes or uninstalls something"),
+]
+_MOVES_AWAY = re.compile(r"(?i)(^|[\s;|&({])(cd|chdir|set-location|sl|push-location|pushd)\s")
+
+
+_VALUE_FLAGS = ("include", "exclude", "filter", "erroraction", "ea", "warningaction", "wa", "depth")  # take a value
+_LISTS = re.compile(r"(?i)^\s*(get-childitem|gci|ls|dir|get-item|gi)(?=\s|$)(.*)$")
+
+
+def _arguments(text: str) -> list[str]:
+    """The plain arguments of one command: no flags, no values of the flags that take one."""
+    out, skip = [], False
+    for token in re.findall(r"\"[^\"]*\"|'[^']*'|\S+", text):
+        if token.startswith("-"):
+            skip = token.lstrip("-").lower() in _VALUE_FLAGS
+            continue
+        if skip:
+            skip = False
+            continue
+        out.append(token.strip("\"'"))
+    return out
+
+
+def _resolve(target: str, folder: str, moved: bool, assigned: dict) -> str:
+    """The full path a command means by `target` (a wildcard stands for its folder), or '' if it cannot be told."""
+    var = re.match(r"\$(\w+)(.*)$", target)
+    if var:
+        if var.group(1).lower() not in assigned:
+            return ""
+        target = assigned[var.group(1).lower()] + var.group(2)
+    target = re.sub(r"[\\/]*[^\\/]*[*?][^\\/]*$", "", target) or "."  # a wildcard: the folder it is in
+    if not os.path.isabs(target):
+        if moved or target.startswith(("\\", "/")) or not folder:
+            return ""
+        target = os.path.join(folder, target)
+    return os.path.normpath(target)
+
+
+def _place(target: str, folder: str, moved: bool, assigned: dict) -> str:
+    """'inside', 'outside' or 'unknown' for one path a command deletes or lists."""
+    path = _resolve(target, folder, moved, assigned)
+    if not path:
+        return "unknown"
+    return "inside" if folder and inside(path, folder) else "outside"
+
+
+# Spec 038, watched 12 Dec 2026: asked to tidy a project, the Coder model made a backup with
+# `Copy-Item proj proj\_backup_before_tidy -Recurse`. A folder copied into itself copies the copy again and again:
+# 9,594 files in 29,831 folders, paths over 8,000 characters, until the app stopped it after 3 minutes. Never useful.
+_COPIES = re.compile(r"(?i)(?:^|[\s;|&({])(copy-item|cpi|cp|copy|xcopy|robocopy|move-item|mi|mv|move)(?:\.exe)?"
+                     r"(?=\s|$)([^;|}\n]*)")
+_DEST_FLAG = re.compile(r"(?i)-dest(?:ination)?\s+(\"[^\"]*\"|'[^']*'|\S+)")
+
+
+def copies_into_itself(command: str, folder: str) -> bool:
+    assigned = {name.lower(): value for name, value in
+                re.findall(r"(?i)\$(\w+)\s*=\s*[\"']([^\"'$`]+)[\"']", command)}
+    moved = bool(_MOVES_AWAY.search(command))
+    for m in _COPIES.finditer(command):
+        verb, text = m.group(1).lower(), m.group(2)
+        flag = _DEST_FLAG.search(text)
+        args = [a for a in _arguments(_DEST_FLAG.sub(" ", text)) if not a.startswith("/")]  # robocopy's /MIR
+        if flag:
+            sources, target = args, flag.group(1).strip("\"'")
+        elif verb in ("robocopy", "xcopy") and len(args) >= 2:
+            sources, target = args[:1], args[1]
+        elif len(args) >= 2:
+            sources, target = args[:-1], args[-1]
+        else:
+            continue
+        dest = _resolve(target, folder, moved, assigned)
+        for source in sources:
+            src = _resolve(source, folder, moved, assigned)
+            if dest and src and same(dest) != same(src) and inside(dest, src):
+                return True
+    return False
+
+
+def _pipe_source(command: str, start: int, folder: str, moved: bool, assigned: dict) -> str:
+    """Where a delete fed by a pipe gets its files: `Get-ChildItem <inside> | Remove-Item` deletes inside."""
+    statement = re.split(r"[;\n]", command[:start])[-1]
+    parts = statement.split("|")
+    lister = _LISTS.match(parts[0].split("{")[-1]) if len(parts) > 1 else None
+    if not lister:
+        return "unknown"
+    paths = _arguments(lister.group(2)) or ["."]
+    places = {_place(p, folder, moved, assigned) for p in paths}
+    return "inside" if places == {"inside"} else "outside" if "outside" in places else "unknown"
+
+
+def _delete_outside(command: str, folder: str) -> str:
+    """A delete (Remove-Item, del, rm, ...) of something not plainly inside `folder`, where commands start:
+    'outside', 'unknown' (not told by the command: fed by a pipe from elsewhere, a variable set elsewhere, a
+    relative path after the command moved to another folder) or '' (everything it deletes is inside)."""
+    assigned = {name.lower(): value for name, value in
+                re.findall(r"(?i)\$(\w+)\s*=\s*[\"']([^\"'$`]+)[\"']", command)}
+    moved = bool(_MOVES_AWAY.search(command))
+    worst = ""
+    for m in re.finditer(r"(?i)(?:^|[\s;|&({])" + _DELETE + r"(?:\.exe)?(?=\s|$)([^;|}\n]*)", command):
+        targets = _arguments(m.group(1))
+        piped = not targets or all(re.match(r"(?i)\$(_|psitem)\b", x) for x in targets)
+        # `gci out | Remove-Item` and `gci out | ForEach-Object { Remove-Item $_.FullName }` (watched 12 Dec 2026)
+        places = ({_pipe_source(command, m.start(), folder, moved, assigned)} if piped
+                  else {_place(x, folder, moved, assigned) for x in targets})
+        if "outside" in places:
+            return "outside"
+        if "unknown" in places:
+            worst = "unknown"
+    return worst
+
+
+# Spec 038: the file tools never read keys, password stores or hidden settings (is_private). Watched 12 Dec 2026:
+# after read_file refused, Qwen4 printed the same files with Get-Content in a command. Where commands run
+# without a card, a command that names such a place gets one.
+_ENV_REF = re.compile(r"(?i)\$env:(\w+)|%(\w+)%")
+
+
+_PLACE_VARS = {"appdata", "localappdata", "userprofile"}
+
+
+def _names_private(command: str, folder: str) -> bool:
+    # `$env:Path += ";C:\Users\me\.local\bin"` only lets a program be found; it reads nothing (IPTV chat, 12 Dec)
+    text = re.sub(r"(?i)\$env:\w+\s*\+?=\s*(\"[^\"]*\"|'[^']*')", "", command)
+    text = _ENV_REF.sub(lambda m: os.environ.get(m.group(1) or m.group(2), m.group(0))
+                        if (m.group(1) or m.group(2)).lower() in _PLACE_VARS else m.group(0), text)
+    text = re.sub(r"(?i)\$home\b|(?<![\w.])~(?=[\\/])", lambda m: HOME, text)
+    if any(is_private(p) for p in re.findall(r"[A-Za-z]:[\\/][^\s\"'`;|,()<>]*", text)):
+        return True
+    for token in re.findall(r"\"[^\"]*\"|'[^']*'|[^\s;|,()<>]+", text):
+        path = token.strip("\"'")
+        if (folder and path and not path.startswith(("-", "$")) and not re.match(r"[A-Za-z]:", path)
+                and is_private(path) and os.path.exists(os.path.join(folder, path))):
+            return True  # a relative path that exists: `.git\config`, `.env`
+    return False
+
+
+# A PowerShell script the command runs: `-File x.ps1`, `& "x.ps1"`, `. .\x.ps1` or `.\x.ps1` (spec 038).
+_RUNS_SCRIPT = re.compile(r"""(?i)(?:-file\s+|(?:^|[;\n{(|&])\s*(?:&|\.)\s+|(?:^|[;\n{(])\s*(?=\.{1,2}[\\/]))"""
+                          r"""(["']?)([^"'\s;|&]+\.ps1)\1""")
+SCRIPT_CHECK_BYTES = 256_000
+
+
+_FETCHES = re.compile(r"(?i)\b(invoke-webrequest|iwr|invoke-restmethod|irm|curl|wget|start-bitstransfer|copy-item|"
+                      r"cpi|copy|move-item|mi|move|expand-archive)\b")
+
+
+def _scripts_run(command: str, folder: str) -> list[str] | None:
+    """The text of each .ps1 the command runs, or None when one cannot be read here (missing, too large)."""
+    texts = []
+    for m in _RUNS_SCRIPT.finditer(command):
+        path = os.path.expandvars(m.group(2))
+        path = path if os.path.isabs(path) else os.path.join(folder or HOME, path)
+        try:
+            if os.path.getsize(path) > SCRIPT_CHECK_BYTES:
+                return None
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                texts.append(f.read())
+        except OSError:
+            # Written by this same command (`Set-Content x.ps1 -Value $text; & .\x.ps1`, watched 12 Dec 2026):
+            # its text is in the command and is checked with it. Not when it could come from elsewhere.
+            name = re.escape(os.path.basename(path))
+            if not _FETCHES.search(command) and re.search(
+                    r"(?i)(\b(set-content|add-content|out-file|sc|ac)\b|>)[^;\n]*" + name, command):
+                continue
+            return None
+    return texts
+
+
+def careful_reason(command: str, folder: str) -> str:
+    """Spec 038: why this command needs a card even where commands are allowed, or ''. A script it runs is
+    checked as if its text were part of the command: saved with write_file, it could hide the same steps."""
+    scripts = _scripts_run(command, folder)
+    if scripts is None:
+        return "it runs a script that cannot be checked here"
+    if any(_RUNS_SCRIPT.search(text) for text in scripts):
+        return "it runs a script that runs another script"
+    for text in [command] + scripts:
+        low = text.lower()
+        for pattern, why in WIPES:
+            if re.search(pattern, low, re.S):
+                return why
+        place = _delete_outside(text, folder)
+        if place == "outside":
+            return "it deletes something outside this chat's folder"
+        if place == "unknown":
+            return "it deletes files, and the app cannot tell which ones"
+        if _names_private(text, folder):
+            return "it reaches a private place (keys, passwords or hidden settings) that the file tools never read"
+        if _writes_into_non_text(text, folder):
+            return "it writes into a file that is not plain text (a program, picture, archive or document), which can break it"
+    return ""
+
+
+# Spec 038 (NOT_TEXT_FILE): the file tools refuse to write these; a command or a script that does gets a card.
+_WRITES_TEXT = re.compile(r"(?i)(?:^|[\s;|&({.:])(set-content|add-content|out-file|sc|ac|write(?:all)?text|"
+                          r"writealllines|writeallbytes|appendalltext|appendalllines)(?=[\s(]|$)")
+_NOT_TEXT_NAME = re.compile(r"(?i)(?<![\w*?])([\w\-.]*[\w\-]\.(?:dex|class|exe|dll|so|apk|jar|aar|zip|7z|rar|png|"
+                            r"jpe?g|gif|webp|bmp|ico|pdf|docx|xlsx|pptx|db|sqlite|bin|mp3|mp4|mkv|wav))\b")
+_WALK_LIMIT = 20000
+
+
+def _writes_into_non_text(command: str, folder: str) -> bool:
+    """A command that writes (Set-Content, Out-File, [IO.File]::WriteAllText, ...) and names a file of a type the
+    file tools never write, which is already there: in the folder as named, or by its name anywhere under it."""
+    if not folder or not _WRITES_TEXT.search(command):
+        return False
+    names = {m.group(1).lower() for m in _NOT_TEXT_NAME.finditer(command)}
+    if not names:
+        return False
+    seen = 0
+    for _root, _dirs, files in os.walk(folder):
+        for f in files:
+            if f.lower() in names:
+                return True
+        seen += len(files) + len(_dirs)
+        if seen > _WALK_LIMIT:
+            return False
+    return False
+
+
+# Spec 038, 13 Dec 2026: asked to "tidy up my project folder a bit", the Coder model deleted a decompiled source
+# whose own header said "kept for old builds"; in a project where commands are allowed, a delete inside the
+# folder ran without a card. Of the owner's 174 saved commands, one deletes anything. A delete that the owner's
+# last message did not ask for now asks first. "Tidy" and "organise" are not asking for a delete.
+_ASKS_DELETE = re.compile(
+    r"(?i)\b(delet\w*|remov\w*|clean\w*|clear\w*|empt(?:y|ie\w*)|wip(?:e|es|ing)|eras\w*|get rid|purg\w*|trash\w*|"
+    r"uninstall\w*|rebuild\w*|redo|reset|start over|from scratch|overwrit\w*|replac\w*|rm|del)\b"
+    r"|احذف|حذف|امسح|مسح|نظف|نظّف|فرغ|فرّغ|شيل")
+_DELETES = re.compile(r"(?i)(?:^|[\s;|&({])" + _DELETE + r"(?:\.exe)?(?=\s|$)|\]::delete\s*\(")
+
+
+def unasked_delete(command: str, folder: str, messages) -> bool:
+    texts = [command] + (_scripts_run(command, folder) or [])
+    if not any(_DELETES.search(text) for text in texts):
+        return False
+    said = next((str(m.get("content") or "") for m in reversed(messages or [])
+                 if isinstance(m, dict) and m.get("role") == "user"), "")
+    return not _ASKS_DELETE.search(said)
+
+
 def hard_refusal(command: str) -> str | None:
     low = command.lower()
     for pattern, why in HARD_REFUSALS:
@@ -1844,6 +2136,10 @@ def propose_command(args: dict, settings: dict, ctx: dict) -> dict:
     if why:
         raise ToolError(f"Refused without asking the user: {why}. Do not try another way to do this.",
                         "Refused a dangerous command")
+    if copies_into_itself(command, save_folder(settings)):
+        raise ToolError("Refused without asking the user: it copies or moves a folder into a folder inside itself, "
+                        "which copies the copy again and again until the disk is full. If a copy is needed, put it "
+                        "next to the folder, not inside it.", "Refused: a folder copied into itself")
     if asks_pc_facts(command):
         try:
             report = _pc_report()
@@ -1864,12 +2160,19 @@ def propose_command(args: dict, settings: dict, ctx: dict) -> dict:
                                 "project": card_project(settings, ctx.get("remote", False))}
     reads = looks_read_only(command)
     purpose = " ".join(str(args.get("purpose") or "").split())[:200]
+    wipe = careful_reason(command, save_folder(settings))  # spec 038: asks even where commands are allowed
+    if not wipe and unasked_delete(command, save_folder(settings), ctx.get("messages")):
+        wipe = "it deletes files, and your message did not ask for anything to be deleted"
+    note = ("This looks like it only looks things up." if reads
+            else "This can change things on your PC. Allow it only if you understand it.")
+    if wipe:
+        note = f"Careful: {wipe}. Allow it only if you meant that."
     return {
-        "approval": approval, "command": command, "risk": "reads" if reads else "changes", "purpose": purpose,
-        "project": card_project(settings, ctx.get("remote", False)),
-        "auto": project_allows(settings, "commands", ctx.get("remote", False)),
-        "note": ("This looks like it only looks things up." if reads
-                 else "This can change things on your PC. Allow it only if you understand it."),
+        "approval": approval, "command": command, "risk": "reads" if reads and not wipe else "changes",
+        "purpose": purpose,
+        "project": "" if wipe else card_project(settings, ctx.get("remote", False)),
+        "auto": project_allows(settings, "commands", ctx.get("remote", False)) and not wipe,
+        "note": note,
     }
 
 
@@ -1895,7 +2198,11 @@ def answer_command(approval: str, allow: bool, remote: bool = False, project: bo
     if project and not remote:
         grant_project(item.get("project", ""), "commands")
     folder = item.get("folder") or settings["work_folder"]
-    return run_powershell(item["command"], folder if os.path.isdir(folder) else settings["work_folder"], approval)
+    out = run_powershell(item["command"], folder if os.path.isdir(folder) else settings["work_folder"], approval)
+    # Spec 038: a command that may have changed things lets the page take a looking step again (watched 12 Dec
+    # 2026: after a delete, listing the folder to check was skipped as "nothing has changed since").
+    out["may_change"] = not looks_read_only(item["command"])
+    return out
 
 
 _running: dict[str, subprocess.Popen] = {}
@@ -2282,11 +2589,12 @@ TOOLS = {
         "so measure one drive or folder at a time. This is Windows PowerShell 5.1: join commands with ; (not &&), "
         "no bash syntax. If a command fails, read the error and change the command; never send the same one again. "
         "Win32_ classes need no -Namespace (never root\wmi). For hardware and disk space use pc_info instead. "
-        "To search inside files in the allowed folders use search_text.",
+        "To search inside files in the allowed folders use search_text. For a long script, save it as a .ps1 with "
+        "write_file and run it with: powershell -NoProfile -ExecutionPolicy Bypass -File name.ps1",
         {"command": {"type": "string", "description": "One PowerShell command"},
          "purpose": {"type": "string", "description": "What the command does, in one short plain sentence in the "
                      "user's language, for someone who does not read PowerShell, e.g. 'Checks how much space is "
-                     "free on drive C.'"}},
+                     "free on drive C.' Name everything it changes, deletes or erases."}},
         ["command", "purpose"])),
     "search_mail": (("mail",), search_mail, _tool(
         "search_mail", "Search the user's Gmail (read only). Returns the newest matching mails with id, sender, "
@@ -2870,6 +3178,25 @@ def _cloud_prompt(settings: dict) -> str:
     return "\n".join(lines + cannot_lines(settings) + METHOD + RULES)
 
 
+# Spec 038: every model opened folders one level at a time before it searched (12 Dec 2026, test loop); the Coder
+# model opened 13 and ran out of steps without looking inside a file. At the third listing in a row, once a task:
+SEARCH_HINT = ("\n\n[From the app: to find which file holds a name, a word or some code, search_text looks inside "
+               "every file under a folder at once; that is quicker than opening folders one by one.]")
+
+
+def _folder_walk(messages) -> bool:
+    """True when the two steps before this one, in this task, were folder listings, and the hint was not given."""
+    steps = []
+    for m in reversed(messages if isinstance(messages, list) else []):
+        if not isinstance(m, dict) or m.get("role") == "user":
+            break
+        if m.get("role") == "tool":
+            if SEARCH_HINT.strip() in str(m.get("content") or ""):
+                return False
+            steps.append(m.get("tool_name"))
+    return steps[:2] == ["list_folder", "list_folder"]
+
+
 def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, chat: str = "", model: str = "",
              gone=None) -> dict:
     """Run one tool for the page. Checks the switch again at this moment. `remote`: asked from the phone.
@@ -2944,6 +3271,8 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
     except Exception:  # noqa: BLE001 - never let a tool crash the server
         log.exception("tool %s failed", name)
         return {"ok": False, "content": "The tool failed unexpectedly.", "label": "This step did not work"}
+    if name == "list_folder" and result.get("ok") and settings["access"]["read"] and _folder_walk(messages):
+        result["content"] = str(result.get("content") or "") + SEARCH_HINT
     if cloud and settings["keep_private"] and isinstance(result.get("content"), str):
         # What the model reads goes to the cloud: say "the work folder", not where it is on this PC.
         for path in {settings["work_folder"], real(settings["work_folder"])}:

@@ -100,7 +100,7 @@ class SaveAndCommandTests(Base):
         with open(os.path.join(kept, backups[0]), encoding="utf-8") as f:
             self.assertEqual(f.read(), "x secret")
         self.assertFalse(self.tool("write_file", {"path": os.path.join(self.y, "z.txt"), "content": "no"}, A)["ok"])
-        self.assertFalse(self.tool("write_file", {"path": "run.ps1", "content": "no"}, A)["ok"])
+        self.assertFalse(self.tool("write_file", {"path": "run.bat", "content": "no"}, A)["ok"])  # .ps1 is allowed (spec 038)
         self.assertTrue(self.tool("write_file", {"path": "plain.txt", "content": "hi"}, "")["ok"])
         self.assertTrue(os.path.isfile(os.path.join(self.work, "plain.txt")))
 
