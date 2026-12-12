@@ -53,6 +53,7 @@
     ask_free_model: "cloud",  // spec 032: one question to a free cloud model
     calculate: "calc", query_table: "grid",  // spec 033: exact sums, and questions to a spreadsheet
     save_lesson: "pen", find_examples: "book",  // spec 034: a rule for every chat, and solved examples
+    search_text: "search",  // spec 037: text inside files
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -982,7 +983,7 @@
 
   // Which side of "keep my files away from the web" the open chat is on, from its own steps (as the server judges it).
   const FILE_TOOLS = new Set(["list_folder", "find_files", "read_file", "look_at_file", "search_documents", "use_skill",
-    "read_skill_file", "search_mail", "read_mail", "ask_helper", "query_table"]);
+    "read_skill_file", "search_mail", "read_mail", "ask_helper", "query_table", "search_text"]);
   const WEB_TOOLS = new Set(["web_search", "open_page"]);
   function chatSide() {
     let files = false, web = false;
@@ -3243,7 +3244,7 @@
 
   const USED = [
     ["Files read", ["read_file", "read_skill_file"]], ["Folders looked in", ["list_folder"]],
-    ["Searches of your files", ["find_files", "search_documents"]], ["Web searches and pages", ["web_search", "open_page"]],
+    ["Searches of your files", ["find_files", "search_text", "search_documents"]], ["Web searches and pages", ["web_search", "open_page"]],
     ["Files saved or changed", ["write_file", "edit_file", "download_file"]], ["Commands run", ["run_command"]],
     ["Mail looked at", ["search_mail", "read_mail"]],
   ];
@@ -3802,6 +3803,7 @@
     switch (call.name) {
       case "list_folder": return a.path ? "Looking in " + baseName(a.path) : "Looking at your allowed folders";
       case "find_files": return 'Searching your files for "' + (a.name || "") + '"';
+      case "search_text": return 'Searching inside ' + (a.folder ? baseName(a.folder) : "your files") + ' for "' + (a.text || "") + '"';
       case "read_file": return "Reading " + baseName(a.path);
       case "web_search": return 'Searching the web: "' + (a.query || "") + '"';
       case "open_page": {
@@ -3944,6 +3946,7 @@
   const STEP_WORDS = {
     read_file: ["read 1 file", "read # files"], list_folder: ["looked in 1 folder", "looked in # folders"],
     find_files: ["searched for files once", "searched for files # times"],
+    search_text: ["searched inside files once", "searched inside files # times"],
     web_search: ["searched the web once", "searched the web # times"], open_page: ["opened 1 page", "opened # pages"],
     search_documents: ["searched your documents once", "searched your documents # times"],
     search_mail: ["searched your mail once", "searched your mail # times"], read_mail: ["read 1 mail", "read # mails"],

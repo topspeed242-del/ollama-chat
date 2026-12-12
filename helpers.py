@@ -23,7 +23,7 @@ import models as model_roles
 CALL = None  # set by the server: payload -> Ollama's reply message ({"content", "tool_calls"})
 
 # Only tools that look and show no card. No saving, no commands, no web, no questions, no other helper.
-LOOK_TOOLS = ("list_folder", "find_files", "read_file", "look_at_file", "search_documents", "search_mail",
+LOOK_TOOLS = ("list_folder", "find_files", "search_text", "read_file", "look_at_file", "search_documents", "search_mail",
               "read_mail", "pc_info", "use_skill", "read_skill_file",
               "query_table", "calculate")  # spec 033: exact numbers for a helper too
 MAX_STEPS = 6          # rounds with tools; then it must write its report

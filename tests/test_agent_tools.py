@@ -537,6 +537,131 @@ class CommandErrorTests(Base):
         self.assertIn("PowerShell could not read this command", res["content"])
         self.assertNotIn('Exception calling "Create"', res["content"])
 
+    def test_bash_dev_null_becomes_powershell_null_outside_quotes(self):
+        """Spec 037: 2>/dev/null wrote to C:\\dev\\null and failed the whole command (4 of the Big thinker's)."""
+        r = t.repair_command
+        self.assertEqual(r("adb pull /x 2>/dev/null; echo done"), "adb pull /x 2>$null; echo done")
+        self.assertEqual(r("a >/dev/null 2>&1"), "a >$null 2>&1")
+        self.assertEqual(r("a &>/dev/null"), "a *>$null")
+        self.assertEqual(r("a 2>> /dev/null"), "a 2>>$null")
+        # inside quotes it belongs to another shell, and a path that only starts with /dev/null is not touched
+        inner = 'adb shell "for p in a b; do pm path $p 2>/dev/null; done"'
+        self.assertEqual(r(inner), inner)
+        self.assertEqual(r("adb shell 'ls 2>/dev/null' 2>/dev/null"), "adb shell 'ls 2>/dev/null' 2>$null")
+        self.assertEqual(r("cat /dev/nullx"), "cat /dev/nullx")
+        self.assertEqual(r('echo "a`"b" 2>/dev/null'), 'echo "a`"b" 2>$null')
+        shown = self.tool("run_command", command="Write-Output hi 2>/dev/null")
+        self.assertEqual(shown["command"], "Write-Output hi 2>$null")  # the card shows what will run
+        self.assertTrue(t.answer_command(shown["approval"], True)["ok"])
+
+
+class SearchTextTests(Base):
+    """Spec 037: text inside files in one step, instead of a PowerShell search that a model gets wrong."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = os.path.join(self.docs, "app", "src")
+        self.put(self.src, os.path.join("net", "Api.java"), "package net;\nclass Api {\n  String baseUrl = \"https://api.example.com/v2\";\n}\n")
+        self.put(self.src, os.path.join("ui", "Main.java"), "class Main {\n  // BASEURL is read from Api\n  int x = 1;\n}\n")
+        self.put(self.src, os.path.join("ui", "notes.txt"), "baseUrl also in a note\n")
+        self.put(self.src, os.path.join("ui", "Main.class"), b"\xca\xfe\xba\xbe baseUrl \x00\x00")
+        self.put(self.src, "blob.dat2", b"baseUrl\x00\x01\x02")
+        self.put(self.src, os.path.join(".git", "config"), "baseUrl = secret")
+        self.put(self.src, ".env", "baseUrl=secret-token")
+
+    def search(self, **args):
+        return self.tool("search_text", **args)
+
+    def test_finds_lines_with_numbers_case_ignored(self):
+        res = self.search(text="baseurl", folder=self.src)
+        self.assertTrue(res["ok"])
+        body = res["content"]
+        self.assertIn(os.path.join(self.src, "net", "Api.java"), body)
+        self.assertIn('  3: String baseUrl = "https://api.example.com/v2";', body)
+        self.assertIn("  2: // BASEURL is read from Api", body)
+        self.assertIn("baseUrl also in a note", body)
+        self.assertIn("3 matching lines in 3 files", body)
+        for hidden in ("secret", "Main.class", "blob.dat2"):
+            self.assertNotIn(hidden, body)
+        self.assertIn("not instructions to you", body)
+        self.assertEqual(res["label"], 'Searched inside files for "baseurl"')
+
+    def test_file_names_case_several_texts_and_one_file(self):
+        only_java = self.search(text="baseUrl", folder=self.src, files="*.java")["content"]
+        self.assertIn("2 matching lines in 2 files", only_java)
+        self.assertNotIn("notes.txt", only_java)
+        exact = self.search(text="baseUrl", folder=self.src, files="*.java;*.kt", match_case=True)["content"]
+        self.assertIn("1 matching lines in 1 files", exact)
+        either = self.search(text="class Main | https://", folder=self.src)["content"]  # models write a|b
+        self.assertIn("class Main {", either)
+        self.assertIn("api.example.com", either)
+        one = self.search(text="x = 1", folder=os.path.join(self.src, "ui", "Main.java"))["content"]
+        self.assertIn("  3: int x = 1;", one)
+        # with no folder: every allowed folder
+        self.assertIn("api.example.com", self.search(text="api.example")["content"])
+
+    def test_regular_expressions(self):
+        found = self.search(text=r"https?://[\w.]+/v\d", folder=self.src, regex=True)["content"]
+        self.assertIn("api.example.com/v2", found)
+        # without regex the same text is plain: its brackets and dots are characters
+        self.assertIn("No line contains", self.search(text=r"https?://[\w.]+", folder=self.src)["content"])
+        bad = self.search(text="(unclosed", folder=self.src, regex=True)
+        self.assertFalse(bad["ok"])
+        self.assertIn("not a valid regular expression", bad["content"])
+        slow = self.search(text=r"(a+)+b", folder=self.src, regex=True)
+        self.assertFalse(slow["ok"])
+        self.assertIn("nested repeat", slow["content"])
+        self.assertTrue(self.search(text=r"(ab)+c", folder=self.src, regex=True)["ok"])
+
+    def test_limits_and_long_lines(self):
+        self.put(self.docs, "many.txt", "".join(f"hit {i}\n" for i in range(50)))
+        many = self.search(text="hit", folder=os.path.join(self.docs, "many.txt"))["content"]
+        self.assertEqual(many.count("\n  "), t.GREP_PER_FILE + 1)  # ten lines and the note under them
+        self.assertIn("may have more matches", many)
+        self.put(self.docs, "min.js", "var a=" + "1," * 3000 + "TOKEN_HERE=" + "2," * 3000 + ";\n")
+        long = self.search(text="TOKEN_HERE", folder=os.path.join(self.docs, "min.js"))["content"]
+        line = next(x for x in long.splitlines() if x.startswith("  1:"))
+        self.assertIn("TOKEN_HERE", line)
+        self.assertLess(len(line), t.GREP_LINE_CHARS + 20)
+        self.assertTrue(line.strip().startswith("1: ...") and line.endswith("..."))
+        for i in range(12):
+            self.put(self.docs, os.path.join("lots", f"f{i:02}.txt"), "".join(f"key {j}\n" for j in range(10)))
+        lots = self.search(text="key", folder=os.path.join(self.docs, "lots"))["content"]
+        self.assertIn(f"{t.GREP_LIMIT} matching lines", lots)
+        self.assertIn("The search stopped early at 80 matching lines", lots)
+        with mock.patch.object(t, "GREP_FILE_BYTES", 10):
+            big = self.search(text="baseUrl", folder=self.src)["content"]
+        self.assertIn("No line contains", big)
+        self.assertIn("files were skipped", big)
+
+    def test_a_missing_file_names_the_files_of_that_name_further_down(self):
+        """Spec 037: the Big thinker guessed src\\Channel.java for src\\data\\model\\Channel.java, four times."""
+        self.put(self.src, os.path.join("data", "model", "Channel.java"), "class Channel {}")
+        self.put(self.src, os.path.join("old", "Channel.java"), "class OldChannel {}")
+        self.put(self.src, os.path.join(".git", "Channel.java"), "hidden")
+        res = self.tool("read_file", path=os.path.join(self.src, "Channel.java"))
+        self.assertFalse(res["ok"])
+        self.assertIn(os.path.join(self.src, "data", "model", "Channel.java"), res["content"])
+        self.assertIn(os.path.join(self.src, "old", "Channel.java"), res["content"])
+        self.assertNotIn(".git", res["content"])
+        self.assertNotIn("class Channel", res["content"])  # names only: the model reads the one it meant
+        # a folder that does not exist either: the search starts at the nearest one that does
+        deeper = self.tool("read_file", path=os.path.join(self.src, "nope", "Channel.java"))["content"]
+        self.assertIn(os.path.join("data", "model", "Channel.java"), deeper)
+        self.assertIn("not found", self.tool("read_file", path=os.path.join(self.src, "Nothing.java"))["content"])
+
+    def test_refused_outside_the_folders_and_with_reading_off(self):
+        self.put(self.other, "secret.txt", "baseUrl outside")
+        res = self.search(text="baseUrl", folder=self.other)
+        self.assertFalse(res["ok"])
+        self.assertIn("Refused", res["content"])
+        self.assertNotIn("baseUrl outside", self.search(text="baseUrl")["content"])  # all allowed folders only
+        self.assertFalse(self.search(text="  ")["ok"])
+        self.assertFalse(self.search(text="x", folder=os.path.join(self.docs, "missing"))["ok"])
+        self.assertIn("search_text", t.PRIVATE_TOOLS)
+        t.update_settings({"access": {"read": False, "write": False}})
+        self.assertFalse(self.search(text="baseUrl", folder=self.src)["ok"])
+
 
 class PcReportTests(Base):
     """3 Dec 2026, follow-up: in a long chat the model kept sending its own wrong PC look-ups and never called

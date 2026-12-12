@@ -49,13 +49,20 @@ FOLLOW_UP_WORDS = 25
 #     in use by something else it ran just as fast; it is the tightest of the three.
 # All three found a number at the start, the middle and the end of a 37,000 to 52,000 token text.
 #
+# Spec 037 (12 Dec 2026, Ollama 0.40.22): the picture readers now run on the processor (LLAMA_ARG_MMPROJ_OFFLOAD=0
+# for this user, with LLAMA_ARG_FIT_TARGET=256; set by ~/.claude/tool-setup/ollama-mmproj-cpu.cmd). That frees
+# about 850 MiB of the card, so bonsai gets 72K:
+#   bonsai 72K with 68,500 tokens in it: card at 11,268 MiB (960 free), 100% GPU, 40 tokens/s, reads 1,157/s.
+#   (64K with 60,800 tokens: 11,223 MiB, 40 tokens/s. Writing is slower than at 48K because the room is fuller.)
+# WITHOUT those two settings 72K does not fit: put bonsai back to 49152 (ollama-mmproj-cpu-undo.cmd says so too).
+#
 # qwen4-uncensored:35b (30 GB, no role; measured 11 Dec 2026 on Ollama 0.40.21): larger than the card at any
 # room, about 31% of it on the card and the rest on the processor. That split and its speed do not depend on
 # the room: at 64K with 47,300 tokens in it, it read 1,500 tokens/s and wrote 43/s (48 to 52 at 16K), with the
 # card at 11.6 GB and about 6 GB of the PC's 31 GB of memory left free. With 16K the app's own instructions
 # (4,400 tokens for it) took a quarter of the room, so it gets 64K. Its own Modelfile sets the read batch (2048);
 # the app asks for 4096 (BATCH_BY_MODEL below).
-CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152,
+CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 73728,
                 "qwen4-uncensored:35b": 65536}
 # Spec 036, the read batch (how many tokens the engine reads in one go), measured 12 Dec 2026 on the idle PC with
 # a 32,000-token chat, the model loaded fresh each time:

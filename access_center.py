@@ -21,6 +21,7 @@ MAX_STEPS = 80   # steps that are sent to the page
 SECTION_OF = {
     "list_folder": "files", "find_files": "files", "read_file": "files", "look_at_file": "files", "write_file": "files", "edit_file": "files",
     "query_table": "files",  # spec 033
+    "search_text": "files",  # spec 037
     "search_documents": "documents",
     "web_search": "web", "open_page": "web", "download_file": "web",
     "run_command": "commands", "pc_info": "commands",
