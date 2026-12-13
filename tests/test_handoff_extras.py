@@ -248,5 +248,110 @@ class SettingsTests(NoteBase):
         self.assertNotIn("notes", t.load_settings()["model_roles"])
 
 
+LONG = {"id": "eeee0001", "title": "Long work", "model": "gemma", "messages": [
+    said(f"question {i} about part_{i}.cfg") if i % 2 == 0 else {"role": "assistant", "content": "answer " + "w" * 300}
+    for i in range(40)], "summary": {"text": "Goal: long work.", "upto": 10}}
+
+
+def engine(loaded=("gemma",), asked=None, text="READY", on_chat=None):
+    """A stand-in for Ollama with `loaded` models in memory; records every request but api/ps."""
+    def fake(path, payload=None, timeout=5.0):
+        if path == "api/ps":
+            return {"models": [{"name": n, "size_vram": 1} for n in loaded]}
+        if asked is not None:
+            asked.append((path, payload))
+        if path == "api/chat":
+            if on_chat:
+                on_chat()
+            return {"message": {"content": text}}
+        return {"models": []}
+    return fake
+
+
+class ReadyTests(NoteBase):
+    def setUp(self):
+        super().setUp()
+        self.idle = mock.patch.object(server, "idle_seconds", return_value=120.0)
+        self.idle.start()
+        self.addCleanup(self.idle.stop)
+        self.addCleanup(setattr, server, "_replying", 0)
+
+    def test_a_ready_note_is_written_when_the_model_is_loaded_and_the_app_idle(self):
+        self.keep(LONG)
+        asked = []
+        with mock.patch.object(server, "ollama", engine(asked=asked)):
+            self.assertEqual(server.ready_tick(), LONG["id"])
+        ready = server.STORE.get(LONG["id"])["ready"]
+        self.assertEqual((ready["text"], ready["upto"]), ("READY", 40))
+        self.assertEqual([p for p, _ in asked], ["api/chat"])  # nothing loaded or unloaded besides
+        with mock.patch.object(server, "ollama", engine(asked=asked)):
+            self.assertEqual(server.ready_tick(), "")  # fresh now
+
+    def test_no_ready_note_while_a_reply_runs_or_within_a_minute_of_a_request(self):
+        self.keep(LONG)
+        asked = []
+        with mock.patch.object(server, "ollama", engine(asked=asked)):
+            server._replying = 1
+            self.assertEqual(server.ready_tick(), "")
+            server._replying = 0
+            with mock.patch.object(server, "idle_seconds", return_value=59.0):
+                self.assertEqual(server.ready_tick(), "")
+        self.assertEqual(asked, [])
+
+    def test_no_ready_note_when_the_note_model_is_not_loaded(self):
+        self.keep(LONG)
+        asked = []
+        with mock.patch.object(server, "ollama", engine(loaded=("qwen",), asked=asked)):
+            self.assertEqual(server.ready_tick(), "")
+        self.assertEqual(asked, [])  # no request: nothing loaded, nothing unloaded
+
+    def test_a_short_chat_or_a_fresh_ready_note_is_not_due(self):
+        self.assertFalse(server.ready_due(dict(LONG, summary=None)))
+        self.assertTrue(server.ready_due(copy.deepcopy(LONG)))
+        chat = self.ready(self.keep(LONG), 21)
+        self.assertFalse(server.ready_due(chat))  # 19 messages old
+        chat = self.ready(chat, 20)
+        self.assertTrue(server.ready_due(chat))  # 20 messages old
+
+    def test_a_reply_stops_the_ready_note(self):
+        self.keep(LONG)
+        asked = []
+        with mock.patch.object(server, "ollama", engine(asked=asked, on_chat=lambda: setattr(server, "_replying", 1))), \
+                mock.patch.object(server, "room_for", return_value=100):
+            self.assertEqual(server.ready_tick(), "")
+        self.assertEqual(len(asked), 1)  # the second piece was never asked for
+        self.assertNotIn("ready", server.STORE.get(LONG["id"]))
+
+    def test_polls_do_not_count_as_asked(self):
+        self.idle.stop()
+        server.mark_asked()
+        server._asked_at -= 100
+        for path in ("/api/ping", "/api/settings"):
+            r = FakeRequest(path)
+            r.command = "GET"
+            r.handle_request(False)
+        self.assertGreater(server.idle_seconds(), 99)
+        put("/api/chats/" + LONG["id"], copy.deepcopy(LONG))
+        self.assertLess(server.idle_seconds(), 5)
+        self.idle.start()
+
+    def test_the_loop_calls_the_tick_and_survives_errors(self):
+        import tidy
+        calls = []
+
+        def tick():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ValueError("first one fails")
+        loop = tidy.Loop(tick, 0.01)
+        loop.start()
+        for _ in range(200):
+            if len(calls) >= 3:
+                break
+            time.sleep(0.01)
+        loop.stop()
+        self.assertGreaterEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

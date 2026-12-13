@@ -44,6 +44,7 @@ import agent_tools
 import background
 import chat_memory
 import pictures
+import tidy
 import doc_search
 import free_pool
 import learned
@@ -683,6 +684,85 @@ class replying:
         global _replying
         with _warm_lock:
             _replying -= 1
+
+
+# ---------------------------------------------------------------- spec 042: when the app was last asked something
+
+_asked_at = time.monotonic()  # the app's start counts as being asked
+NOT_ASKING = ("/api/ping", "/api/warm")  # a wake-up is not the owner asking for anything yet
+READY_IDLE = 60       # FR-2: seconds without a request before a ready note is written
+
+
+def mark_asked() -> None:
+    global _asked_at
+    _asked_at = time.monotonic()
+
+
+def idle_seconds() -> float:
+    """Seconds since the app was last asked something (polls of the page are not counted)."""
+    return time.monotonic() - _asked_at
+
+
+def asking(command: str, path: str) -> bool:
+    """Whether a request counts as the owner using the app: anything but a GET (the page polls with those)
+    except opening a chat, and anything but a ping or a wake-up."""
+    if path in NOT_ASKING:
+        return False
+    if command == "GET":
+        m = CHAT_PATH.match(path)
+        return bool(m and not m.group(2))
+    return True
+
+
+def loaded_models() -> list[str]:
+    """The chat models Ollama has loaded right now (not the small search model)."""
+    try:
+        running = ollama("api/ps", timeout=3).get("models", [])
+    except (OSError, ValueError):
+        return []
+    out = []
+    for m in running:
+        name = m.get("name") or m.get("model")
+        caps = capabilities(name, m.get("digest") or name) if name else []
+        if name and not (caps and "completion" not in caps):
+            out.append(name)
+    return out
+
+
+def ready_due(chat: dict) -> bool:
+    """Spec 042 FR-2: a chat with a summary whose ready note is missing or READY_AFTER messages old."""
+    s = chat.get("summary")
+    if not (isinstance(s, dict) and s.get("text")):
+        return False
+    ready = clean_ready(chat.get("ready"), chat.get("messages") or [])
+    return not ready or len(chat.get("messages") or []) - ready["upto"] >= READY_AFTER
+
+
+def ready_tick() -> str:
+    """Spec 042 FR-2: write one ready note when it costs nothing: no reply runs, nothing was asked for
+    READY_IDLE seconds, and the note model of the chat is loaded already (never loaded or unloaded for it). A
+    reply that starts, or anything asked, stops it before its next request; then nothing is kept. Returns the
+    chat's id, or ''."""
+    if _replying or idle_seconds() < READY_IDLE:
+        return ""
+    candidates = STORE.due()
+    if not candidates:
+        return ""
+    loaded = loaded_models()
+    if not loaded:
+        return ""
+    for cid in candidates:
+        chat = STORE.get(cid)
+        if not chat or not ready_due(chat) or note_model(chat.get("model") or "") not in loaded:
+            continue
+        began = _asked_at
+        out = write_note(chat, lambda: _replying > 0 or _asked_at != began, quiet=True)
+        if "error" in out:
+            log.info("ready note for %s stopped: %s", cid, out["error"])
+            return ""
+        log.info("wrote a ready note for %s with %s", cid, out["model"])
+        return cid
+    return ""
 
 
 # ---------------------------------------------------------------- spec 031: helpers
@@ -1797,6 +1877,7 @@ class Store:
         self.index: dict[str, dict] | None = None
         self.handoffs: dict[str, dict] = {}  # spec 041: each continued chat's handoff, as saved
         self.owned: dict[str, dict] = {}  # spec 042: the fields only the server writes (OWNED), as saved
+        self.shape: dict[str, dict] = {}  # spec 042: each chat's message count and summary, for the background work
 
     OWNED = ("ready", "night")
 
@@ -1806,6 +1887,7 @@ class Store:
             self.handoffs[chat["id"]] = chat["handoff"]
         else:
             self.handoffs.pop(chat["id"], None)
+        self.shape[chat["id"]] = {"n": len(chat["messages"]), "summary": bool(chat.get("summary"))}
         owned = {k: chat[k] for k in self.OWNED if chat.get(k)}
         if owned:
             self.owned[chat["id"]] = owned
@@ -1830,6 +1912,7 @@ class Store:
             index = {}
             self.handoffs = {}
             self.owned = {}
+            self.shape = {}
             for name in os.listdir(CHATS_DIR):
                 m = CHAT_FILE.match(name)
                 if not m:
@@ -1929,6 +2012,22 @@ class Store:
         clean = clean_handoff(handoff)
         return bool(clean) and self._rewrite(chat_id, lambda chat: chat.update(handoff=clean))
 
+    def due(self) -> list[str]:
+        """Spec 042 FR-2: the chats that may want a ready note (a summary, and no ready note or one READY_AFTER
+        messages old), the newest first. Worked out from the list, without reading the chats."""
+        with self.lock:
+            try:
+                index = self._load()
+            except OSError:
+                return []
+            out = []
+            for cid, meta in sorted(index.items(), key=lambda kv: kv[1].get("updated") or 0, reverse=True):
+                shape = self.shape.get(cid) or {}
+                ready = (self.owned.get(cid) or {}).get("ready")
+                if shape.get("summary") and (not ready or shape["n"] - ready["upto"] >= READY_AFTER):
+                    out.append(cid)
+            return out
+
     def ready_of(self, chat_id) -> dict | None:
         """Spec 042: the saved ready note of a chat, or None."""
         if not isinstance(chat_id, str) or not chat_id:
@@ -1994,6 +2093,7 @@ class Store:
             index.pop(chat_id, None)
             self.handoffs.pop(chat_id, None)
             self.owned.pop(chat_id, None)
+            self.shape.pop(chat_id, None)
         chat_memory.forget(chat_id)  # spec 039 (worked out again if the chat is restored and goes on)
         return True
 
@@ -2108,6 +2208,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(403, {"error": "forbidden"})
                 return
             path = self.path.split("?", 1)[0]
+            if asking(self.command, path):
+                mark_asked()  # spec 042: background work waits while the owner uses the app
             handler = getattr(self, "on_" + self.command.lower())
             if not handler(path):
                 self.send_json(404, {"error": "not found"})
@@ -2650,6 +2752,7 @@ def main() -> int:
               "Close that program, or restart the PC, then try again.")
         return 1
     log.info("listening on %s", URL)
+    tidy.Loop(ready_tick, 15).start()  # spec 042: ready notes while the app is idle
     startup = agent_tools.load_settings()
     if startup["access"]["documents"] and startup["doc_folders"]:
         doc_search.start_update()  # catch up with documents that changed while the app was closed
