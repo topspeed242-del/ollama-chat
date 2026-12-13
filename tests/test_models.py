@@ -101,6 +101,14 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(models.context_for(30_000_000_000, "qwen4-uncensored:35b"), 65536)
         self.assertEqual(models.context_for(30_000_000_000, "some-other:35b"), models.BIG_MODEL_CTX)
 
+    def test_the_slim_coder_gets_the_room_and_batch_it_was_tested_with(self):
+        # 13 Dec 2026: the Coder is qwen4-slim-160, Qwen4 with 160 of its 256 experts per layer (E:\Ollama\slim,
+        # report.md). It passed its checks at 64K with a read batch of 4096, like the original. The page and
+        # settings use Ollama's listed name, "qwen4-slim-160:latest"; the bare name must get the same.
+        for name in ("qwen4-slim-160:latest", "qwen4-slim-160"):
+            self.assertEqual(models.context_for(24_626_508_032, name), 65536, name)
+            self.assertEqual(models.batch_for(name), 4096, name)
+
 
 class ServerModelTests(unittest.TestCase):
     def setUp(self):

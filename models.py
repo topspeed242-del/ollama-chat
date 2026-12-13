@@ -62,8 +62,15 @@ FOLLOW_UP_WORDS = 25
 # card at 11.6 GB and about 6 GB of the PC's 31 GB of memory left free. With 16K the app's own instructions
 # (4,400 tokens for it) took a quarter of the room, so it gets 64K. Its own Modelfile sets the read batch (2048);
 # the app asks for 4096 (BATCH_BY_MODEL below).
+#
+# qwen4-slim-160 (24.6 GB; the Coder since 13 Dec 2026): Qwen4 with only the 160 of its 256 experts per layer that
+# the owner's own chats use most (built in E:\Ollama\slim, results in its report.md). At 64K and batch 4096, like
+# the original: the card at 8.4 GB as before, 3.8 GB of the PC's memory held instead of 9.6, 69 tokens/s instead
+# of 59; within 4% of the original's perplexity on chats, English and code, and as many right in the agent,
+# memory and code checks. It has lost Arabic (Arabic questions: 1 of 10 right, the original 9). Ollama lists it
+# as "qwen4-slim-160:latest", the name the page and settings use; both spellings are here.
 CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 73728,
-                "qwen4-uncensored:35b": 65536}
+                "qwen4-uncensored:35b": 65536, "qwen4-slim-160:latest": 65536, "qwen4-slim-160": 65536}
 # Spec 036, the read batch (how many tokens the engine reads in one go), measured 12 Dec 2026 on the idle PC with
 # a 32,000-token chat, the model loaded fresh each time:
 #   qwen4 2048 (its Modelfile): reads 1,142 and 1,148 tokens/s; 4096: 1,292 and 1,307 (13% faster, 3 s less
@@ -71,7 +78,7 @@ CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b
 #   gemma4, mimo, bonsai at 512 (Ollama's default) vs 2048: no gain (2,559 vs 2,462; 4,112 vs 4,054; 1,306 vs
 #     1,194 tokens/s) and bonsai no longer fit on the card (92%), so they keep the default.
 # Every request of the app to a model sends the same batch: a different one makes Ollama load the model again.
-BATCH_BY_MODEL = {"qwen4-uncensored:35b": 4096}
+BATCH_BY_MODEL = {"qwen4-uncensored:35b": 4096, "qwen4-slim-160:latest": 4096, "qwen4-slim-160": 4096}
 CLOUD_CTX = 128000  # a cloud model's room when Ollama does not say (the page needs one to know when a chat is long)
 
 _THINK = re.compile(
