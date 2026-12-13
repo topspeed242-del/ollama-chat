@@ -1,5 +1,6 @@
 """Spec 042: handoff and memory extras. Run: cd tests && python -m unittest test_handoff_extras"""
 import copy
+import datetime
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 import agent_tools as t  # noqa: E402
 import chat_memory as cm  # noqa: E402
 import server  # noqa: E402
+import tidy  # noqa: E402
 from test_cloud import CLOUD, Base, FakeRequest, said  # noqa: E402
 from test_continue import OLD, model_answers  # noqa: E402
 
@@ -440,6 +442,165 @@ class BriefTests(NoteBase):
         r.command = "GET"
         r.handle_request(False)
         self.assertEqual(r.answer[1]["ready"]["upto"], 4)
+
+
+MB = 1024 ** 2
+NIGHT = dict(copy.deepcopy(LONG), id="eeee0002")
+SMALLER = dict(copy.deepcopy(LONG), id="eeee0003", messages=copy.deepcopy(LONG["messages"][:30]))
+FACTFUL = "Goal: long work.\nFiles: part_0.cfg, part_2.cfg, part_4.cfg"
+OLD_SUMMARY = {"text": "Goal: long work.", "upto": 10}
+NEW_SUMMARY = {"text": FACTFUL, "upto": 10}
+
+
+class NightTests(NoteBase):
+    def setUp(self):
+        super().setUp()
+        self.idle = mock.patch.object(server, "idle_seconds", return_value=3600.0)
+        self.idle.start()
+        self.addCleanup(self.idle.stop)
+        self.addCleanup(setattr, server, "_replying", 0)
+        server._night_on, server._card_next = "", None
+        self.addCleanup(setattr, server, "_night_on", "")
+        self.addCleanup(setattr, server, "_card_next", None)
+        index = mock.patch.object(cm, "index", return_value=0)
+        index.start()
+        self.addCleanup(index.stop)
+
+    def tidied(self, chat=NIGHT):
+        self.keep(chat)
+        with mock.patch.object(server, "ollama", engine(text=FACTFUL)):
+            self.assertTrue(server.night_summary(chat["id"], lambda: False))
+        return server.STORE.get(chat["id"])
+
+    def test_the_window_is_one_to_six_or_forced(self):
+        at = lambda h, m=0: datetime.datetime(2026, 12, 14, h, m)  # noqa: E731
+        self.assertFalse(tidy.night_open(at(0, 59), False))
+        self.assertTrue(tidy.night_open(at(1), False))
+        self.assertTrue(tidy.night_open(at(5, 59), False))
+        self.assertFalse(tidy.night_open(at(6), False))
+        self.assertTrue(tidy.night_open(at(14), True))
+
+    def test_the_card_must_be_quiet_three_times_and_have_no_big_other_program(self):
+        naps = []
+        uses = iter([3, 4, 2])
+        self.assertTrue(tidy.card_quiet(lambda: next(uses), lambda: 100 * MB, naps.append))
+        self.assertEqual(naps, [15, 15])  # three readings over 30 seconds
+        uses = iter([3, 40, 2])
+        self.assertFalse(tidy.card_quiet(lambda: next(uses), lambda: 0, lambda s: None))
+        uses = iter([3, 4, 2])
+        self.assertFalse(tidy.card_quiet(lambda: next(uses), lambda: 600 * MB, lambda s: None))
+        users = {"card_users": [{"name": "Windows desktop", "card": 900 * MB}, {"name": "Game", "card": 300 * MB}]}
+        with mock.patch.object(server.background, "pc", return_value=users):
+            self.assertEqual(tidy.card_others(), 300 * MB)  # the desktop does not count
+
+    def test_no_nvidia_smi_no_tidy_up(self):
+        self.assertFalse(tidy.card_quiet(lambda: None, lambda: 0, lambda s: None))
+        with mock.patch.object(tidy.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(tidy.card_use())
+        done = mock.Mock(stdout="7\n", returncode=0)
+        with mock.patch.object(tidy.subprocess, "run", return_value=done):
+            self.assertEqual(tidy.card_use(), 7)
+
+    def test_the_tidy_up_runs_once_a_night_when_unused_for_30_minutes(self):
+        night = datetime.datetime(2026, 12, 14, 2, 0)
+        later = datetime.timedelta
+        ran = []
+        with mock.patch.object(server, "night_work", lambda stop: ran.append(1) or []):
+            with mock.patch.object(server, "idle_seconds", return_value=1799.0):
+                self.assertFalse(server.night_tick(night, quiet=lambda: True))
+            self.assertFalse(server.night_tick(datetime.datetime(2026, 12, 14, 12, 0), quiet=lambda: True))
+            server._replying = 1
+            self.assertFalse(server.night_tick(night, quiet=lambda: True))
+            server._replying = 0
+            self.assertFalse(server.night_tick(night, quiet=lambda: False))  # the card is busy
+            self.assertFalse(server.night_tick(night + later(minutes=1), quiet=lambda: True))  # asked again later
+            self.assertTrue(server.night_tick(night + later(minutes=6), quiet=lambda: True))
+            self.assertFalse(server.night_tick(night + later(hours=1), quiet=lambda: True))  # once a night
+            self.assertTrue(server.night_tick(night + later(days=1), quiet=lambda: True))
+            self.save(night_tidy=False)
+            self.assertFalse(server.night_tick(night + later(days=2), quiet=lambda: True))
+        self.assertEqual(len(ran), 2)
+
+    def test_the_work_comes_in_order_and_stops_when_asked(self):
+        self.keep(SMALLER)
+        self.keep(NIGHT)
+        steps = []
+        indexed = lambda cid, patient=False: steps.append(("index", cid)) or 1  # noqa: E731
+        noted = lambda chat, gone=None, quiet=False: steps.append(("note", chat["id"])) or {"text": "N", "model": "gemma"}  # noqa: E731
+        summed = lambda cid, stop, used=None: steps.append(("summary", cid)) or False  # noqa: E731
+        with mock.patch.object(cm, "index", indexed), mock.patch.object(server, "write_note", noted), \
+                mock.patch.object(server, "night_summary", summed), mock.patch.object(server, "ollama", engine()):
+            server.night_work(lambda: False)
+            self.assertEqual([k for k, _ in steps], ["index", "index", "note", "note", "summary", "summary"])
+            self.assertEqual([c for k, c in steps if k == "summary"], [NIGHT["id"], SMALLER["id"]])  # largest first
+            steps.clear()
+            asked = iter([False])
+            server.night_work(lambda: next(asked, True))
+        self.assertEqual(steps, [("index", NIGHT["id"])])
+
+    def test_a_fresh_summary_is_kept_only_when_it_keeps_more_facts(self):
+        self.keep(NIGHT)
+        asked = []
+        with mock.patch.object(server, "ollama", engine(text="Goal: long work, done well.", asked=asked)):
+            self.assertFalse(server.night_summary(NIGHT["id"], lambda: False))
+        stored = server.STORE.get(NIGHT["id"])
+        self.assertEqual(stored["summary"], OLD_SUMMARY)
+        self.assertNotIn("night", stored)
+        chat = [p for path, p in asked if path == "api/chat"][0]
+        self.assertEqual(chat["messages"][0]["content"], server.SUMMARY_PROMPT)
+        self.assertIn("question 8 about part_8.cfg", chat["messages"][1]["content"])
+        self.assertNotIn("question 10 about", chat["messages"][1]["content"])  # only what the summary stands for
+        stored = self.tidied()
+        self.assertEqual(stored["summary"], NEW_SUMMARY)
+        self.assertEqual((stored["night"]["old"], stored["night"]["new"]), (OLD_SUMMARY, NEW_SUMMARY))
+        asked.clear()
+        with mock.patch.object(server, "ollama", engine(text=FACTFUL + "\nmore part_6.cfg", asked=asked)):
+            self.assertFalse(server.night_summary(NIGHT["id"], lambda: False))  # tidied already: not again
+        self.assertEqual([p for p, _ in asked if p == "api/chat"], [])
+
+    def test_a_chat_that_changed_is_left(self):
+        self.keep(NIGHT)
+        more = dict(copy.deepcopy(NIGHT), messages=NIGHT["messages"] + [said("one more")])
+        with mock.patch.object(server, "ollama", engine(text=FACTFUL, on_chat=lambda: self.keep(more))):
+            self.assertFalse(server.night_summary(NIGHT["id"], lambda: False))
+        stored = server.STORE.get(NIGHT["id"])
+        self.assertEqual((stored["summary"], len(stored["messages"])), (OLD_SUMMARY, 41))
+        self.assertNotIn("night", stored)
+
+    def test_a_stale_page_save_keeps_the_night_summary(self):
+        self.tidied()
+        stale = dict(copy.deepcopy(NIGHT), messages=NIGHT["messages"] + [said("one more")])
+        with mock.patch.object(cm, "start_index"):
+            self.assertEqual(put("/api/chats/" + NIGHT["id"], stale), (200, {"ok": True, "summary": NEW_SUMMARY}))
+            stored = server.STORE.get(NIGHT["id"])
+            self.assertEqual((stored["summary"], len(stored["messages"])), (NEW_SUMMARY, 41))
+            own = dict(stale, summary={"text": "Mine.", "upto": 20})  # a newer summary of the page's own wins
+            self.assertEqual(put("/api/chats/" + NIGHT["id"], own), (200, {"ok": True}))
+        self.assertEqual(server.STORE.get(NIGHT["id"])["summary"], {"text": "Mine.", "upto": 20})
+
+    def test_undo_brings_back_the_old_summary(self):
+        self.tidied()
+        self.assertEqual(FakeRequest("/api/night/undo", {"chat": NIGHT["id"]}).go(), (200, {"summary": OLD_SUMMARY}))
+        stored = server.STORE.get(NIGHT["id"])
+        self.assertEqual(stored["summary"], OLD_SUMMARY)
+        self.assertTrue(stored["night"]["undone"])
+        with mock.patch.object(cm, "start_index"):
+            stale = dict(copy.deepcopy(NIGHT), summary=NEW_SUMMARY)  # a page that took the night's summary
+            self.assertEqual(put("/api/chats/" + NIGHT["id"], stale), (200, {"ok": True, "summary": OLD_SUMMARY}))
+        self.assertEqual(FakeRequest("/api/night/undo", {"chat": NIGHT["id"]}).go()[0], 404)  # once
+        self.assertEqual(FakeRequest("/api/night/undo", {"chat": "ffff0000"}).go()[0], 404)
+        with mock.patch.object(server, "ollama", engine(text=FACTFUL + " part_6.cfg")):
+            self.assertFalse(server.night_summary(NIGHT["id"], lambda: False))  # undone: left alone
+
+    def test_the_note_model_is_unloaded_at_the_end(self):
+        self.keep(NIGHT)
+        asked = []
+        with mock.patch.object(server, "ollama", engine(text=FACTFUL, asked=asked)):
+            done = server.night_work(lambda: False)
+        unloads = [p["model"] for path, p in asked if path == "api/generate" and p.get("keep_alive") == 0]
+        self.assertEqual(unloads, ["gemma"])
+        self.assertTrue(any("summary" in line for line in done), done)
+        self.assertTrue(any("ready note" in line for line in done), done)
 
 
 if __name__ == "__main__":

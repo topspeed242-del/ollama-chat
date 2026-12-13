@@ -72,8 +72,9 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
-  "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting"];
-// (clip is the page's clipboard helper; the stand-in above records what was copied)
+  "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
+  "takeSaved", "nightLine"];
+// (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
 const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
@@ -96,7 +97,7 @@ const PRELUDE = `
   const renderThread = (opts) => hooks.renderThread(opts || {});
   const showNotice = (text, action) => hooks.notice(text, action);
   const copyText = async (text) => hooks.copy(text);
-  const clip = async (text) => { hooks.copy(text); return true; };
+  const toClipboard = async (text) => { hooks.copy(text); return true; };
   let handing = null, briefing = null;  // as in web/app.js (specs 041, 042)
   const accessNote = (text, bad) => hooks.note(text, bad);
   const stuckOptions = (chat) => hooks.stuckOptions(chat);
@@ -1257,6 +1258,38 @@ test("042: changing a setting saves it", async () => {
   const q = makePage({ hooks: { api: async () => { throw new Error("That model is not on this PC."); } } });
   assert.equal(await q.changeAppSetting({ note_model: "gone" }), false);
   assert.equal(q.toasts.at(-1), "That could not be saved: That model is not on this PC.");
+});
+
+test("042: a PUT answer with a summary replaces the page's", () => {
+  const p = makePage();
+  const chat = { id: "c1", model: "m", messages: [user("a"), bot("b")], summary: { text: "OLD", upto: 2 } };
+  assert.equal(p.takeSaved(chat, { ok: true }), false);
+  assert.equal(chat.summary.text, "OLD");
+  assert.equal(p.takeSaved(chat, { ok: true, summary: { text: "NEW", upto: 2 } }), true);
+  assert.deepEqual(chat.summary, { text: "NEW", upto: 2 });
+});
+
+test("042: Tidied up last night with Undo", async () => {
+  const asked = [];
+  const p = makePage({ hooks: { api: async (path, opts) => { asked.push([path, opts.body]); return { summary: { text: "OLD", upto: 2 } }; } } });
+  const chat = { id: "c1", model: "m", messages: [user("a"), bot("b")], summary: { text: "NEW", upto: 2 } };
+  assert.equal(p.nightLine(chat), null);
+  chat.night = { old: { text: "OLD", upto: 2 }, new: { text: "NEW", upto: 2 }, at: Date.now() / 1000 - 3600 };
+  const line = p.nightLine(chat);
+  assert.ok(texts(line).includes("Tidied up last night"));
+  const undo = (function find(n) { return n.textContent === "Undo last night's summary" ? n : n.children.map(find).find(Boolean); })(line);
+  await undo.click();
+  assert.deepEqual(asked[0], ["/api/night/undo", { chat: "c1" }]);
+  assert.deepEqual(chat.summary, { text: "OLD", upto: 2 });
+  assert.equal(chat.night.undone, true);
+  assert.equal(p.nightLine(chat), null);
+  chat.night = { old: {}, new: {}, at: Date.now() / 1000 - 25 * 3600 };
+  assert.equal(p.nightLine(chat), null, "only within a day");
+});
+
+test("042: the whole page script parses (no name declared twice)", () => {
+  const vm = require("node:vm");
+  assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
 });
 
 (async () => {

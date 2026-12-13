@@ -865,3 +865,6 @@ input, textarea { caret-color: var(--accent); }
 .set-check { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; cursor: pointer; }
 .set-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .set-select:disabled, .set-check input:disabled { opacity: .6; cursor: default; }
+/* spec 042 FR-6: Tidied up last night */
+.cp-night { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cp-night .cp-sub { margin: 0; }

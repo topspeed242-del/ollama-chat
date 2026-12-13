@@ -36,7 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import access_center
@@ -765,6 +765,146 @@ def ready_tick() -> str:
     return ""
 
 
+# ---------------------------------------------------------------- spec 042 FR-6: the night tidy-up
+
+_night_on = ""          # the date of the last night tidy-up: once a night
+_card_next = None       # after a busy graphics card, the card is read again from this time
+FORCE_NIGHT = False     # --tidy-now: the window is open whatever the hour (the live check)
+CARD_AGAIN = timedelta(minutes=5)
+
+
+def night_summary(chat_id: str, stop, used: set | None = None) -> bool:
+    """A fresh summary of what a chat's summary stands for, written by the note model (it may load it: this is
+    night work). It replaces the summary only when it keeps more fact lines and the chat did not change
+    meanwhile; the old one stays in `night` for Undo. A chat tidied already, or one whose tidy-up was undone,
+    is left alone. `used` collects the models asked, to unload them at the end."""
+    chat = STORE.get(chat_id)
+    s = chat.get("summary") if chat else None
+    if not s:
+        return False
+    night = chat.get("night")
+    if night and s in (night["new"], night["old"]):
+        return False
+    upto = s["upto"]
+    lines = _talk_lines(chat["messages"][:upto])
+    if not lines:
+        return False
+    out = _summarise(lines, note_model(chat.get("model") or ""), "", SUMMARY_PROMPT, gone=stop)
+    if "error" in out:
+        log.info("night summary of %s: %s", chat_id, out["error"])
+        return False
+    if used is not None:
+        used.add(out["model"])
+    facts = chat_memory.fact_lines(chat, upto=upto)
+    before, after = chat_memory.kept_facts(s["text"], facts), chat_memory.kept_facts(out["summary"], facts)
+    if after <= before:
+        log.info("night summary of %s kept %d fact lines, the old one %d: left as it was", chat_id, after, before)
+        return False
+    new = {"text": out["summary"].strip()[:SUMMARY_CHARS], "upto": upto}
+    n, updated = len(chat["messages"]), chat.get("updated")
+
+    def change(c):
+        if len(c["messages"]) != n or c.get("updated") != updated or c.get("summary") != s:
+            return False  # the chat changed while the summary was written: left as it is
+        c["summary"] = new
+        c["night"] = {"old": s, "new": new, "at": time.time()}
+        return None
+
+    if not STORE._rewrite(chat_id, change):
+        log.info("night summary of %s: the chat changed meanwhile, left as it was", chat_id)
+        return False
+    log.info("night summary of %s: %d fact lines instead of %d (Undo in its panel)", chat_id, after, before)
+    return True
+
+
+def undo_night(chat_id: str) -> dict | None:
+    """Undo last night's summary of a chat: the old one comes back. None when there is nothing to undo."""
+    kept = []
+
+    def change(c):
+        n = c.get("night")
+        if not n or n.get("undone") or c.get("summary") != n["new"]:
+            return False
+        c["summary"] = dict(n["old"])
+        n["undone"] = True
+        kept.append(dict(n["old"]))
+        return None
+
+    STORE._rewrite(chat_id, change)
+    return kept[0] if kept else None
+
+
+def night_work(stop) -> list[str]:
+    """FR-6, in order: the recall index of every chat, ready notes of chats with a summary, fresh summaries of
+    chats with a summary; the largest chats first. `stop()` (anything asked, a reply) is checked before each
+    step; then the rest waits for the next night. At the end the models it asked are unloaded. Returns what it
+    did, for the log."""
+    done, used = [], set()
+    chats = sorted((c for c in (STORE.get(m["id"]) for m in STORE.list()) if c),
+                   key=lambda c: len(c["messages"]), reverse=True)
+    for chat in chats:
+        if chat.get("summary") or chat.get("handoff") or any(m.get("trimmed") for m in chat["messages"]):
+            if stop():
+                return done
+            n = chat_memory.index(chat["id"], patient=True)
+            if n:
+                done.append(f"indexed {n} passages of {chat['id']}")
+    for chat in chats:
+        if ready_due(chat):
+            if stop():
+                return done
+            out = write_note(chat, stop)
+            if "error" not in out:
+                used.add(out.get("model") or "")
+                done.append(f"wrote a ready note for {chat['id']}")
+    for chat in chats:
+        if chat.get("summary"):
+            if stop():
+                return done
+            if night_summary(chat["id"], stop, used):
+                done.append(f"a new summary for {chat['id']}")
+    for name in sorted(x for x in used if x):
+        try:
+            ollama("api/generate", {"model": name, "keep_alive": 0}, timeout=30)
+            done.append(f"unloaded {name}")
+        except (OSError, ValueError) as exc:
+            log.info("could not unload %s: %s", name, exc)
+    return done
+
+
+def night_tick(now=None, quiet=None) -> bool:
+    """Runs the night tidy-up once a night, when it is on, between 01:00 and 06:00, the app unused for 30
+    minutes (one minute with --tidy-now), no reply runs and the graphics card is quiet. True when it ran."""
+    global _night_on, _card_next
+    now = now or datetime.now()
+    if _night_on == now.date().isoformat() or not tidy.night_open(now, FORCE_NIGHT):
+        return False
+    if agent_tools.load_settings().get("night_tidy") is False:
+        return False
+    if _replying or idle_seconds() < (READY_IDLE if FORCE_NIGHT else tidy.IDLE_NIGHT):
+        return False
+    if _card_next is not None and now < _card_next:
+        return False
+    began = _asked_at
+    if not (quiet or (lambda: tidy.card_quiet(tidy.card_use, tidy.card_others, time.sleep)))():
+        _card_next = now + CARD_AGAIN
+        return False
+    if _replying or _asked_at != began:
+        return False  # asked while the card was read
+    _night_on = now.date().isoformat()
+    log.info("night tidy-up begins")
+    for line in night_work(lambda: _replying > 0 or _asked_at != began):
+        log.info("night tidy-up: %s", line)
+    log.info("night tidy-up ends")
+    return True
+
+
+def background_tick() -> None:
+    """Spec 042: the background work, every 15 seconds: the night tidy-up when it is due, else a ready note."""
+    if not night_tick():
+        ready_tick()
+
+
 # ---------------------------------------------------------------- spec 031: helpers
 #
 # A helper (helpers.py) talks to Ollama one round at a time, between the lead's own rounds. Each round gets the
@@ -1479,6 +1619,44 @@ def ready_mark(messages: list, upto: int) -> str:
     return hashlib.sha1((str(m.get("role")) + "\n" + str(m.get("content") or "")).encode("utf-8")).hexdigest()[:16]
 
 
+def _summary_of(s) -> dict | None:
+    if not (isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip() and _whole(s.get("upto"))
+            and s["upto"] > 0):
+        return None
+    return {"text": s["text"].strip()[:SUMMARY_CHARS], "upto": s["upto"]}
+
+
+def clean_night(n) -> dict | None:
+    """What the night tidy-up did to a chat's summary (FR-6): the old one, the new one, when, and whether the
+    owner undid it."""
+    if not isinstance(n, dict):
+        return None
+    old, new = _summary_of(n.get("old")), _summary_of(n.get("new"))
+    if not old or not new:
+        return None
+    out = {"old": old, "new": new, "at": _number(n.get("at"), 0)}
+    if n.get("undone") is True:
+        out["undone"] = True
+    return out
+
+
+def night_rule(chat: dict) -> dict | None:
+    """Spec 042 FR-6, for a save from the page: a page that still has the summary the night replaced (or, after
+    Undo, the night's) gets the kept one instead, which is returned for the page to take. A summary of the
+    page's own that is newer than both ends the night's record."""
+    night = chat.get("night")
+    if not night:
+        return None
+    gone_by, kept = (night["new"], night["old"]) if night.get("undone") else (night["old"], night["new"])
+    s = chat.get("summary")
+    if s == gone_by:
+        chat["summary"] = dict(kept)
+        return dict(kept)
+    if s != kept:
+        chat.pop("night", None)
+    return None
+
+
 def clean_ready(r, messages: list) -> dict | None:
     """A chat's ready note (FR-2) as saved; None when it is not one or the messages it covers changed."""
     if (not isinstance(r, dict) or not isinstance(r.get("text"), str) or not r["text"].strip()
@@ -1866,6 +2044,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
     ready = clean_ready(data.get("ready"), messages)
     if ready:
         out["ready"] = ready  # spec 042 FR-2: written by the server only (Store.put keeps the stored one)
+    night = clean_night(data.get("night"))
+    if night:
+        out["night"] = night  # spec 042 FR-6: written by the server only
     return out
 
 
@@ -2004,10 +2185,12 @@ class Store:
             return False
         for key in self.OWNED:
             chat.pop(key, None)  # spec 042: never from the page
+        swapped = None
         with self.lock:
             index = self._load()
             if chat_id in index:
                 chat.update(self.owned.get(chat_id) or {})
+                swapped = night_rule(chat)  # spec 042 FR-6: a stale page does not bring back the old summary
                 # spec 041: a handoff is fixed when the chat is made (continued, or forked from such a chat). The
                 # page cannot drop, change or add one, or the chat's private standing with it.
                 stored = self.handoffs.get(chat_id)
@@ -2024,11 +2207,11 @@ class Store:
             self._keep(index, chat)
         if chat.get("summary") or chat.get("handoff") or any(m.get("trimmed") for m in chat["messages"]):
             chat_memory.start_index(chat_id)  # spec 039: what the model no longer sees becomes searchable
-        return True
+        return swapped or True  # spec 042: the summary the server kept instead of the page's, for the page
 
     def _rewrite(self, chat_id: str, change) -> bool:
         """Read one saved chat, let `change(chat)` change it, write it back (like set_model). False when it is
-        not saved."""
+        not saved, or when `change` returns False (nothing to write)."""
         with self.lock:
             try:
                 index = self._load()
@@ -2041,7 +2224,8 @@ class Store:
             chat.update(self.owned.get(chat_id) or {})
             if self.handoffs.get(chat_id):
                 chat["handoff"] = self.handoffs[chat_id]
-            change(chat)
+            if change(chat) is False:
+                return False
             tmp = self._path(chat_id) + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(chat, f, ensure_ascii=False)
@@ -2096,6 +2280,17 @@ class Store:
             except OSError:
                 return None
             return (self.owned.get(chat_id) or {}).get("ready")
+
+    def night_of(self, chat_id) -> dict | None:
+        """Spec 042: what the night tidy-up did to a chat's summary, or None."""
+        if not isinstance(chat_id, str) or not chat_id:
+            return None
+        with self.lock:
+            try:
+                self._load()
+            except OSError:
+                return None
+            return (self.owned.get(chat_id) or {}).get("night")
 
     def handoff_of(self, chat_id) -> dict | None:
         """Spec 041: the saved handoff of a continued chat (or of a fork or side chat of one), or None."""
@@ -2352,7 +2547,7 @@ class Handler(BaseHTTPRequestHandler):
                 return True
         m = CHAT_PATH.match(path)
         if m and m.group(2) == "/ready":  # spec 042 FR-2: the page asks whether a ready note was written meanwhile
-            self.send_json(200, {"ready": STORE.ready_of(m.group(1))})
+            self.send_json(200, {"ready": STORE.ready_of(m.group(1)), "night": STORE.night_of(m.group(1))})
             return True
         if m and not m.group(2):
             chat = STORE.get(m.group(1))
@@ -2396,8 +2591,9 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if not m or m.group(2):
             return False
-        if STORE.put(m.group(1), self.read_json()):
-            self.send_json(200, {"ok": True})
+        kept = STORE.put(m.group(1), self.read_json())
+        if kept:
+            self.send_json(200, {"ok": True, "summary": kept} if isinstance(kept, dict) else {"ok": True})
         else:
             self.send_json(400, {"error": "bad chat"})
         return True
@@ -2633,6 +2829,15 @@ class Handler(BaseHTTPRequestHandler):
             agent_tools.copy_chat_folders(cid, new_id)
             self.send_json(200, {"chat": STORE.get(new_id), "carry_on": out["carry_on"]})
             return True
+        if path == "/api/night/undo":
+            body = self.read_dict()
+            cid = str(body.get("chat") or "")
+            old = undo_night(cid) if CHAT_ID.match(cid) else None
+            if old is None:
+                self.send_json(404, {"error": "There is nothing to undo."})
+            else:
+                self.send_json(200, {"summary": old})
+            return True
         if path == "/api/brief":
             # spec 042 FR-5: Copy as brief. The note comes from write_note (the ready note when it is fresh).
             body = self.read_dict()
@@ -2808,7 +3013,11 @@ def main() -> int:
     parser.add_argument("--no-open", action="store_true", help="start the server without opening the window")
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--data-dir", default=APP_DIR, help="folder for chats and settings")
+    parser.add_argument("--tidy-now", action="store_true",
+                        help="run the night tidy-up whatever the hour, after a minute unused (spec 042)")
     args = parser.parse_args()
+    global FORCE_NIGHT
+    FORCE_NIGHT = args.tidy_now
     no_open = args.no_open
     configure(args.port, args.data_dir)
     os.makedirs(TRASH_DIR, exist_ok=True)
@@ -2829,7 +3038,7 @@ def main() -> int:
               "Close that program, or restart the PC, then try again.")
         return 1
     log.info("listening on %s", URL)
-    tidy.Loop(ready_tick, 15).start()  # spec 042: ready notes while the app is idle
+    tidy.Loop(background_tick, 15).start()  # spec 042: ready notes while idle, the tidy-up at night
     startup = agent_tools.load_settings()
     if startup["access"]["documents"] and startup["doc_folders"]:
         doc_search.start_update()  # catch up with documents that changed while the app was closed

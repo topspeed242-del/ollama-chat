@@ -2721,7 +2721,8 @@
 
   async function saveChat(chat) {
     try {
-      await api("/api/chats/" + chat.id, { method: "PUT", body: chat });
+      const res = await api("/api/chats/" + chat.id, { method: "PUT", body: chat });
+      if (takeSaved(chat, res) && state.chat === chat) renderPanel();  // spec 042
     } catch (e) {
       toast("This chat could not be saved: " + e.message);
       return;
@@ -3024,7 +3025,7 @@
   }
   // ---- spec 042 FR-5: Copy as brief. The note is the ready note when it is fresh; else it is written first.
   let briefing = null;
-  async function clip(text) {
+  async function toClipboard(text) {
     try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
   }
   async function copyBrief() {
@@ -3051,7 +3052,7 @@
     if (made.ready) chat.ready = made.ready;
     renderPanel();
     // The clipboard may refuse a page that lost the focus while the note was written: then a click copies it.
-    if (await clip(made.text)) toast("Copied the brief");
+    if (await toClipboard(made.text)) toast("Copied the brief");
     else toast("The brief is ready.", { label: "Copy", run: () => copyText(made.text, el("span")).then(() => toast("Copied the brief")) });
   }
   // ---- spec 042 FR-2: "Handoff ready" when the ready note covers the newest message. The server writes ready notes
@@ -3061,14 +3062,51 @@
     return el("p", "cp-sub", "Handoff ready: Continue in a new chat and Copy as brief need no wait.");
   }
   const readyAsked = new Map();
+  const sameSummary = (a, b) => !!(a && b && a.text === b.text && a.upto === b.upto);
   function refreshReady(chat) {
     if (!chat || !chat.id || !chat.summary || Date.now() - (readyAsked.get(chat.id) || 0) < 15000) return;
     readyAsked.set(chat.id, Date.now());
     api("/api/chats/" + chat.id + "/ready").then((r) => {
-      const was = JSON.stringify(chat.ready || null);
+      const was = JSON.stringify([chat.ready || null, chat.night || null, chat.summary]);
       if (r && r.ready) chat.ready = r.ready; else delete chat.ready;
-      if (JSON.stringify(chat.ready || null) !== was && state.chat === chat) renderPanel();
+      if (r && r.night) {
+        chat.night = r.night;  // FR-6: a page open through the night takes the night's summary
+        if (!r.night.undone && sameSummary(chat.summary, r.night.old)) chat.summary = r.night.new;
+      } else delete chat.night;
+      if (JSON.stringify([chat.ready || null, chat.night || null, chat.summary]) !== was && state.chat === chat) renderPanel();
     }).catch(() => { /* asked again later */ });
+  }
+  // ---- spec 042 FR-6: the night tidy-up. A save answered with a summary means the server kept the night's (or,
+  // after Undo, the old) one instead of the page's: the page takes it.
+  function takeSaved(chat, answer) {
+    if (!answer || !answer.summary || typeof answer.summary.text !== "string") return false;
+    chat.summary = answer.summary;
+    return true;
+  }
+  // "Tidied up last night" with Undo, for a day after the tidy-up gave the chat a fuller summary.
+  function nightLine(chat) {
+    const n = chat && chat.night;
+    if (!n || n.undone || Date.now() / 1000 - (n.at || 0) > 24 * 3600) return null;
+    const box = el("div", "cp-night");
+    const said = el("p", "cp-sub", "Tidied up last night");
+    said.title = "While the PC was idle, the app wrote a fuller summary of the earlier part of this chat.";
+    const undo = el("button", "cp-link", "Undo last night's summary");
+    undo.type = "button";
+    undo.addEventListener("click", async () => {
+      let res;
+      try {
+        res = await api("/api/night/undo", { method: "POST", body: { chat: chat.id } });
+      } catch (e) {
+        toast("That could not be undone: " + e.message);
+        return;
+      }
+      chat.summary = res.summary;
+      chat.night.undone = true;
+      renderPanel();
+      toast("The old summary is back.");
+    });
+    box.append(said, undo);
+    return box;
   }
   // At the top of a continued chat: what was carried over, folded once the chat has messages of its own.
   function handoffCard(chat) {
@@ -3676,6 +3714,8 @@
       }
       const ready = readyLine(chat);  // spec 042 FR-2
       if (ready) mem.append(ready);
+      const night = nightLine(chat);  // spec 042 FR-6
+      if (night) mem.append(night);
       refreshReady(chat);
       const last = chat.messages.slice().reverse().find((m) => m.role === "assistant" && m.content && m.model);
       if (last) mem.append(el("p", "cp-sub", "Newest answer: " + answerMeta(last) + "."));
