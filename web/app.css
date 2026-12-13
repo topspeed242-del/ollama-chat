@@ -408,7 +408,7 @@ button { cursor: pointer; }
 .mode-head { padding: 6px 10px 4px; font-size: var(--fs-xs); color: var(--muted); }
 @media (max-width: 560px) { .mode-text { display: none; } }
 /* the memory bar: how full the model's room is for this chat (renderMeter) */
-.ctx-meter { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 4px 6px; border-radius: var(--r-sm); font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; cursor: default; }
+.ctx-meter { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 4px 6px; border-radius: var(--r-sm); font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; cursor: pointer; }
 .ctx-meter[hidden] { display: none; }
 .ctx-meter:hover { background: var(--hover); }
 .ctx-bar { width: 44px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }

@@ -238,9 +238,27 @@
     return exact;
   }
 
+  // What fills the model's room, for the memory panel: [label, tokens] rows. `parts`: the app's own part, part by
+  // part, as the server last said (X-Fixed-Parts); without it, the app's part is one line. A part of 0 is left out.
+  const PART_NAMES = [["instructions", "Instructions"], ["skills", "Skills list"], ["rules", "Saved rules"],
+    ["notes", "Model's notes"], ["memory", "Step list and earlier parts"], ["tools", "Tool list"]];
+  function memoryParts(chat, base, parts) {
+    const rows = [];
+    if (parts && typeof parts === "object") {
+      for (const [key, label] of PART_NAMES) {
+        if (Number.isInteger(parts[key]) && parts[key] > 0) rows.push([label, parts[key]]);
+      }
+    }
+    if (!rows.length) rows.push(["The app's instructions and tools", base]);
+    const summary = summaryStart(chat) ? textTokens(chat.summary.text) + 60 : 0;  // as rough()
+    if (summary) rows.push(["Summary of the older part", summary]);
+    rows.push(["Messages", Math.max(0, estimate(chat, base) - base - summary)]);
+    return rows;
+  }
+
   const api = { AFTER_REPLY, BEFORE_SEND, TRIM_TO, KEEP, WORTH, FRESH, TRIM_KEEP, TRIM_NOTE, NOTE_TOKENS, FRAME, STAMP,
     CUT_ARG, CUT_MARK, cutArgs, callOf, trimGain, textTokens, trimmedTokens, messageTokens, summaryStart, keepChapter, cutSummary, rough, measured, counted, estimate, pickKeep, pickTrim, trim,
-    kept, refused };
+    kept, refused, memoryParts };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Budget = api;
 })(typeof window === "object" ? window : globalThis);

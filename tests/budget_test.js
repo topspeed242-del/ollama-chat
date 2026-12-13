@@ -142,6 +142,25 @@ test("the newest third of the room is kept through a summary, from a message of 
   assert.equal(B.pickKeep(chat, 16000), 14);
 });
 
+test("what fills the memory: the app's parts, the summary and the messages", () => {
+  const chat = { messages: [user("q".repeat(5000)), bot("a".repeat(5000))] };  // 862 tokens each
+  const parts = { instructions: 2000, skills: 1500, rules: 300, notes: 0, memory: 700, tools: 3782 };
+  assert.deepEqual(B.memoryParts(chat, 8322, parts), [
+    ["Instructions", 2000], ["Skills list", 1500], ["Saved rules", 300], ["Step list and earlier parts", 700],
+    ["Tool list", 3782], ["Messages", 1724]]);  // a part of 0 is left out
+  // not told the parts yet (a page opened before the newest answer): the app's part in one line
+  assert.deepEqual(B.memoryParts(chat, 8322), [["The app's instructions and tools", 8322], ["Messages", 1724]]);
+  // a summary: its own line, and only the messages after it
+  const summed = { messages: [user("old"), bot("old"), user("q".repeat(5000))], summary: { text: "s".repeat(400), upto: 2 } };
+  const rows = B.memoryParts(summed, 8322);
+  assert.equal(rows[1][0], "Summary of the older part");
+  assert.equal(rows[1][1], B.textTokens("s".repeat(400)) + 60);
+  assert.deepEqual(rows[2], ["Messages", 862]);
+  // the engine's count, when there is one, decides the messages' line
+  const counted = { messages: chat.messages, used: 11000, counted: 2 };
+  assert.deepEqual(B.memoryParts(counted, 8322).at(-1), ["Messages", 2678]);
+});
+
 test("the app's own part leaves less room for the kept messages (bug summary-keeps-too-much)", () => {
   // 13 Dec 2026: a Coder with 16,384 tokens of room; the app's instructions and tools took 8,322. Everything after
   // the summary fit in a third of the room, so nothing was summarised and the chat stayed over 70%.

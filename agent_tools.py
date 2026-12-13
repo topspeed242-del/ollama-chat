@@ -3113,6 +3113,19 @@ def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
                      + (_learned().prompt_lines(asked_at(messages)) if not cloud else []))
 
 
+def prompt_part_sizes(settings: dict, messages=None, cloud: bool = False) -> dict:
+    """Characters of system_prompt's parts that grow with the owner's own things: the skills list and the saved
+    rules, with the line breaks that join them (the same conditions as system_prompt). For the memory panel
+    (13 Dec 2026: the app's own part had reached 8,322 tokens of 16,384)."""
+    if cloud and settings["keep_private"]:
+        return {"skills": 0, "rules": 0}
+    import skills as skill_book
+    skills = skill_book.prompt_lines(settings) if settings["access"].get("skills") else []
+    rules = _learned().prompt_lines(asked_at(messages)) if not cloud else []
+    joined = lambda lines: len("\n".join(lines)) + 1 if lines else 0
+    return {"skills": joined(skills), "rules": joined(rules)}
+
+
 # Spec 011: the owner would rather hear "I'm not sure" than a confident wrong answer. Sent in every chat.
 HONESTY = [
     "- Be honest about what you know. If you are not sure of something, say so plainly (\"I'm not sure\", "

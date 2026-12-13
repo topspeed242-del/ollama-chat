@@ -217,6 +217,23 @@ class RoomTests(Base):
         with_summary = server.chat_payload(self.ask(tools=True, summary=note))
         self.assertEqual(server.fixed_tokens(with_summary, server.earlier_part(note)["text"]), server.fixed_tokens(full))
 
+    def test_the_page_is_told_what_the_apps_part_is_made_of(self):
+        # 13 Dec 2026: the app's own part had grown to 8,322 tokens of a Coder's 16,384; the memory panel now
+        # shows which part takes what.
+        self.allow(read=True, web=True, commands=True)
+        parts = {}
+        full = server.chat_payload(self.ask(tools=True), parts=parts)
+        self.assertEqual(set(parts), {"instructions", "skills", "rules", "notes", "memory", "tools"})
+        self.assertEqual(parts["tools"], len(json.dumps(full["tools"])) // 4)
+        self.assertGreater(parts["instructions"], 200)
+        self.assertLessEqual(abs(sum(parts.values()) - (server.fixed_tokens(full) - 40)), 6)  # each part rounds down
+        self.assertNotIn("parts", full)  # nothing of it goes to the engine
+        with mock.patch.object(server, "ollama", return_value={"models": []}), \
+                mock.patch.object(server.OPENER, "open", return_value=self.stream()):
+            req = FakeRequest("/api/chat", self.ask(tools=True))
+            req.go()
+        self.assertEqual(json.loads(req.sent["X-Fixed-Parts"]), parts)
+
     def test_the_page_is_told_the_size_with_each_reply(self):
         self.allow(read=True)
         with mock.patch.object(server, "ollama", return_value={"models": []}), \

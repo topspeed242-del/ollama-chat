@@ -54,7 +54,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "40.3"
+APP_VERSION = "40.4"
 APP_DATE = "13 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -927,8 +927,11 @@ FINISH_NUDGE = ("(From the app: there are no more tool steps in this reply. Do n
                 "now in plain text with what you found, and say what you could not finish.)")
 
 
-def chat_payload(data, remote: bool = False) -> dict | None:
+def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict | None:
     """Build the request for Ollama from what the page sent; None if it is not valid.
+
+    `parts`: a dict to fill with the tokens of the app's own part, part by part (instructions, skills, rules,
+    notes, memory, tools; 4 characters a token, as fixed_tokens). The memory panel shows them.
 
     `tools: true` asks for the tools the owner's settings allow: the settings decide, not the page.
     `tools: "finish"` is the last round of a reply: answer with what there is. Spec 029: the request is the same
@@ -999,6 +1002,12 @@ def chat_payload(data, remote: bool = False) -> dict | None:
             notes = "" if cloud else agent_tools.notes_note(earlier["notes"])
             payload["messages"] = [{"role": "system", "content": prompt + summary_note(earlier["text"])
                                     + notes + memory}] + messages
+            if parts is not None:
+                grown = agent_tools.prompt_part_sizes(settings, history, cloud)
+                tools_chars = len(json.dumps(payload["tools"])) if payload.get("tools") else 0
+                parts.update({"instructions": max(0, len(prompt) - grown["skills"] - grown["rules"]) // 4,
+                              "skills": grown["skills"] // 4, "rules": grown["rules"] // 4,
+                              "notes": len(notes) // 4, "memory": len(memory) // 4, "tools": tools_chars // 4})
             if data["tools"] in ("finish", "final"):
                 # Measured (3 Dec 2026): with only the system line, mimo-v2.6 still called a tool on the last round
                 # and never answered; this closing line, as the user's words, made it answer 4 times out of 4.
@@ -1984,8 +1993,9 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self) -> None:
         """Pass one chat request to Ollama and stream its reply back line by line."""
         data = self.read_json()
+        parts = {}
         try:
-            payload = chat_payload(data, remote=self.remote)
+            payload = chat_payload(data, remote=self.remote, parts=parts)
         except Refused as exc:
             log.info("kept a chat on this PC: %s", exc)
             self.send_json(409, {"error": str(exc), "code": "stays_here"})
@@ -2037,6 +2047,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Fixed-Tokens", str(fixed))  # the app's own part of this request (fixed_tokens)
+            if parts:
+                self.send_header("X-Fixed-Parts", json.dumps(parts, separators=(",", ":")))  # the same, part by part
             self.end_headers()
             try:
                 while True:

@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "40.3";
+  const PAGE_VERSION = "40.4";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -118,6 +118,7 @@
   const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);  // after these, a step may run again
   const settling = new WeakMap();  // chat -> room being made after its last reply (spec 021)
   const workedOut = new WeakSet(); // chats whose fill the app changed since the engine last counted it (spec 021)
+  const fixedParts = new WeakMap(); // chat -> the app's own part, part by part, from the newest answer (memory panel)
   const realRoom = new Map();      // model -> its room as the engine said it, when smaller than the app asked for (spec 021)
 
   const state = {
@@ -3383,7 +3384,15 @@
         fill.style.width = pct + "%";
         bar.append(fill);
         line.append(bar, el("span", null, pct + "% of " + room.toLocaleString()));
-        mem.append(line, el("p", "cp-sub", "At 70%, older step results and the older part of the chat are made smaller."));
+        // what fills it, in tokens: the app's own part (part by part after an answer), the summary, the messages
+        const rows = el("dl", "cp-rows");
+        for (const [label, n] of Budget.memoryParts(chat, fixedCost(chat), fixedParts.get(chat))) {
+          const d = el("div");
+          d.append(el("dt", null, label), el("dd", null, n.toLocaleString()));
+          rows.append(d);
+        }
+        mem.append(line, rows,
+          el("p", "cp-sub", "In tokens. At 70%, older step results and the older part of the chat are made smaller."));
       }
       const last = chat.messages.slice().reverse().find((m) => m.role === "assistant" && m.content && m.model);
       if (last) mem.append(el("p", "cp-sub", "Newest answer: " + answerMeta(last) + "."));
@@ -3602,6 +3611,12 @@
     ui.exportBtn.addEventListener("click", exportChat);
     ui.sideBtn.addEventListener("click", sideChat);
     ui.panelBtn.addEventListener("click", togglePanel);
+    // the memory bar opens the panel, whose Memory section says what fills it (also on the phone: no hover there)
+    const openMemory = () => { if (ui.panel.hidden) togglePanel(); };
+    els.ctxMeter.addEventListener("click", openMemory);
+    els.ctxMeter.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openMemory(); }
+    });
     ui.panelClose.addEventListener("click", () => { setPanel(false); ui.panelBtn.focus(); });
     ui.cmdBtn.addEventListener("click", openCmd);
     ui.cmdInput.addEventListener("input", buildCmd);
@@ -4822,6 +4837,7 @@
         throw err;
       }
       out.fixed = parseInt(res.headers.get("X-Fixed-Tokens"), 10) || 0;  // the app's own part of this request
+      try { out.parts = JSON.parse(res.headers.get("X-Fixed-Parts") || "null"); } catch { out.parts = null; }  // part by part
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -5016,6 +5032,7 @@
         workedOut.delete(chat);
         chat.counted = chat.messages.length + (calls || msg.content ? 1 : 0);  // the reply is added to the chat below
         if (r.fixed && mode !== "final") chat.fixed = r.fixed;
+        if (r.parts && mode !== "final") fixedParts.set(chat, r.parts);
         if (state.chat === chat) renderMeter();
       }
       cut = r.cut;
@@ -5336,7 +5353,7 @@
     els.ctxMeter.setAttribute("aria-valuetext", pct + "% of this chat's memory used");
     els.ctxMeter.title = "Chat memory: " + (measured ? "" : "about ") + used.toLocaleString() + " of " + room.toLocaleString()
       + " tokens used (" + pct + "%).\nAt 70% the app makes room: results of earlier steps leave the model's memory first, "
-      + "then the older part is summarised.";
+      + "then the older part is summarised.\nClick to see what fills it.";
   }
 
   // Keeps the newest messages that fit in about a third of the room (starting at one the owner wrote) and has

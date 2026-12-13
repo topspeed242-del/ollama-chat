@@ -84,7 +84,7 @@ const PRELUDE = `
   const { Budget, state, els, recorder, speaker, view, document, hooks, FakeNode } = env;
   const MAX_ROUNDS = 8, PLAN_ROUNDS = 25, WARM_AGAIN = 4 * 60 * 1000;
   const CHANGES_FILES = new Set(["write_file", "edit_file", "download_file"]);  // as in web/app.js
-  const settling = new WeakMap(), workedOut = new WeakSet(), realRoom = new Map(), queued = [];
+  const settling = new WeakMap(), workedOut = new WeakSet(), realRoom = new Map(), queued = [], fixedParts = new WeakMap();
   let live = null, chatWork = new AbortController(), warmTimer = 0, warmedFor = "", warmedAt = 0, statusTimer = 0;
   const api = (path, opts) => hooks.api(path, opts || {});
   const streamReply = (...a) => hooks.streamReply(...a);
@@ -118,7 +118,7 @@ const PRELUDE = `
   function closeSide() {} function scrollToEnd() {} function unlockSound() {} function showTab() {}
 `;
 const BUILD = new Function("env", '"use strict";' + PRELUDE + PARTS.join("\n\n")
-  + "\nreturn { " + found.join(", ") + ", queued, settling, workedOut };");
+  + "\nreturn { " + found.join(", ") + ", queued, settling, workedOut, fixedParts };");
 
 // Just enough of a page element for the stuck card.
 class FakeNode {
@@ -350,6 +350,18 @@ test("2: Try again before the summary's end brings back the chapter before it (s
   assert.equal(chat.chapters, undefined);
   await until(() => !p.state.gen, "the new answer");
   assert.ok(seen.length && seen.every(Boolean), "every request had the owner's task");
+});
+
+test("the app's own part, part by part, is kept for the memory panel", async () => {
+  const parts = { instructions: 2100, skills: 0, rules: 0, notes: 0, memory: 0, tools: 3000 };
+  const p = makePage({ hooks: {
+    streamReply: async (chat, msg) => { msg.content = "An answer."; return { used: 6000, fixed: 5140, parts }; } } });
+  const chat = { id: "c1", title: "T", model: "m", messages: [user("hello")] };
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen && !p.state.busy, "the answer");
+  assert.equal(chat.fixed, 5140);
+  assert.deepEqual(p.fixedParts.get(chat), parts);
 });
 
 test("2: a large app part still lets the older exchange be summarised (bug summary-keeps-too-much)", async () => {
