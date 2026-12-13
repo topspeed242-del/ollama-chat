@@ -12,6 +12,8 @@ import offline  # noqa: E402,F401  spec 029: no test reaches the real Ollama
 import agent_tools as t  # noqa: E402
 import server  # noqa: E402
 from test_cloud import CLOUD, Base, FakeRequest, said  # noqa: E402
+import chat_memory as cm  # noqa: E402
+from test_chat_memory import Base as MemoryBase, bot, step, user  # noqa: E402
 
 READ = {"role": "tool", "tool_name": "read_file", "content": "budget line 4200", "label": "Read x", "ok": True}
 WEB = {"role": "tool", "tool_name": "web_search", "ok": True, "allowed": True, "label": "Searched",
@@ -212,6 +214,79 @@ class ReplyTests(Base):
         system = server.chat_payload(self.ask(summary=summary))["messages"][0]["content"]
         self.assertIn("Newer note", system)
         self.assertNotIn("Hotel is booked", system)
+
+
+class RecallLineTests(MemoryBase):
+    """Spec 041, FR-7: recall in a continued chat also looks in the chats it was continued from."""
+    OLD_ID, NEW_ID = "old00001", "new00001"
+
+    def chats(self, old_summary=False):
+        old = {"id": self.OLD_ID, "title": "Server setup", "model": "m", "messages": [
+            user("Check the server config please, the uploads fail"),
+            bot("", [("read_file", {"path": "C:/srv/server.ini"})]),
+            step("read_file", "[main]\nlisten_port = 8443\nmax_upload_mb = 50\n" + "x = 1\n" * 40, "Read server.ini"),
+            bot("The server listens on port 8443 and takes uploads of 50 MB at most.")]}
+        if old_summary:
+            old["summary"] = {"text": "The owner asked about the server config.", "upto": 1}
+        new = {"id": self.NEW_ID, "title": "Continued: Server setup", "model": "m", "kind": "continued",
+               "parent": self.OLD_ID, "messages": [user("go on")],
+               "handoff": {"text": "Goal: fix uploads.", "from": self.OLD_ID, "title": "Server setup", "outline": []}}
+        with mock.patch.object(cm, "start_index"):
+            self.assertTrue(server.STORE.put(self.OLD_ID, old))
+            self.assertTrue(server.STORE.put(self.NEW_ID, new))
+        return old, new
+
+    def test_recall_finds_it_in_the_earlier_chat(self):
+        self.chats()
+        res = cm.recall({"query": "listen_port"}, self.NEW_ID)
+        self.assertIn("listen_port = 8443", res["content"])
+        self.assertIn("Earlier chat \u201cServer setup\u201d", res["content"])
+        found = cm.search(self.NEW_ID, "server config uploads", hidden_only=True)
+        self.assertTrue(found and all(p["meaning"] is None for p in found))  # words only, before indexing
+        cm.index(self.NEW_ID)
+        found = cm.search(self.NEW_ID, "server config uploads", hidden_only=True)
+        self.assertTrue(any(p.get("chat") == self.OLD_ID and p["meaning"] is not None for p in found))
+
+    def test_the_automatic_lookup_reaches_back(self):
+        self.chats()
+        cm.index(self.NEW_ID)
+        res = cm.auto(self.NEW_ID, "What did the server.ini say about listen_port and max_upload_mb?")
+        self.assertIn("listen_port = 8443", res["text"])
+        self.assertEqual(res["steps"], [])  # an earlier chat's steps are not this chat's steps
+
+    def test_index_covers_the_earlier_chat(self):
+        self.chats(old_summary=True)
+        cm.index(self.OLD_ID)  # the old chat's own hidden part: its first message
+        own = set(self.texts_embedded())
+        self.assertTrue(own)
+        self.embedded.reset_mock()
+        self.assertGreater(cm.index(self.NEW_ID), 0)
+        self.assertTrue(any("listen_port" in text for text in self.texts_embedded()))
+        self.assertFalse(own & set(self.texts_embedded()))  # taken from the old chat's file, not worked out again
+        self.embedded.reset_mock()
+        self.assertEqual(cm.index(self.NEW_ID), 0)
+        self.embedded.assert_not_called()
+
+    def test_a_deleted_earlier_chat_is_no_error(self):
+        self.chats()
+        os.remove(server.STORE._path(self.OLD_ID))
+        server.STORE.index = None
+        res = cm.recall({"query": "listen_port"}, self.NEW_ID)
+        self.assertNotIn("8443", res["content"])
+        self.assertEqual(cm.auto(self.NEW_ID, "What was the listen_port?")["text"], "")
+
+    def test_the_line_stops_at_a_loop(self):
+        old, new = self.chats()
+        old.update(kind="continued", parent=self.NEW_ID,
+                   handoff={"text": "N", "from": self.NEW_ID, "title": "x", "outline": []})
+        with mock.patch.object(cm, "start_index"):
+            self.assertTrue(server.STORE.put(self.OLD_ID, old))
+        self.assertEqual([c["id"] for c in cm._line(server.STORE.get(self.NEW_ID))], [self.OLD_ID])
+
+    def test_steps_stay_apart(self):
+        self.chats()
+        with self.assertRaises(t.ToolError):
+            cm.recall({"step": 1}, self.NEW_ID)  # the new chat has no steps; the old chat's step 1 is not its
 
 
 if __name__ == "__main__":

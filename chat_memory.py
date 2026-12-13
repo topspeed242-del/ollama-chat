@@ -209,6 +209,46 @@ def passages(chat: dict) -> list[dict]:
     return out
 
 
+# Spec 041: a chat continued from another one ("Continue in a new chat") also searches the chats before it. Their
+# passages count as hidden (the model sees none of them), each says which chat it is from, and their message and
+# summary numbers are moved out of the way of this chat's own (older ones sort last).
+LINE_MOST = 10
+EARLIER_N = 1_000_000
+EARLIER_CHAPTER = 10_000
+
+
+def _line(chat: dict) -> list[dict]:
+    """The chats `chat` was continued from, the newest first; stops at a deleted chat, a loop or LINE_MOST."""
+    out, seen = [], {chat.get("id")}
+    h = chat.get("handoff")
+    while isinstance(h, dict) and isinstance(h.get("from"), str) and h["from"] not in seen and len(out) < LINE_MOST:
+        seen.add(h["from"])
+        earlier = _chat(h["from"])
+        if earlier is None:
+            break
+        out.append(earlier)
+        h = earlier.get("handoff")
+    return out
+
+
+def _named(old: dict) -> str:
+    return "Earlier chat \u201c" + " ".join(str(old.get("title") or "").split())[:60] + "\u201d, "
+
+
+def _earlier(line: list[dict]) -> list[dict]:
+    """The passages of the earlier chats, as passages of this one."""
+    out = []
+    for depth, old in enumerate(line, 1):
+        name = _named(old)
+        for p in passages(old):
+            q = dict(p, hidden=True, chat=old["id"], n=p["n"] - EARLIER_N * depth,
+                     head=name + p["head"][:1].lower() + p["head"][1:])
+            if p.get("chapter"):
+                q["chapter"] = p["chapter"] - EARLIER_CHAPTER * depth
+            out.append(q)
+    return out
+
+
 def _span(first: int, last: int, one: str, many: str) -> str:
     return f"{one} {first}" if first == last else f"{many} {first}–{last}"
 
@@ -316,8 +356,14 @@ def index(chat_id: str, patient: bool = False) -> int:
         return 0
     known = _load(chat_id)
     wanted = {p["key"]: p["find"] for p in passages(chat) if p["hidden"]}
-    new = [k for k in wanted if k not in known]
+    line = _line(chat)
+    wanted.update({p["key"]: p["find"] for p in _earlier(line)})  # spec 041
     fresh = {k: v for k, v in known.items() if k in wanted}
+    for old in line:  # what an earlier chat already worked out is taken from its file
+        for k, v in _load(old["id"]).items():
+            if k in wanted and k not in fresh:
+                fresh[k] = v
+    new = [k for k in wanted if k not in fresh]
     done = 0
     try:
         for i in range(0, len(new), BATCH):
@@ -418,7 +464,7 @@ def _looked_in(chat: dict, hidden_only: bool) -> tuple[list[dict], list[set[str]
     # newest copy: in a long chat four copies of one reply took four of the five places (spec 040). When the newest
     # copy is still in the model's memory, the older hidden ones are not news.
     newest: dict[str, tuple[int, dict]] = {}
-    for i, p in enumerate(passages(chat)):
+    for i, p in enumerate(passages(chat) + _earlier(_line(chat))):
         same = " ".join(p["text"].split())
         if same not in newest or p["n"] >= newest[same][1]["n"]:
             newest[same] = (i, p)
@@ -536,15 +582,16 @@ def _shown(found: list[dict], limit: int, chars: int, per_step: int = 0) -> tupl
             continue
         seen.add(p["key"])
         if per_step and p["step"]:
-            if of_step.get(p["step"], 0) >= per_step:
+            which = (p.get("chat"), p["step"])
+            if of_step.get(which, 0) >= per_step:
                 continue
-            of_step[p["step"]] = of_step.get(p["step"], 0) + 1
+            of_step[which] = of_step.get(which, 0) + 1
         block = p["head"] + ":\n" + p["text"]
         if used + len(block) > chars and parts:
             break
         parts.append(block[:chars])
         used += len(block) + 7
-        if p["step"] and p["step"] not in steps:
+        if p["step"] and p["step"] not in steps and not p.get("chat"):  # an earlier chat's steps are not this chat's
             steps.append(p["step"])
         if len(parts) >= limit:
             break
@@ -728,7 +775,8 @@ def auto(chat_id: str, text: str, already: str = "") -> dict:
                 followed.add(p["n"])
                 if not own_words:
                     continue
-                kept += [e for e in ranked if e["step"] in p["near"] and e["text"] not in already
+                kept += [e for e in ranked if e["step"] in p["near"] and e.get("chat") == p.get("chat")
+                         and e["text"] not in already
                          and (e["meaning"] >= FOLLOW_MEANING if e["meaning"] is not None else e["words"] > 0)
                          ][:FOLLOW_PASSAGES]
             if len(kept) >= limit * 2:
@@ -881,10 +929,19 @@ def _step_result(chat: dict, wanted: int, part: int) -> dict:
 def _lines(chat: dict, query: str) -> list[str]:
     """Lines that hold the query as it is written, then lines that hold every word of it; within each, the newest
     first. Each comes with the line before and after and its step. One plain word is matched as a whole word:
-    "port" finds `port = 8443`, not every line with "report" (measured 13 Dec 2026: those filled the answer)."""
+    "port" finds `port = 8443`, not every line with "report" (measured 13 Dec 2026: those filled the answer).
+    Spec 041: the chats this one was continued from come after its own lines."""
     asked = doc_search.words(query)
     low = query.lower()
     phrase = len(low) > 3 and not re.fullmatch(r"[^\W_]+", low)
+    groups = _line_groups(chat, asked, low, phrase, "", 0)
+    for depth, old in enumerate(_line(chat), 1):
+        groups += _line_groups(old, asked, low, phrase, _named(old), EARLIER_N * depth)
+    groups.sort()
+    return [g[3] for g in groups]
+
+
+def _line_groups(chat: dict, asked: set, low: str, phrase: bool, name: str, shift: int) -> list[tuple]:
     groups, step, chapters, said = [], 0, _chapters(chat), set()
     for n, m in enumerate(chat["messages"]):
         if m.get("role") == "tool":
@@ -895,6 +952,8 @@ def _lines(chat: dict, query: str) -> list[str]:
         texts += [(f.get("text") or "", f"Attached document {f.get('name')}", False) for f in m.get("files") or []]
         texts += [(c["text"], c["head"], True) for c in chapters if c["from"] == n]  # spec 040
         for text, head, chapter in texts:
+            if name:
+                head = name + head[:1].lower() + head[1:]
             rows = text.split("\n")
             for i, row in enumerate(rows):
                 if not row.strip() or len(row) > 2000:
@@ -907,9 +966,8 @@ def _lines(chat: dict, query: str) -> list[str]:
                 as_written = phrase and low in row.lower()
                 if as_written or (asked and asked <= doc_search.words(row)):
                     near = [r[:400] for r in rows[max(0, i - 1):i + 2] if r.strip()]
-                    groups.append((0 if as_written else 1, -n, i, f"{head}, line {i + 1}:\n" + "\n".join(near)))
-    groups.sort()
-    return [g[3] for g in groups]
+                    groups.append((0 if as_written else 1, shift - n, i, f"{head}, line {i + 1}:\n" + "\n".join(near)))
+    return groups
 
 
 def _whole(value) -> int | None:
