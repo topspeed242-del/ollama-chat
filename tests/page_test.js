@@ -72,7 +72,7 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn"];
-const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON"];
+const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -1066,6 +1066,55 @@ test("041: ready while the owner is elsewhere", async () => {
   assert.ok(p.toasts.includes("The continued chat is ready."), p.toasts.join(" | "));
   await p.toastActions.at(-1).run();
   assert.equal(p.state.chat.id, "c2");
+});
+
+// ---- spec 041: the final review
+test("041 review: the automatic lookup runs in a fresh continued chat", async () => {
+  const seen = [];
+  const p = makePage({ hooks: { access: true, api: memory({ text: "", count: 0 }, seen) } });
+  const chat = continued([user("Which port did the server use?")]);
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the reply");
+  assert.deepEqual(seen, [{ chat: "c2", text: "Which port did the server use?" }]);
+});
+
+test("041 review: what the memory found counts as read for a free cloud question", () => {
+  const p = makePage();
+  const chat = { id: "c1", model: "m", messages: [user("Which port?", { recalled: { text: "port = 8443", count: 1 } })] };
+  const entry = p.linkContext(chat, true)[0];
+  assert.ok((entry.read || []).includes("port = 8443"), JSON.stringify(entry));
+  assert.equal(p.linkContext(chat, false)[0].read, undefined);
+});
+
+test("041 review: Auto asks with the chat's id and the outline its handoff carries", async () => {
+  const routed = [];
+  const p = makePage({ hooks: { auto: true,
+    api: async (path, opts) => { if (path === "/api/route") routed.push(opts.body); return { started: false, same: true }; } } });
+  p.state.engine = "up";
+  p.state.chat = continued([user("hi"), bot("hello")]);
+  p.els.input.value = "what next";
+  await p.wakeModel();
+  assert.equal(routed[0].chat, "c2");
+  assert.deepEqual(routed[0].messages.slice(0, 2), HANDOFF.outline);
+});
+
+test("041 review: a handoff that is ready while the owner goes on in the old chat waits for them", async () => {
+  for (const meanwhile of ["busy", "wrote"]) {
+    const held = deferred();
+    const p = makePage({ hooks: { api: continuing(() => held.promise).api } });
+    const old = oldChat();
+    p.state.chat = old;
+    const run = p.continueChat();
+    await until(() => p.paths.includes("/api/continue"), "the handoff request");
+    if (meanwhile === "busy") p.state.busy = true;
+    else old.messages.push(user("one more thing"), bot("sure"));
+    held.resolve({ chat: continued(), carry_on: true });
+    await run;
+    assert.equal(p.state.chat, old, meanwhile);
+    assert.equal(p.streamed, 0, meanwhile);
+    assert.ok(p.toasts.includes("The continued chat is ready."), meanwhile + ": " + p.toasts.join(" | "));
+  }
 });
 
 (async () => {

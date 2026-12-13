@@ -175,8 +175,10 @@ class HandoffTests(Base):
         self.assertTrue(server.STORE.put(new["id"], page))
         self.assertEqual(server.STORE.get(new["id"])["handoff"], kept)
         self.assertEqual(server.STORE.get(new["id"])["messages"][0]["content"], "go on")
-        # what the page may not make: a handoff on a chat that is not a continued one
-        self.assertNotIn("handoff", server.clean_chat("dddd4444", dict(page, kind="fork", handoff=kept)))
+        # what the page may not make: a handoff on a chat that is not continued, forked or a side chat
+        plain = dict(page, handoff=kept)
+        del plain["kind"], plain["parent"]
+        self.assertNotIn("handoff", server.clean_chat("dddd4444", plain))
 
 
 class ReplyTests(Base):
@@ -283,10 +285,127 @@ class RecallLineTests(MemoryBase):
             self.assertTrue(server.STORE.put(self.OLD_ID, old))
         self.assertEqual([c["id"] for c in cm._line(server.STORE.get(self.NEW_ID))], [self.OLD_ID])
 
+    def test_a_deleted_middle_chat_leaves_the_rest_of_the_line(self):
+        old, new = self.chats()
+        mid = {"id": "mid00001", "title": "Continued: Server setup", "model": "m", "kind": "continued",
+               "parent": self.OLD_ID, "messages": [user("hello")],
+               "handoff": {"text": "Goal: fix uploads.", "from": self.OLD_ID, "title": "Server setup", "outline": [],
+                           "line": [self.OLD_ID]}}
+        last = dict(new, id="new00002", parent="mid00001",
+                    handoff=dict(new["handoff"], **{"from": "mid00001", "line": ["mid00001", self.OLD_ID]}))
+        with mock.patch.object(cm, "start_index"):
+            self.assertTrue(server.STORE.put("mid00001", mid))
+            self.assertTrue(server.STORE.put("new00002", last))
+        self.assertEqual([c["id"] for c in cm._line(server.STORE.get("new00002"))], ["mid00001", self.OLD_ID])
+        os.remove(server.STORE._path("mid00001"))
+        server.STORE.index = None
+        self.assertEqual([c["id"] for c in cm._line(server.STORE.get("new00002"))], [self.OLD_ID])
+        self.assertIn("listen_port = 8443", cm.recall({"query": "listen_port"}, "new00002")["content"])
+
+    def test_an_earlier_chat_names_its_own_steps(self):
+        self.chats()
+        res = cm.recall({"query": "listen_port"}, self.NEW_ID)
+        self.assertIn("Earlier chat \u201cServer setup\u201d, its step 1", res["content"])
+        note = server.handoff_note(server.handoff_part({"text": "x", "title": "t", "outline": []}), True)
+        self.assertIn("not a step of this chat", note)
+
     def test_steps_stay_apart(self):
         self.chats()
         with self.assertRaises(t.ToolError):
             cm.recall({"step": 1}, self.NEW_ID)  # the new chat has no steps; the old chat's step 1 is not its
+
+
+class ReviewTests(Base):
+    """The final review of spec 041 (13 Dec 2026)."""
+
+    def stored(self):
+        os.makedirs(server.CHATS_DIR, exist_ok=True)
+        server.STORE.index = None
+        self.assertTrue(server.STORE.put("aaaa1111", copy.deepcopy(OLD)))
+        with mock.patch.object(server, "ollama", model_answers()), mock.patch.object(server, "capabilities", lambda *a: []):
+            code, out = FakeRequest("/api/continue", {"chat": "aaaa1111"}).go()
+        self.assertEqual(code, 200)
+        return out["chat"]["id"]
+
+    def test_a_side_chat_or_fork_of_a_continued_chat_stays_off_the_cloud(self):
+        new_id = self.stored()
+        for kind in ("side", "fork"):
+            code, made = FakeRequest("/api/fork", {"chat": new_id, "kind": kind}).go()
+            self.assertEqual(code, 200)
+            self.assertEqual(made["handoff"], server.STORE.get(new_id)["handoff"])
+            page = dict(made, messages=[said("hi")])
+            del page["handoff"]
+            self.assertTrue(server.STORE.put(made["id"], page))  # a save from the page cannot drop it
+            self.assertEqual(server.STORE.get(made["id"])["handoff"], made["handoff"])
+            with self.assertRaises(server.Refused):
+                server.chat_payload({"model": CLOUD, "messages": [said("hi")], "tools": True, "chat": made["id"]})
+
+    def test_a_page_that_sends_no_handoff_still_keeps_the_standing(self):
+        new_id = self.stored()
+        ask = {"model": CLOUD, "messages": [said("hi")], "tools": True, "chat": new_id}
+        with self.assertRaises(server.Refused):
+            server.chat_payload(ask)
+        self.assertIn("NOTE", server.chat_payload(dict(ask, model="qwen"))["messages"][0]["content"])
+
+    def test_the_other_privacy_calls_read_the_standing_by_chat_id(self):
+        new_id = self.stored()
+        clean = [said("hi")]
+        with mock.patch.object(server.learned, "add_example") as add:
+            server.learn_change({"do": "keep_example", "chat": new_id, "question": "q", "answer": "a", "messages": clean})
+        self.assertTrue(add.call_args[0][4], "an example kept in a continued private chat is private")
+        seen = []
+        with mock.patch.object(t, "run_tool", lambda name, args, messages, **k: seen.append(messages) or {"ok": True}):
+            FakeRequest("/api/tool", {"name": "x", "arguments": {}, "messages": clean, "chat": new_id}).go()
+        with mock.patch.object(server.free_pool, "direct", lambda q, messages, gone=None: seen.append(messages) or {}):
+            FakeRequest("/api/pool/direct", {"question": "q", "messages": clean, "chat": new_id}).go()
+        self.assertEqual(len(seen), 2)
+        for messages in seen:
+            self.assertTrue(t.chat_kind(messages)[0])
+        asked = []
+
+        def pick(text, current, roles, installed, cloud_ok):
+            asked.append(cloud_ok)
+            return "qwen", "everyday"
+        with mock.patch.object(server, "cloud_state", lambda s: {"model": CLOUD, "signed_in": True}), \
+                mock.patch.object(server.model_roles, "pick", pick), \
+                mock.patch.object(server, "installed_chat_models", lambda: []):
+            FakeRequest("/api/route", {"text": "hi", "messages": clean}).go()
+            FakeRequest("/api/route", {"text": "hi", "messages": clean, "chat": new_id}).go()
+        self.assertEqual(asked, [True, False])
+
+    def test_cancel_while_the_model_writes_makes_nothing(self):
+        asked = []
+        with mock.patch.object(server, "ollama", model_answers(asked=asked)), \
+                mock.patch.object(server, "capabilities", lambda *a: []):
+            self.assertIn("error", server.continue_chat(copy.deepcopy(OLD), "bbbb2222", lambda: bool(asked)))
+        os.makedirs(server.CHATS_DIR, exist_ok=True)
+        server.STORE.index = None
+        self.assertTrue(server.STORE.put("aaaa1111", copy.deepcopy(OLD)))
+        asked.clear()
+        req = FakeRequest("/api/continue", {"chat": "aaaa1111"})
+        req.connection = object()
+        with mock.patch.object(server, "ollama", model_answers(asked=asked)), \
+                mock.patch.object(server, "capabilities", lambda *a: []), \
+                mock.patch.object(server, "page_gone", lambda conn: bool(asked)):
+            code, out = req.go()
+        self.assertNotEqual(code, 200)
+        self.assertEqual([c for c in server.STORE.list() if c.get("kind") == "continued"], [])
+
+    def test_the_handoff_names_the_whole_line(self):
+        src = dict(copy.deepcopy(OLD), id="cccc3333", kind="continued", parent="aaaa1111",
+                   handoff={"text": "N", "from": "aaaa1111", "title": "t", "outline": [], "line": ["aaaa1111", "9999aaaa"]})
+        with mock.patch.object(server, "ollama", model_answers()), mock.patch.object(server, "capabilities", lambda *a: []):
+            h = server.continue_chat(src, "dddd4444")["chat"]["handoff"]
+        self.assertEqual(h["line"], ["cccc3333", "aaaa1111", "9999aaaa"])
+        self.assertEqual(server.clean_handoff(h)["line"], h["line"])
+
+    def test_the_note_fits_the_room(self):
+        with mock.patch.object(server, "ollama", model_answers("- a fact that matters\n" * 400)), \
+                mock.patch.object(server, "capabilities", lambda *a: []):
+            h = server.continue_chat(copy.deepcopy(OLD), "bbbb2222")["chat"]["handoff"]
+        self.assertLessEqual(len(h["text"]), 4000)  # FR-10: about 1,000 tokens
+        self.assertTrue(h["text"].endswith("matters"), "cut at the end of a line")
+        self.assertIn("at most about 500 words", server.HANDOFF_PROMPT)
 
 
 if __name__ == "__main__":

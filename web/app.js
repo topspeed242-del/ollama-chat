@@ -2947,6 +2947,7 @@
     if (state.busy) { toast("Wait until the answer is finished, or press Stop first."); return; }
     if (handing) { toast("A handoff is already being written."); return; }
     const ctrl = new AbortController();
+    const n = chat.messages.length;
     handing = { id: chat.id, ctrl };
     showNotice("Writing the handoff for a new chat. It takes a minute or so.", { label: "Cancel", run: () => ctrl.abort() });
     let made;
@@ -2961,7 +2962,9 @@
       handing = null;
     }
     await loadChats();
-    if (state.chat !== chat) {  // the owner went to another chat meanwhile: the app does not switch by itself
+    // The owner went to another chat meanwhile, or went on in this one: the app does not switch by itself (a
+    // reply being written would be cut off, and the handoff has not got the newer messages).
+    if (state.chat !== chat || state.busy || chat.messages.length !== n) {
       toast("The continued chat is ready.", { label: "Open", run: () => openChat(made.chat.id) });
       return;
     }
@@ -3933,7 +3936,8 @@
     btn.disabled = true;
     try {
       await api("/api/learned", { method: "POST", body: { do: "keep_example", question: asked.content, answer: m.content,
-        model: m.model ? modelLabel(m.model) : "", messages: chat.messages.slice(0, i + 1).map(outline) } });
+        model: m.model ? modelLabel(m.model) : "", chat: chat.id,
+        messages: handoffOutline(chat).concat(chat.messages.slice(0, i + 1).map(outline)) } });
       view.learned = null;
       toast("Kept as an example. The models on this PC can look it up for similar tasks.");
     } catch (e) {
@@ -4442,7 +4446,10 @@
         // task before them: the server counts the free cloud questions of one message across them (code review,
         // 12 Dec 2026).
         ...(m.mid === true ? { mid: true } : {}), ...(m.resume === true ? { resume: true } : {}),
-        ...(all && m.files && m.files.length ? { read: m.files.map((f) => f.text || "") } : {}) })));
+        // spec 041: what the chat's memory found for the message (perhaps in an earlier chat) counts as read too
+        ...(all && ((m.files && m.files.length) || (m.recalled && m.recalled.text))
+          ? { read: (m.files || []).map((f) => f.text || "").concat(m.recalled && m.recalled.text ? [m.recalled.text] : []) }
+          : {}) })));
 
   async function runTool(chat, call, row, signal) {
     row.working();
@@ -4839,6 +4846,10 @@
     return "The model could not answer: " + e.message;
   }
 
+  // Spec 041: the outline a continued chat's handoff carries (what the chats before it read), for every privacy
+  // decision; the server reads the saved one too.
+  const handoffOutline = (chat) => (chat && chat.handoff && Array.isArray(chat.handoff.outline) ? chat.handoff.outline : []);
+
   // A chat's outline for Auto: which kinds of steps and attachments it holds, without what they say.
   // The server decides from it whether the chat may go to the cloud model.
   function outline(m) {
@@ -5032,7 +5043,7 @@
       try {
         const route = await api("/api/route", { method: "POST", body: {
           text: asked ? asked.content : "", current: chat.model, vision: !!(asked && asked.images && asked.images.length),
-          messages: chat.messages.map(outline),
+          chat: chat.id, messages: handoffOutline(chat).concat(chat.messages.map(outline)),
         } });
         if (route.model) chat.model = route.model;
       } catch { /* keep the model this chat already uses */ }
@@ -5301,8 +5312,8 @@
       const next = { role: "user", images: state.pending, files: state.pendingFiles };
       try {
         const route = await api("/api/route", { method: "POST", body: {
-          text: draft, current: chat ? chat.model : "", vision: state.pending.length > 0,
-          messages: (chat ? chat.messages : []).concat(next).map(outline),
+          text: draft, current: chat ? chat.model : "", vision: state.pending.length > 0, chat: chat ? chat.id : "",
+          messages: handoffOutline(chat).concat((chat ? chat.messages : []).concat(next).map(outline)),
         } });
         if (route.model) model = route.model;
       } catch { return; }
@@ -5407,7 +5418,8 @@
     const last = chat.messages[chat.messages.length - 1];
     if (!last || last.role !== "user" || last.resume || last.recalled || remembered.has(last)) return false;
     if (!String(last.content || "").trim()) return false;
-    if (!summaryStart(chat) && !chat.messages.some((m) => m.trimmed)) return false;
+    // spec 041: a continued chat has the chats before it to look in from its first message on
+    if (!summaryStart(chat) && !chat.messages.some((m) => m.trimmed) && !chat.handoff) return false;
     remembered.add(last);
     try {
       await saveChat(chat);

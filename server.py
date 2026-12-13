@@ -955,7 +955,7 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
     earlier = earlier_part(data.get("summary"))
     # Spec 041: a continued chat brings the outline of the chats before it, so a chat that read the owner's
     # files is still such a chat after a handoff, whatever the new chat holds.
-    before = handoff_part(data.get("handoff"))
+    before = handoff_part(STORE.handoff_of(data.get("chat")) or data.get("handoff"))  # the saved one wins
     history = before["outline"] + earlier["outline"] + data["messages"]
     settings = agent_tools.load_settings()
     cloud = is_cloud(model)
@@ -1130,7 +1130,8 @@ def handoff_note(part: dict, recall: bool = False) -> str:
     plan = ("\nThe plan of the task it was on:\n" + "\n".join(f"- [{s['status']}] {s['step']}" for s in part["plan"])
             if part["plan"] else "")
     more = ("\nFor an exact detail of the earlier chat that is not in this note, use recall: it searches that chat "
-            "too." if recall else "")
+            "too. A step number of the earlier chat is not a step of this chat: search for it by its words."
+            if recall else "")
     return (f"\n\nThis chat continues an earlier chat{named}. You do not see its messages; the app wrote this "
             "handoff of it:\n" + part["text"] + plan + more)
 
@@ -1301,7 +1302,7 @@ def compact(data) -> dict:
 # ---------------------------------------------------------------- continue in a new chat (spec 041)
 
 CONTINUED = "Continued: "
-HANDOFF_CHARS = 6000      # the note (about 600 words are asked for)
+HANDOFF_CHARS = 4000      # the note: about 1,000 tokens (FR-10); about 500 words are asked for
 HANDOFF_TOKENS = 2000     # a note that runs on is stopped here
 HANDOFF_OUTLINE = 3000    # entries of the old chats' outline a continued chat keeps
 HANDOFF_PROMPT = (
@@ -1316,7 +1317,7 @@ HANDOFF_PROMPT = (
     "matters.\n"
     "Next step: what the assistant was about to do, and the user's last request word for word.\n"
     "How the user wants answers: language, length, tone, things to avoid.\n"
-    "Short bullet points, at most about 600 words, in the language of the conversation. Copy names, paths, "
+    "Short bullet points, at most about 500 words, in the language of the conversation. Copy names, paths, "
     "numbers and code exactly. If a \"Summary so far\" comes first, keep everything in it that still matters and "
     "work the new part into it. Write only what is in the text below; never add, guess or improve anything. "
     "Reply with the note only.")
@@ -1405,14 +1406,26 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
     before = "\n\n".join(x.strip() for x in (str(h.get("text") or ""), s.get("text", "") if upto else "") if x.strip())
     lines = _talk_lines(messages[upto:]) or ["(Nothing came after the summary.)"]
     note = _summarise(lines, source.get("model") or "", before, HANDOFF_PROMPT, gone, "handoff",
-                      HANDOFF_TOKENS, HANDOFF_CHARS)
+                      HANDOFF_TOKENS, 2 * HANDOFF_CHARS)
     if "error" in note:
         return note
+    if gone is not None and gone():
+        return {"error": "Cancelled."}  # Cancel while the model wrote (review of spec 041)
+    text = note["summary"]
+    if len(text) > HANDOFF_CHARS:  # a note that ran long ends at the end of a line
+        cut = text[:HANDOFF_CHARS]
+        end = cut.rfind("\n")
+        text = cut[:end].rstrip() if end > HANDOFF_CHARS // 2 else cut
     title = source.get("title") or "New chat"
     notes = next((m["notes"] for m in reversed(messages) if m.get("role") == "tool"
                   and m.get("tool_name") == "keep_notes" and isinstance(m.get("notes"), list)), h.get("notes") or [])
-    handoff = {"text": note["summary"], "from": source["id"], "title": title[:200], "at": int(time.time() * 1000),
-               "outline": handoff_outline(source)}
+    # The chats before this one, the newest first: recall still finds the others when one of them is deleted.
+    line = [source["id"]]
+    for cid in h.get("line") or ([h["from"]] if isinstance(h.get("from"), str) else []):
+        if isinstance(cid, str) and cid not in line:
+            line.append(cid)
+    handoff = {"text": text, "from": source["id"], "title": title[:200], "at": int(time.time() * 1000),
+               "outline": handoff_outline(source), "line": line[:chat_memory.LINE_MOST]}
     if notes:
         handoff["notes"] = list(notes)
     plan = _open_plan(messages)
@@ -1451,6 +1464,10 @@ def clean_handoff(h) -> dict | None:
         return None
     out = {"text": h["text"].strip()[:HANDOFF_CHARS], "from": h["from"], "title": str(h.get("title") or "")[:200],
            "at": _number(h.get("at"), 0), "outline": clean_outline(h.get("outline"))}
+    line = [x for x in (h.get("line") if isinstance(h.get("line"), list) else [])
+            if isinstance(x, str) and CHAT_ID.match(x)][:chat_memory.LINE_MOST]
+    if line:
+        out["line"] = line
     notes = agent_tools.clean_notes(h.get("notes"))
     if notes:
         out["notes"] = notes
@@ -1549,9 +1566,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
     if (data.get("kind") in ("fork", "side", "continued") and isinstance(data.get("parent"), str)
             and CHAT_ID.match(data["parent"])):
         # spec 028: a fork (a copy up to one message, going its own way) or a side chat (a question on the side);
-        # spec 041: a chat continued from another one, with its handoff
+        # spec 041: a chat continued from another one, with its handoff; a fork or side chat of one keeps it
         out["kind"], out["parent"] = data["kind"], data["parent"]
-        handoff = clean_handoff(data.get("handoff")) if data["kind"] == "continued" else None
+        handoff = clean_handoff(data.get("handoff"))
         if handoff:
             out["handoff"] = handoff
     s = data.get("summary")
@@ -1581,6 +1598,13 @@ def clean_chat(chat_id: str, data) -> dict | None:
     return out
 
 
+def with_standing(chat_id, messages) -> list:
+    """Spec 041: what the page sent of a chat, after the outline its saved handoff carries (the chats before it).
+    Every privacy decision about a continued chat, or a fork or side chat of one, reads it this way."""
+    h = STORE.handoff_of(chat_id) or {}
+    return list(h.get("outline") or []) + (messages if isinstance(messages, list) else [])
+
+
 def learn_change(body: dict) -> dict:
     """Spec 034: one change to what the assistant learned, from Access or Keep as example."""
     do = body.get("do")
@@ -1593,7 +1617,7 @@ def learn_change(body: dict) -> dict:
     elif do == "keep_example":
         # The owner's question and the answer they kept. The outline of the chat says whether it read the
         # owner's files: then the example is private (never given to a chat that used the web).
-        private = agent_tools.chat_kind(body.get("messages") if isinstance(body.get("messages"), list) else [])[0]
+        private = agent_tools.chat_kind(with_standing(body.get("chat"), body.get("messages")))[0]
         learned.add_example(body.get("question"), body.get("answer"), "kept", str(body.get("model") or ""), private)
     elif do == "remove_example":
         learned.remove_example(body.get("id"))
@@ -1619,6 +1643,9 @@ def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
     now = int(time.time() * 1000)
     out = {"id": new_id, "title": ("Side chat: " if kind == "side" else "Fork: ") + title[:180], "model": source.get("model", ""),
            "created": now, "updated": now, "messages": kept, "kind": kind, "parent": source["id"]}
+    if source.get("handoff"):
+        # spec 041: a fork or side chat of a continued chat goes on from the same handoff, and keeps its standing
+        out["handoff"] = json.loads(json.dumps(source["handoff"]))
     if source.get("summary"):
         out["summary"] = dict(source["summary"])
         if source.get("chapters"):
@@ -1633,6 +1660,14 @@ class Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.index: dict[str, dict] | None = None
+        self.handoffs: dict[str, dict] = {}  # spec 041: each continued chat's handoff, as saved
+
+    def _keep(self, index: dict, chat: dict) -> None:
+        index[chat["id"]] = self._meta(chat)
+        if chat.get("handoff"):
+            self.handoffs[chat["id"]] = chat["handoff"]
+        else:
+            self.handoffs.pop(chat["id"], None)
 
     @staticmethod
     def _path(chat_id: str, trash: bool = False) -> str:
@@ -1650,6 +1685,7 @@ class Store:
     def _load(self) -> dict[str, dict]:
         if self.index is None:
             index = {}
+            self.handoffs = {}
             for name in os.listdir(CHATS_DIR):
                 m = CHAT_FILE.match(name)
                 if not m:
@@ -1661,7 +1697,7 @@ class Store:
                     log.warning("skipping %s: %s", name, exc)
                     continue
                 if chat:
-                    index[chat["id"]] = self._meta(chat)
+                    self._keep(index, chat)
             self.index = index
         return self.index
 
@@ -1683,24 +1719,35 @@ class Store:
             return False
         with self.lock:
             index = self._load()
-            if (index.get(chat_id) or {}).get("kind") == "continued":
-                # spec 041: a handoff is fixed when the chat is made. The page cannot drop it, or the chat's
-                # private standing with it.
-                try:
-                    with open(self._path(chat_id), encoding="utf-8") as f:
-                        stored = clean_chat(chat_id, json.load(f))
-                except (OSError, ValueError):
-                    stored = None
-                if stored and stored.get("handoff"):
-                    chat.update(kind="continued", parent=stored["parent"], handoff=stored["handoff"])
+            if chat_id in index:
+                # spec 041: a handoff is fixed when the chat is made (continued, or forked from such a chat). The
+                # page cannot drop, change or add one, or the chat's private standing with it.
+                stored = self.handoffs.get(chat_id)
+                if stored:
+                    meta = index[chat_id]
+                    chat.update(kind=meta.get("kind") or chat.get("kind"), parent=meta.get("parent") or chat.get("parent"),
+                                handoff=stored)
+                else:
+                    chat.pop("handoff", None)
             tmp = self._path(chat_id) + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(chat, f, ensure_ascii=False)
             os.replace(tmp, self._path(chat_id))
-            index[chat_id] = self._meta(chat)
+            self._keep(index, chat)
         if chat.get("summary") or chat.get("handoff") or any(m.get("trimmed") for m in chat["messages"]):
             chat_memory.start_index(chat_id)  # spec 039: what the model no longer sees becomes searchable
         return True
+
+    def handoff_of(self, chat_id) -> dict | None:
+        """Spec 041: the saved handoff of a continued chat (or of a fork or side chat of one), or None."""
+        if not isinstance(chat_id, str) or not chat_id:
+            return None
+        with self.lock:
+            try:
+                self._load()
+            except OSError:
+                return None  # no chats folder yet: no saved chat, so no handoff
+            return self.handoffs.get(chat_id)
 
     def model_of(self, chat_id) -> str:
         """The model this chat's file names, or '' (no such chat)."""
@@ -1731,7 +1778,7 @@ class Store:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(chat, f, ensure_ascii=False)
             os.replace(tmp, self._path(chat_id))
-            index[chat_id] = self._meta(chat)
+            self._keep(index, chat)
         return True
 
     def delete(self, chat_id: str) -> bool:
@@ -1743,6 +1790,7 @@ class Store:
             except OSError:
                 return False
             index.pop(chat_id, None)
+            self.handoffs.pop(chat_id, None)
         chat_memory.forget(chat_id)  # spec 039 (worked out again if the chat is restored and goes on)
         return True
 
@@ -1756,7 +1804,7 @@ class Store:
             except (OSError, ValueError):
                 return False
             if chat:
-                index[chat_id] = self._meta(chat)
+                self._keep(index, chat)
         return bool(chat)
 
 
@@ -2048,7 +2096,8 @@ class Handler(BaseHTTPRequestHandler):
             # One step for the assistant. agent_tools checks the owner's switches and every limit.
             body = self.read_dict()
             model = body.get("model") if isinstance(body.get("model"), str) else ""
-            self.send_json(200, agent_tools.run_tool(body.get("name"), body.get("arguments"), body.get("messages"),
+            self.send_json(200, agent_tools.run_tool(body.get("name"), body.get("arguments"),
+                                                     with_standing(body.get("chat"), body.get("messages")),
                                                      remote=self.remote, cloud=bool(model) and is_cloud(model),
                                                      chat=str(body.get("chat") or ""), model=model,
                                                      gone=lambda: page_gone(self.connection)))  # spec 031
@@ -2086,7 +2135,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pool/direct":
             # Spec 035: Send on the card offered when a model on this PC seems stuck; the owner wrote the text.
             body = self.read_dict()
-            self.send_json(200, free_pool.direct(body.get("question"), body.get("messages"),
+            self.send_json(200, free_pool.direct(body.get("question"), with_standing(body.get("chat"), body.get("messages")),
                                                  gone=lambda: page_gone(self.connection)))
             return True
         m = LESSON_ASK_PATH.match(path)
@@ -2163,7 +2212,7 @@ class Handler(BaseHTTPRequestHandler):
             # `messages` is the chat's outline (roles, tool names, attachments), enough for that rule.
             cloud = cloud_state(settings)
             cloud_ok = (bool(cloud["model"]) and cloud["signed_in"] is True
-                        and not agent_tools.cloud_block(settings, body.get("messages")))
+                        and not agent_tools.cloud_block(settings, with_standing(body.get("chat"), body.get("messages"))))
             model, role = model_roles.pick(str(body.get("text") or ""), str(body.get("current") or ""),
                                            roles, installed_chat_models(), cloud_ok)
             if body.get("vision") is True and "vision" not in capabilities(model, model):
@@ -2205,6 +2254,8 @@ class Handler(BaseHTTPRequestHandler):
             new_id = secrets.token_hex(8)
             with replying():
                 out = continue_chat(source, new_id, gone)
+            if "error" not in out and gone is not None and gone():
+                out = {"error": "Cancelled."}  # Cancel at the last moment: nothing is saved
             if "error" in out or not STORE.put(new_id, out["chat"]):
                 self.send_json(400, {"error": out.get("error") or "The new chat could not be saved."})
                 return True

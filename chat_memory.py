@@ -218,9 +218,21 @@ EARLIER_CHAPTER = 10_000
 
 
 def _line(chat: dict) -> list[dict]:
-    """The chats `chat` was continued from, the newest first; stops at a deleted chat, a loop or LINE_MOST."""
+    """The chats `chat` was continued from, the newest first, at most LINE_MOST. The handoff names them all
+    (`line`), so a deleted one is skipped and the rest are still searched; an older handoff without that list is
+    followed chat by chat, up to a deleted chat or a loop."""
     out, seen = [], {chat.get("id")}
     h = chat.get("handoff")
+    if isinstance(h, dict) and isinstance(h.get("line"), list):
+        for cid in h["line"]:
+            if len(out) >= LINE_MOST:
+                break
+            if isinstance(cid, str) and cid not in seen:
+                seen.add(cid)
+                earlier = _chat(cid)
+                if earlier is not None:
+                    out.append(earlier)
+        return out
     while isinstance(h, dict) and isinstance(h.get("from"), str) and h["from"] not in seen and len(out) < LINE_MOST:
         seen.add(h["from"])
         earlier = _chat(h["from"])
@@ -232,7 +244,7 @@ def _line(chat: dict) -> list[dict]:
 
 
 def _named(old: dict) -> str:
-    return "Earlier chat \u201c" + " ".join(str(old.get("title") or "").split())[:60] + "\u201d, "
+    return "Earlier chat \u201c" + " ".join(str(old.get("title") or "").split())[:60] + "\u201d, its "
 
 
 def _earlier(line: list[dict]) -> list[dict]:
