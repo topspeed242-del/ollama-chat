@@ -3752,8 +3752,41 @@
   const LOOK = { theme: ["system", "light", "dark"], textSize: ["small", "normal", "large"], accent: ["teal", "blue", "olive", "graphite"] };
   const LOOK_KEY = { theme: "theme", textSize: "size", accent: "accent" };
 
+  // ---- spec 042: the two settings kept on the PC (FR-4 the note model, FR-6 the night tidy-up)
+  const noteChoices = (models) => [{ value: "", label: "The chat's own model" }]
+    .concat(models.filter((m) => !m.cloud).map((m) => ({ value: m.name, label: m.label || m.name })));
+  async function changeAppSetting(change) {
+    try {
+      state.settings = await api("/api/settings", { method: "PUT", body: change });
+      return true;
+    } catch (e) {
+      toast("That could not be saved: " + e.message);
+      return false;
+    }
+  }
+  function fillAppSettings() {
+    const pick = $("noteModel"), night = $("nightTidy"), s = state.settings || {};
+    const remote = !!s.remote;
+    const choices = noteChoices(state.models || []);
+    pick.replaceChildren(...choices.map((c) => { const o = el("option", null, c.label); o.value = c.value; return o; }));
+    pick.value = choices.some((c) => c.value === s.note_model) ? s.note_model : "";
+    night.checked = s.night_tidy !== false;
+    pick.disabled = night.disabled = remote;
+    $("pcSetNote").textContent = remote ? "Changed at the PC." : "Kept on the PC.";
+  }
+  function wireAppSettings() {
+    const pick = $("noteModel"), night = $("nightTidy");
+    pick.addEventListener("change", async () => {
+      if (!(await changeAppSetting({ note_model: pick.value }))) fillAppSettings();
+    });
+    night.addEventListener("change", async () => {
+      if (!(await changeAppSetting({ night_tidy: night.checked }))) fillAppSettings();
+    });
+  }
+
   function openSettings() {
     closeSide();
+    fillAppSettings();  // spec 042
     for (const [name, allowed] of Object.entries(LOOK)) {
       const now = docRoot.dataset[LOOK_KEY[name]];
       const value = allowed.includes(now) ? now : allowed[name === "textSize" ? 1 : 0];
@@ -6424,6 +6457,7 @@
   state.think = prefs.get("think", "1") === "1";
   wire022();
   wireKeep();  // spec 042
+  wireAppSettings();  // spec 042
   renderThread();
   renderChatList();
   updateSend();

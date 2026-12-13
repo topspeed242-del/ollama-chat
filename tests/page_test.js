@@ -72,9 +72,9 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
-  "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine"];
+  "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting"];
 // (clip is the page's clipboard helper; the stand-in above records what was copied)
-const CONSTS = ["PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
+const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -1238,6 +1238,25 @@ test("042: Handoff ready shows only for a note that covers the newest message", 
   assert.equal(p.readyLine(chat), null);
   chat.ready.upto = 2;
   assert.match(texts(p.readyLine(chat)).join(" "), /^Handoff ready/);
+});
+
+test("042: the note model list holds only models on this PC", () => {
+  const p = makePage();
+  const models = [{ name: "gemma:12b", label: "Gemma" }, { name: "big:cloud", label: "Big", cloud: true },
+    { name: "qwen:30b", label: "Qwen" }];
+  assert.deepEqual(p.noteChoices(models), [{ value: "", label: "The chat's own model" },
+    { value: "gemma:12b", label: "Gemma" }, { value: "qwen:30b", label: "Qwen" }]);
+});
+
+test("042: changing a setting saves it", async () => {
+  const sent = [];
+  const p = makePage({ hooks: { api: async (path, opts) => { sent.push([path, opts.method, opts.body]); return { note_model: "qwen:30b", night_tidy: false }; } } });
+  assert.equal(await p.changeAppSetting({ note_model: "qwen:30b" }), true);
+  assert.deepEqual(sent[0], ["/api/settings", "PUT", { note_model: "qwen:30b" }]);
+  assert.equal(p.state.settings.note_model, "qwen:30b");
+  const q = makePage({ hooks: { api: async () => { throw new Error("That model is not on this PC."); } } });
+  assert.equal(await q.changeAppSetting({ note_model: "gone" }), false);
+  assert.equal(q.toasts.at(-1), "That could not be saved: That model is not on this PC.");
 });
 
 (async () => {

@@ -213,6 +213,18 @@
       </div>
     </fieldset>
     <p class="set-note">Kept on this device only.</p>
+    <!-- spec 042: two settings kept on the PC -->
+    <h3 class="set-h">Handoffs and memory</h3>
+    <div class="set-row">
+      <label class="set-label" for="noteModel">Writes handoff notes</label>
+      <select class="set-select" id="noteModel"></select>
+      <p class="set-note">A small model writes them faster; it must be on this PC.</p>
+    </div>
+    <div class="set-row">
+      <label class="set-check"><input type="checkbox" id="nightTidy"><span>Tidy up long chats at night</span></label>
+      <p class="set-note">Between 1 and 6 at night, when the app and the graphics card are not in use: finishes the memory of long chats and writes their handoffs.</p>
+    </div>
+    <p class="set-note" id="pcSetNote">Kept on the PC.</p>
     <h3 class="set-h">Keyboard shortcuts</h3>
     <dl class="keys">
       <div><dt><kbd>Ctrl</kbd><kbd>K</kbd></dt><dd>Find a chat or an action</dd></div>

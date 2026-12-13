@@ -858,3 +858,10 @@ input, textarea { caret-color: var(--accent); }
 .left-out-list { margin: 6px 0; padding: 0; list-style: none; }
 .left-out-list li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
 .left-out-list code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-xs); }
+/* spec 042: Settings kept on the PC */
+.set-label { display: block; margin-bottom: 8px; font-size: var(--fs-sm); font-weight: 600; }
+.set-select { width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-sm); }
+.set-row .set-note { margin-top: 6px; }
+.set-check { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; cursor: pointer; }
+.set-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.set-select:disabled, .set-check input:disabled { opacity: .6; cursor: default; }
