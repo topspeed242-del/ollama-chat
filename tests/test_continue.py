@@ -177,5 +177,42 @@ class HandoffTests(Base):
         self.assertNotIn("handoff", server.clean_chat("dddd4444", dict(page, kind="fork", handoff=kept)))
 
 
+class ReplyTests(Base):
+    HANDOFF = {"text": "Goal: a trip. Next step: book the train.", "title": "Plan a trip", "notes": ["Hotel is booked"],
+               "plan": PLAN["plan"]}
+
+    def ask(self, model="qwen", **more):
+        return dict({"model": model, "messages": [said("go on")], "tools": True,
+                     "handoff": dict(self.HANDOFF, outline=server.handoff_outline(OLD))}, **more)
+
+    def test_a_reply_gets_the_handoff(self):
+        payload = server.chat_payload(self.ask())
+        system = payload["messages"][0]["content"]
+        self.assertIn("This chat continues an earlier chat", system)
+        self.assertIn("Goal: a trip. Next step: book the train.", system)
+        self.assertIn("- [done] Book the hotel\n- [todo] Book the train", system)
+        self.assertEqual(server.fixed_tokens(payload), (len(system) + len(json.dumps(payload["tools"]))) // 4 + 40)
+        self.save(access={k: False for k in t.ACCESS_KEYS})  # no tools: the plain instructions get it too
+        plain = server.chat_payload(self.ask())["messages"][0]["content"]
+        self.assertIn("Goal: a trip. Next step: book the train.", plain)
+        self.assertNotIn("Goal: a trip", server.chat_payload(self.ask(handoff=None))["messages"][0]["content"])
+
+    def test_the_handoff_keeps_private_chats_off_the_cloud(self):
+        with self.assertRaises(server.Refused):
+            server.chat_payload(self.ask(model=CLOUD))
+        # only the outline decides: the same handoff with a clean outline may go
+        self.assertIsNotNone(server.chat_payload(self.ask(model=CLOUD, handoff=dict(self.HANDOFF, outline=[]))))
+        with self.assertRaises(server.Refused):  # and without its text, the outline still counts
+            server.chat_payload(self.ask(model=CLOUD, handoff={"outline": server.handoff_outline(OLD)}))
+
+    def test_the_notes_come_from_the_handoff_until_there_are_newer(self):
+        system = server.chat_payload(self.ask())["messages"][0]["content"]
+        self.assertIn("Hotel is booked", system)
+        summary = {"text": "S", "outline": [], "notes": ["Newer note"]}
+        system = server.chat_payload(self.ask(summary=summary))["messages"][0]["content"]
+        self.assertIn("Newer note", system)
+        self.assertNotIn("Hotel is booked", system)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -953,7 +953,10 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
     # Spec 012: a long chat's older part arrives as a summary plus an outline of its steps. Every privacy
     # decision below looks at the outline too, so a chat that read files before the summary still did.
     earlier = earlier_part(data.get("summary"))
-    history = earlier["outline"] + data["messages"]
+    # Spec 041: a continued chat brings the outline of the chats before it, so a chat that read the owner's
+    # files is still such a chat after a handoff, whatever the new chat holds.
+    before = handoff_part(data.get("handoff"))
+    history = before["outline"] + earlier["outline"] + data["messages"]
     settings = agent_tools.load_settings()
     cloud = is_cloud(model)
     if not cloud:  # the chat's own folders (a cloud model is told about none)
@@ -999,9 +1002,10 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
                     memory = chat_memory.step_list(earlier["outline"]) + chat_memory.chapter_list(data.get("chat"))
             # The model's notes only for a model on this PC, as in the plain prompt below (a cloud model gets no
             # keep_notes tool, and its notes would go to Ollama's servers).
-            notes = "" if cloud else agent_tools.notes_note(earlier["notes"])
-            payload["messages"] = [{"role": "system", "content": prompt + summary_note(earlier["text"])
-                                    + notes + memory}] + messages
+            notes = "" if cloud else agent_tools.notes_note(earlier["notes"] or before["notes"])
+            recall = any(t["function"]["name"] == "recall" for t in tools)
+            payload["messages"] = [{"role": "system", "content": prompt + handoff_note(before, recall)
+                                    + summary_note(earlier["text"]) + notes + memory}] + messages
             if parts is not None:
                 grown = agent_tools.prompt_part_sizes(settings, history, cloud)
                 tools_chars = len(json.dumps(payload["tools"])) if payload.get("tools") else 0
@@ -1015,9 +1019,9 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
                 payload["messages"].append({"role": "user", "content": FINISH_NUDGE})
     if payload["messages"] is messages:
         # No tools in this chat: it still gets the honesty rules (spec 011: "not sure" beats a wrong answer).
-        prompt = agent_tools.plain_prompt(cloud, history) + summary_note(earlier["text"])
+        prompt = agent_tools.plain_prompt(cloud, history) + handoff_note(before) + summary_note(earlier["text"])
         if not cloud:
-            prompt += agent_tools.notes_note(earlier["notes"])
+            prompt += agent_tools.notes_note(earlier["notes"] or before["notes"])
         payload["messages"] = [{"role": "system", "content": prompt}] + messages
     return payload
 
@@ -1101,6 +1105,34 @@ def earlier_part(summary) -> dict:
                 step["label"] = m["label"][:OUTLINE_LABEL]
             out["outline"].append(step)
     return out
+
+
+def handoff_part(h) -> dict:
+    """The handoff of a continued chat as the page sends it with each reply (spec 041). The outline counts even
+    without the text: it decides privacy. Anything malformed is ignored."""
+    out = {"text": "", "title": "", "outline": [], "notes": [], "plan": []}
+    if not isinstance(h, dict):
+        return out
+    out["outline"] = clean_outline(h.get("outline"), chars=200)
+    if isinstance(h.get("text"), str) and h["text"].strip():
+        out["text"] = h["text"].strip()[:HANDOFF_CHARS]
+        out["title"] = " ".join(str(h.get("title") or "").split())[:200]
+        out["notes"] = agent_tools.clean_notes(h.get("notes"))
+        out["plan"] = _clean_plan(h.get("plan"))
+    return out
+
+
+def handoff_note(part: dict, recall: bool = False) -> str:
+    """What the model of a continued chat is told about the chat before it."""
+    if not part["text"]:
+        return ""
+    named = f" (\u201c{part['title']}\u201d)" if part["title"] else ""
+    plan = ("\nThe plan of the task it was on:\n" + "\n".join(f"- [{s['status']}] {s['step']}" for s in part["plan"])
+            if part["plan"] else "")
+    more = ("\nFor an exact detail of the earlier chat that is not in this note, use recall: it searches that chat "
+            "too." if recall else "")
+    return (f"\n\nThis chat continues an earlier chat{named}. You do not see its messages; the app wrote this "
+            "handoff of it:\n" + part["text"] + plan + more)
 
 
 def summary_note(text: str) -> str:
