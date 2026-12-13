@@ -353,5 +353,55 @@ class ReadyTests(NoteBase):
         self.assertGreaterEqual(len(calls), 3)
 
 
+class PinTests(NoteBase):
+    PINS = ["Keep 14 days of backups, not 30.", "listen_port = 7443"]
+
+    def ask(self, model="qwen", **more):
+        return dict({"model": model, "messages": [said("go on")], "tools": True, "pins": list(self.PINS)}, **more)
+
+    def test_pins_are_cleaned_to_the_limits(self):
+        many = [f"fact {i}" for i in range(31)]
+        self.assertEqual(len(server.clean_pins(many)), 30)
+        self.assertEqual(len(server.clean_pins(["x" * 600])[0]), 500)
+        self.assertEqual(server.clean_pins(["a  b", "a b", "", 5, None]), ["a b"])
+        big = server.clean_pins(["y" * 499 + str(i) for i in range(10)])
+        self.assertLessEqual(sum(len(p) for p in big), 4000)
+        self.assertEqual(len(big), 8)
+        self.assertEqual(server.clean_pins("not a list"), [])
+        kept = server.clean_chat("abcd1234", dict(copy.deepcopy(OLD), pins=self.PINS + ["x" * 600]))
+        self.assertEqual(kept["pins"], self.PINS + ["x" * 500])
+        self.assertNotIn("pins", server.clean_chat("abcd1234", copy.deepcopy(OLD)))
+
+    def test_every_request_carries_the_pins(self):
+        parts = {}
+        payload = server.chat_payload(self.ask(), parts=parts)
+        system = payload["messages"][0]["content"]
+        note = server.pins_note(self.PINS)
+        self.assertEqual(note, "\n\nFacts the user pinned in this chat; keep to them exactly:\n"
+                               "- Keep 14 days of backups, not 30.\n- listen_port = 7443")
+        prompt = t.system_prompt(t.for_chat(t.load_settings(), None), [said("go on")], False)
+        self.assertTrue(system.startswith(prompt + note), "right after the instructions")
+        self.assertEqual(parts["pins"], len(note) // 4)
+        self.assertLessEqual(abs(sum(parts.values()) - (server.fixed_tokens(payload) - 40)), 8)
+        self.save(access={k: False for k in t.ACCESS_KEYS})  # the plain instructions get them too
+        plain = server.chat_payload(self.ask())["messages"][0]["content"]
+        self.assertIn(note, plain)
+        self.assertNotIn("pinned", server.chat_payload(self.ask(pins=[]))["messages"][0]["content"])
+
+    def test_pins_go_to_forks_side_chats_and_continued_chats(self):
+        src = dict(copy.deepcopy(OLD), pins=list(self.PINS))
+        for kind in ("fork", "side"):
+            self.assertEqual(server.fork_chat(src, None, kind, "dddd4444")["pins"], self.PINS)
+        with mock.patch.object(server, "ollama", model_answers("NOTE")):
+            self.assertEqual(server.continue_chat(src, "bbbb2222")["chat"]["pins"], self.PINS)
+        self.assertNotIn("pins", server.fork_chat(copy.deepcopy(OLD), None, "fork", "dddd4444"))
+
+    def test_pins_do_not_open_the_cloud(self):
+        private = [said("read it"), {"role": "tool", "tool_name": "read_file", "content": "x", "ok": True}]
+        with self.assertRaises(server.Refused):
+            server.chat_payload(self.ask(model=CLOUD, messages=private))
+        self.assertIsNotNone(server.chat_payload(self.ask(model=CLOUD)))  # a chat that may go, goes with its pins
+
+
 if __name__ == "__main__":
     unittest.main()

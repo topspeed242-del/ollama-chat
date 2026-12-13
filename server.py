@@ -1039,6 +1039,7 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
     # files is still such a chat after a handoff, whatever the new chat holds.
     before = handoff_part(STORE.handoff_of(data.get("chat")) or data.get("handoff"))  # the saved one wins
     history = before["outline"] + earlier["outline"] + data["messages"]
+    pinned = pins_note(clean_pins(data.get("pins")))  # spec 042 FR-3: the owner's pinned facts, every request
     settings = agent_tools.load_settings()
     cloud = is_cloud(model)
     if not cloud:  # the chat's own folders (a cloud model is told about none)
@@ -1087,7 +1088,7 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
             notes = "" if cloud else agent_tools.notes_note(earlier["notes"] or before["notes"])
             recall = any(t["function"]["name"] == "recall" for t in tools)
             handoff = handoff_note(before, recall)
-            payload["messages"] = [{"role": "system", "content": prompt + handoff
+            payload["messages"] = [{"role": "system", "content": prompt + pinned + handoff
                                     + summary_note(earlier["text"]) + notes + memory}] + messages
             if parts is not None:
                 grown = agent_tools.prompt_part_sizes(settings, history, cloud)
@@ -1097,6 +1098,8 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
                               "notes": len(notes) // 4, "memory": len(memory) // 4, "tools": tools_chars // 4})
                 if handoff:
                     parts["handoff"] = len(handoff) // 4  # spec 041 (FR-10): a line of its own in the panel
+                if pinned:
+                    parts["pins"] = len(pinned) // 4  # spec 042 FR-3: "Pinned facts" in the panel
             if data["tools"] in ("finish", "final"):
                 # Measured (3 Dec 2026): with only the system line, mimo-v2.6 still called a tool on the last round
                 # and never answered; this closing line, as the user's words, made it answer 4 times out of 4.
@@ -1104,7 +1107,8 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
                 payload["messages"].append({"role": "user", "content": FINISH_NUDGE})
     if payload["messages"] is messages:
         # No tools in this chat: it still gets the honesty rules (spec 011: "not sure" beats a wrong answer).
-        prompt = agent_tools.plain_prompt(cloud, history) + handoff_note(before) + summary_note(earlier["text"])
+        prompt = (agent_tools.plain_prompt(cloud, history) + pinned + handoff_note(before)
+                  + summary_note(earlier["text"]))
         if not cloud:
             prompt += agent_tools.notes_note(earlier["notes"] or before["notes"])
         payload["messages"] = [{"role": "system", "content": prompt}] + messages
@@ -1219,6 +1223,36 @@ def handoff_note(part: dict, recall: bool = False) -> str:
             if recall else "")
     return (f"\n\nThis chat continues an earlier chat{named}. You do not see its messages; the app wrote this "
             "handoff of it:\n" + part["text"] + plan + more)
+
+
+PIN_CHARS = 500     # spec 042 FR-3: one pinned fact
+PIN_MOST = 30       # pins in one chat
+PINS_CHARS = 4000   # all the pins of one chat
+
+
+def clean_pins(raw) -> list[str]:
+    """Spec 042 FR-3: the facts the owner pinned in a chat: spaces folded on each line, each cut at PIN_CHARS,
+    the same text once, at most PIN_MOST, stopping before PINS_CHARS in all."""
+    out, used = [], 0
+    for p in raw if isinstance(raw, list) else []:
+        if not isinstance(p, str):
+            continue
+        text = "\n".join(x for x in (" ".join(line.split()) for line in p.splitlines()) if x)[:PIN_CHARS].strip()
+        if not text or text in out:
+            continue
+        if len(out) >= PIN_MOST or used + len(text) > PINS_CHARS:
+            break
+        out.append(text)
+        used += len(text)
+    return out
+
+
+def pins_note(pins: list[str]) -> str:
+    """What the model is told of the pinned facts, word for word (FR-3), right after the instructions."""
+    if not pins:
+        return ""
+    return ("\n\nFacts the user pinned in this chat; keep to them exactly:\n"
+            + "\n".join("- " + p.replace("\n", "\n  ") for p in pins))
 
 
 def summary_note(text: str) -> str:
@@ -1640,6 +1674,8 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
     chat = {"id": new_id, "title": CONTINUED + (title[len(CONTINUED):] if title.startswith(CONTINUED) else title)[:180],
             "model": source.get("model", ""), "created": now, "updated": now, "messages": [], "kind": "continued",
             "parent": source["id"], "handoff": handoff}
+    if source.get("pins"):
+        chat["pins"] = list(source["pins"])  # spec 042 FR-3
     return {"chat": chat, "carry_on": carries_on(source)}
 
 
@@ -1807,6 +1843,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
         n = data.get(key)
         if isinstance(n, int) and not isinstance(n, bool) and 0 < n <= top:
             out[key] = n
+    pins = clean_pins(data.get("pins"))
+    if pins:
+        out["pins"] = pins  # spec 042 FR-3
     ready = clean_ready(data.get("ready"), messages)
     if ready:
         out["ready"] = ready  # spec 042 FR-2: written by the server only (Store.put keeps the stored one)
@@ -1861,6 +1900,8 @@ def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
     if source.get("handoff"):
         # spec 041: a fork or side chat of a continued chat goes on from the same handoff, and keeps its standing
         out["handoff"] = json.loads(json.dumps(source["handoff"]))
+    if source.get("pins"):
+        out["pins"] = list(source["pins"])  # spec 042 FR-3
     if source.get("summary"):
         out["summary"] = dict(source["summary"])
         if source.get("chapters"):

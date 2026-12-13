@@ -842,3 +842,13 @@ input, textarea { caret-color: var(--accent); }
 }
 /* the key hint sits on the field's own tone: darker words for 4.5:1 */
 .find-key { color: color-mix(in srgb, var(--muted) 70%, var(--text)); }
+
+/* spec 042 FR-3: Keep this, next to selected text; the pins in the This chat panel */
+.keep-btn { position: fixed; z-index: 40; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--accent);
+  font-size: var(--fs-sm); font-weight: 600; box-shadow: 0 2px 8px color-mix(in srgb, var(--text) 12%, transparent); }
+.keep-btn:hover { background: var(--press); }
+.keep-btn[hidden] { display: none; }
+.cp-pin { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; font-size: var(--fs-sm); }
+.cp-pin + .cp-pin { border-top: 1px solid var(--line); }
+.cp-pin span { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

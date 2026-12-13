@@ -71,8 +71,9 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
-  "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow"];
-const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
+  "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
+  "pinText", "unpin", "pinsSection"];
+const CONSTS = ["PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -1131,6 +1132,54 @@ test("041: a chat too full to answer offers Continue in a new chat on its error 
   // any other error keeps its row as it was
   const other = p.retryRow(p.friendlyError({ code: "too_long", alone: true }), true, false).children.filter((c) => c.tag === "button");
   assert.deepEqual(other.map((b) => [b.textContent, b.className]), [["Try again", "ghost strong"]]);
+});
+
+// ---- spec 042: handoff and memory extras
+const sec = (title) => { const s = new FakeNode("section"); s.append(new FakeNode("h3", null, title)); return s; };
+const texts = (node) => [node.textContent].concat(...node.children.map(texts)).filter(Boolean);
+
+test("042: Keep this pins the selected text once", () => {
+  const p = makePage();
+  const chat = { id: "c1", model: "m", messages: [user("the port is listen_port = 7443")] };
+  p.state.chat = chat;
+  assert.equal(p.pinText(chat, "  listen_port   = 7443 "), true);
+  assert.equal(p.pinText(chat, "listen_port = 7443"), false);
+  assert.deepEqual(chat.pins, ["listen_port = 7443"]);
+  assert.equal(p.saves.length, 1);
+  assert.equal(p.pinText(chat, "x".repeat(501)), false);
+  assert.match(p.toasts.at(-1), /500 characters/);
+  chat.pins = Array.from({ length: 30 }, (_, i) => "fact " + i);
+  assert.equal(p.pinText(chat, "one more"), false);
+  assert.match(p.toasts.at(-1), /30/);
+  chat.pins = ["y".repeat(3900)];
+  assert.equal(p.pinText(chat, "z".repeat(200)), false);
+  assert.match(p.toasts.at(-1), /4,000/);
+});
+
+test("042: a reply and a wake-up carry the pins", async () => {
+  const warmed = [];
+  const p = makePage({ hooks: { api: async (path, opts) => { if (path === "/api/warm") warmed.push(opts.body); return { started: true }; } } });
+  const chat = { id: "c1", model: "m", messages: [user("hi"), bot("hello")], pins: ["listen_port = 7443"] };
+  assert.deepEqual(p.replyBody(chat, true).pins, ["listen_port = 7443"]);
+  assert.equal(p.replyBody({ id: "c2", model: "m", messages: [user("hi")] }, true).pins, undefined);
+  p.state.engine = "up";
+  p.state.chat = chat;
+  p.els.input.value = "next";
+  await p.wakeModel();
+  assert.deepEqual(warmed[0].pins, ["listen_port = 7443"]);
+});
+
+test("042: the panel lists the pins with remove", async () => {
+  const p = makePage();
+  const chat = { id: "c1", model: "m", messages: [user("hi")], pins: ["listen_port = 7443", "Keep 14 days"] };
+  assert.equal(p.pinsSection(sec, { id: "c2", messages: [] }), null);
+  const s = p.pinsSection(sec, chat);
+  assert.ok(texts(s).includes("Pinned"));
+  assert.ok(texts(s).includes("listen_port = 7443"));
+  const remove = (function find(n) { return n.textContent === "Remove" ? n : n.children.map(find).find(Boolean); })(s);
+  await remove.click();
+  assert.deepEqual(chat.pins, ["Keep 14 days"]);
+  assert.equal(p.saves.length, 1);
 });
 
 (async () => {

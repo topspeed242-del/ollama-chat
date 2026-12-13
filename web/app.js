@@ -3020,6 +3020,92 @@
     line.append(open);
     return line;
   }
+  // ---- spec 042 FR-3: facts the owner pinned. Every request of the chat carries them word for word; a chat made
+  // from this one (continued, merged, forked, side chat) gets them too. Limits as the server's clean_pins.
+  const PIN_CHARS = 500, PIN_MOST = 30, PINS_CHARS = 4000;
+  const pinClean = (text) => String(text || "").split(/\r?\n/).map((l) => l.split(/\s+/).filter(Boolean).join(" "))
+    .filter(Boolean).join("\n").trim();
+  function pinText(chat, text) {
+    const pin = pinClean(text), pins = (chat && chat.pins) || [];
+    if (!chat || !pin) return false;
+    if (pins.includes(pin)) { toast("That is pinned already."); return false; }
+    if (pin.length > PIN_CHARS) { toast("A pin holds up to 500 characters. Select less."); return false; }
+    if (pins.length >= PIN_MOST) { toast("This chat has 30 pins, the most it keeps. Remove one in the This chat panel first."); return false; }
+    if (pins.reduce((n, p) => n + p.length, 0) + pin.length > PINS_CHARS) {
+      toast("The pins of this chat would pass 4,000 characters. Remove one in the This chat panel first.");
+      return false;
+    }
+    chat.pins = pins.concat([pin]);
+    saveChat(chat);
+    renderPanel();
+    toast("Pinned. Every answer in this chat keeps to it.");
+    return true;
+  }
+  function unpin(chat, i) {
+    if (!chat || !Array.isArray(chat.pins)) return;
+    chat.pins = chat.pins.filter((_, j) => j !== i);
+    if (!chat.pins.length) delete chat.pins;
+    saveChat(chat);
+    renderPanel();
+  }
+  // The This chat panel's "Pinned" section: each pin with Remove. None when the chat has no pins.
+  function pinsSection(sec, chat) {
+    const pins = (chat && chat.pins) || [];
+    if (!pins.length) return null;
+    const s = sec("Pinned");
+    pins.forEach((pin, i) => {
+      const row = el("div", "cp-pin");
+      const t = el("span", null, pin);
+      t.dir = "auto";
+      const remove = el("button", "cp-link", "Remove");
+      remove.type = "button";
+      remove.setAttribute("aria-label", "Remove this pin");
+      remove.addEventListener("click", () => unpin(chat, i));
+      row.append(t, remove);
+      s.append(row);
+    });
+    return s;
+  }
+  // "Keep this": a small button next to text selected in one message (theirs, a reply or a step's result).
+  const keepBtn = document.createElement("button");
+  let keepText = "";
+  function hideKeep() { keepBtn.hidden = true; keepText = ""; }
+  function showKeep() {
+    const sel = window.getSelection();
+    const text = sel && !sel.isCollapsed ? sel.toString() : "";
+    const at = (node) => node && (node.nodeType === 1 ? node : node.parentElement);
+    const box = text.trim() && at(sel.anchorNode) && at(sel.anchorNode).closest("article.msg");
+    if (!box || !state.chat || at(sel.focusNode).closest("article.msg") !== box || box.closest("textarea, input")) {
+      hideKeep();
+      return;
+    }
+    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    keepText = text;
+    keepBtn.hidden = false;
+    const w = keepBtn.offsetWidth || 110, h = keepBtn.offsetHeight || 32;
+    keepBtn.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left)) + "px";
+    keepBtn.style.top = (rect.bottom + h + 12 < window.innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - h - 6)) + "px";
+  }
+  function wireKeep() {
+    keepBtn.type = "button";
+    keepBtn.className = "keep-btn";
+    keepBtn.hidden = true;
+    keepBtn.append(icon("pin", 14), el("span", null, "Keep this"));
+    keepBtn.title = "Pin it: every answer in this chat keeps to it word for word";
+    keepBtn.addEventListener("pointerdown", (e) => e.preventDefault());  // the selection stays
+    keepBtn.addEventListener("click", () => {
+      const text = keepText;
+      hideKeep();
+      if (pinText(state.chat, text)) { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); }
+    });
+    document.body.append(keepBtn);
+    const later = () => setTimeout(showKeep, 0);  // after the browser has finished the selection
+    els.messages.addEventListener("mouseup", later);
+    els.messages.addEventListener("touchend", later);
+    els.messages.addEventListener("keyup", (e) => { if (e.shiftKey) later(); });
+    document.addEventListener("selectionchange", () => { const sel = window.getSelection(); if (!sel || sel.isCollapsed) hideKeep(); });
+    els.thread.addEventListener("scroll", hideKeep, { passive: true });
+  }
   const parentOf = (chat) => chat && chat.parent && state.chats.find((c) => c.id === chat.parent);
   function forkBanner(chat) {
     const parent = parentOf(chat);
@@ -3392,6 +3478,8 @@
       s.append(planList(plan, state.busy && state.chat === chat));
       parts.push(s);
     }
+    const pinned = pinsSection(sec, chat);  // spec 042 FR-3
+    if (pinned) parts.push(pinned);
     // what the assistant is doing, or did for the newest answer
     if (!has) {
       const s = sec("Working now");
@@ -4942,6 +5030,7 @@
     if (upto) body.summary = earlierPart(chat, upto);
     const handoff = handoffPart(chat);
     if (handoff) body.handoff = handoff;
+    if (chat.pins && chat.pins.length) body.pins = chat.pins;  // spec 042 FR-3
     return body;
   }
 
@@ -5340,6 +5429,7 @@
       if (upto) body.summary = earlierPart(chat, upto);
       const handoff = handoffPart(chat);
       if (handoff) body.handoff = handoff;  // spec 041
+      if (chat.pins && chat.pins.length) body.pins = chat.pins;  // spec 042: the wake-up reads what the reply will
     }
     const info = modelInfo(model);
     if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
@@ -6232,6 +6322,7 @@
 
   state.think = prefs.get("think", "1") === "1";
   wire022();
+  wireKeep();  // spec 042
   renderThread();
   renderChatList();
   updateSend();
