@@ -176,6 +176,7 @@ def load_settings() -> dict:
         "project_allow": {k: v for k, v in project_allow.items() if v},
         "keep_private": data.get("keep_private") is not False,  # files and web never in the same chat
         "cloud_on": data.get("cloud_on") is not False,          # the cloud model may be picked at all
+        "night_tidy": data.get("night_tidy") is not False,      # spec 042 FR-6: tidy up long chats at night
         "default_model": data["default_model"] if isinstance(data.get("default_model"), str) else "",
         # which installed model plays which part: {"everyday": name, "coder": name, "thinker": name}
         "model_roles": {k: v for k, v in data["model_roles"].items() if isinstance(k, str) and isinstance(v, str)}
@@ -280,6 +281,7 @@ def public_settings(remote: bool = False) -> dict:
     import skills as skill_book
     settings["skill_list"] = skill_book.for_page(settings)  # every skill on this PC, with on or off
     settings["pool"] = _pool().public()  # spec 032: which free services have a key (never the key), where it is on
+    settings["note_model"] = settings["model_roles"].get("notes", "")  # spec 042 FR-4 ("" = the chat's own model)
     return settings
 
 
@@ -315,9 +317,15 @@ def update_settings(change) -> dict:
                 and isinstance(mode.get("on"), bool):
             kept = [c for c in settings["chat_allow"] if c != mode["chat"]]
             settings["chat_allow"] = (kept + [mode["chat"]] if mode["on"] else kept)[-MAX_CHAT_ALLOW:]
-        for key in ("keep_private", "cloud_on"):
+        for key in ("keep_private", "cloud_on", "night_tidy"):
             if isinstance(change.get(key), bool):
                 settings[key] = change[key]
+        pick = change.get("note_model")  # spec 042 FR-4: checked by the server (a model on this PC), "" = none
+        if isinstance(pick, str):
+            if pick:
+                settings["model_roles"]["notes"] = pick[:200]
+            else:
+                settings["model_roles"].pop("notes", None)
         if isinstance(change.get("default_model"), str):
             settings["default_model"] = change["default_model"][:200]
         if isinstance(change.get("skills"), list):

@@ -91,6 +91,8 @@ def configure(port: int, data_dir: str) -> None:
     DATA_DIR = os.path.abspath(data_dir)
     CHATS_DIR = os.path.join(DATA_DIR, "chats")
     TRASH_DIR = os.path.join(CHATS_DIR, "deleted")
+    if "STORE" in globals():
+        STORE.index = None  # spec 042: the list (and the fields only the server writes) of another folder
     agent_tools.configure(DATA_DIR)
     # spec 026; lambdas because this runs before those functions are defined
     chat_memory.configure(lambda chat_id: STORE.get(chat_id), lambda: _replying > 0)  # spec 039
@@ -1118,7 +1120,7 @@ def handoff_part(h) -> dict:
         return out
     out["outline"] = clean_outline(h.get("outline"), chars=200)
     if isinstance(h.get("text"), str) and h["text"].strip():
-        out["text"] = h["text"].strip()[:HANDOFF_CHARS]
+        out["text"] = h["text"].strip()[:HANDOFF_MOST]  # spec 042: lines Added by the owner, or two merged notes
         out["title"] = " ".join(str(h.get("title") or "").split())[:200]
         out["notes"] = agent_tools.clean_notes(h.get("notes"))
         out["plan"] = _clean_plan(h.get("plan"))
@@ -1242,15 +1244,17 @@ def _talk_lines(messages) -> list[str] | None:
 
 
 def _summarise(lines: list[str], model: str, before: str, prompt: str, gone=None, what: str = "summary",
-               tokens: int = 0, chars: int = SUMMARY_CHARS) -> dict:
+               tokens: int = 0, chars: int = SUMMARY_CHARS, quiet: bool = False) -> dict:
     """The notes a model on this PC writes about `lines`, in pieces that fit its room, each piece added to the
     notes so far (spec 021). A piece that turns out larger than the room is refused by Ollama (see WHOLE) and
-    is then read in two halves. `gone()`: the page went away (Cancel), checked before each piece.
-    {"summary", "model"} or {"error"}."""
+    is then read in two halves. `gone()`: the page went away (Cancel), checked before each piece. `quiet`
+    (spec 042, a ready note by day): no other model is unloaded and no wake-up is stopped for it.
+    {"summary", "model", "asked"} or {"error"}."""
     if not model or is_cloud(model) or model not in installed_chat_models():
         model = agent_tools.load_settings()["model_roles"].get("everyday", "")  # the cloud gets nothing here
-    stop_warm(unless=model)
-    free_other_models(model)
+    if not quiet:
+        stop_warm(unless=model)
+        free_other_models(model)
     room = room_for(model)
     summary = before
     # One piece may fill half the room, counted at 2.5 characters a token so that Arabic fits too. The other
@@ -1288,7 +1292,7 @@ def _summarise(lines: list[str], model: str, before: str, prompt: str, gone=None
         summary = new[:chars]
     if asked > 1:
         log.info("wrote the %s of a chat in %d pieces with %s", what, asked, model)
-    return {"summary": summary, "model": model}
+    return {"summary": summary, "model": model, "asked": asked}
 
 
 def compact(data) -> dict:
@@ -1302,7 +1306,9 @@ def compact(data) -> dict:
         return {"error": "nothing to summarise"}
     model = data.get("model") if isinstance(data.get("model"), str) else ""
     before = data.get("summary") if isinstance(data.get("summary"), str) else ""
-    return _summarise(lines, model, before.strip()[:SUMMARY_CHARS], SUMMARY_PROMPT)
+    out = _summarise(lines, model, before.strip()[:SUMMARY_CHARS], SUMMARY_PROMPT)
+    out.pop("asked", None)
+    return out
 
 
 # ---------------------------------------------------------------- continue in a new chat (spec 041)
@@ -1333,6 +1339,119 @@ HANDOFF_PROMPT = (
     "numbers and code exactly. If a \"Summary so far\" comes first, keep everything in it that still matters and "
     "work the new part into it. Write only what is in the text below; never add, guess or improve anything. "
     "Reply with the note only.")
+HANDOFF_MOST = 8400       # spec 042: a stored note, with lines Added by the owner or two merged notes
+ADD_MOST = 6000           # FR-1: Add grows a note up to this
+ADDED = "Added by you:"
+READY_AFTER = 20          # FR-2: a ready note this many messages old is written again
+
+
+def note_model(chat_model: str) -> str:
+    """Spec 042 FR-4: the model that writes notes, briefs, merged notes and night summaries: the one set in
+    Settings when it is on this PC, else the chat's own model when it is, else the everyday model. Never a cloud
+    model."""
+    roles = agent_tools.load_settings()["model_roles"]
+    local = installed_chat_models()
+    for name in (roles.get("notes") or "", chat_model or ""):
+        if name and not is_cloud(name) and name in local:
+            return name
+    return roles.get("everyday", "")
+
+
+def ready_mark(messages: list, upto: int) -> str:
+    """What a ready note checks that the messages it covers are still there: the last one's role and text."""
+    if not 0 < upto <= len(messages) or not isinstance(messages[upto - 1], dict):
+        return ""
+    m = messages[upto - 1]
+    return hashlib.sha1((str(m.get("role")) + "\n" + str(m.get("content") or "")).encode("utf-8")).hexdigest()[:16]
+
+
+def clean_ready(r, messages: list) -> dict | None:
+    """A chat's ready note (FR-2) as saved; None when it is not one or the messages it covers changed."""
+    if (not isinstance(r, dict) or not isinstance(r.get("text"), str) or not r["text"].strip()
+            or not _whole(r.get("upto")) or not isinstance(r.get("mark"), str)
+            or not r["mark"] or r["mark"] != ready_mark(messages, r["upto"])):
+        return None
+    return {"text": r["text"].strip()[:HANDOFF_CHARS], "upto": r["upto"], "at": _number(r.get("at"), 0),
+            "model": str(r.get("model") or "")[:200], "mark": r["mark"]}
+
+
+_note_guard = threading.Lock()
+_note_locks: dict[str, threading.Lock] = {}
+
+
+def _note_lock(chat_id: str) -> threading.Lock:
+    with _note_guard:
+        return _note_locks.setdefault(chat_id, threading.Lock())
+
+
+def write_note(source: dict, gone=None, quiet: bool = False) -> dict:
+    """Spec 042: the handoff note of `source`, written by the note model on this PC. A ready note that covers
+    every message is used as it is (no request); an older one is the "Summary so far", and only the messages
+    after it are read, with their facts. Without one, as spec 041: the old handoff and the summary, then the
+    messages after the summary, with the facts of the summarised part (FR-12). A second call for the same chat
+    waits for the first and uses its note. What is written is kept as the chat's ready note.
+    {"text", "upto", "at", "model", "asked"} or {"error"}."""
+    messages = source.get("messages") or []
+    if not messages:
+        return {"error": "This chat has nothing to hand over yet."}
+    with _note_lock(source.get("id") or ""):
+        ready = clean_ready(STORE.ready_of(source.get("id")), messages) or clean_ready(source.get("ready"), messages)
+        if ready and ready["upto"] == len(messages):
+            return dict(ready, asked=0)
+        if ready:
+            before, start, facts_from = ready["text"], ready["upto"], ready["upto"]
+        else:
+            h = source.get("handoff") if isinstance(source.get("handoff"), dict) else {}
+            s = source.get("summary") if isinstance(source.get("summary"), dict) else {}
+            start = s["upto"] if s.get("text") and isinstance(s.get("upto"), int) else 0
+            before = "\n\n".join(x.strip() for x in (str(h.get("text") or ""), s.get("text", "") if start else "")
+                                 if x.strip())
+            facts_from = 0
+        lines = _talk_lines(messages[start:]) or ["(Nothing came after the summary.)"]
+        facts = chat_memory.handoff_facts(source, TALK_PART, HANDOFF_FACTS, start=facts_from)
+        if facts:  # FR-12: no extra request, so a very long chat takes about as long as a short one
+            lines = [FACTS_HEAD] + facts + [FACTS_END] + lines
+        note = _summarise(lines, note_model(source.get("model") or ""), before, HANDOFF_PROMPT, gone, "handoff",
+                          HANDOFF_TOKENS, 2 * HANDOFF_CHARS, quiet=quiet)
+        if "error" in note:
+            return note
+        if gone is not None and gone():
+            return {"error": "Cancelled."}  # Cancel while the model wrote (review of spec 041)
+        text = note["summary"]
+        if len(text) > HANDOFF_CHARS:  # a note that ran long ends at the end of a line
+            cut = text[:HANDOFF_CHARS]
+            end = cut.rfind("\n")
+            text = cut[:end].rstrip() if end > HANDOFF_CHARS // 2 else cut
+        out = {"text": text, "upto": len(messages), "at": int(time.time() * 1000), "model": note["model"],
+               "mark": ready_mark(messages, len(messages))}
+        if source.get("id"):
+            STORE.set_owned(source["id"], ready=out)
+        return dict(out, asked=note["asked"])
+
+
+def add_to_note(chat_id: str, lines) -> dict | None:
+    """Spec 042 FR-1: lines the note left out go under "Added by you:" at the end of the note, while it stays
+    within ADD_MOST (HANDOFF_MOST for two merged notes). Only lines that are listed as left out; they leave the
+    list. The new handoff, or None for a chat without one."""
+    h = STORE.handoff_of(chat_id)
+    if not h:
+        return None
+    h = json.loads(json.dumps(h))
+    asked = set(x for x in (lines if isinstance(lines, list) else []) if isinstance(x, str))
+    most = HANDOFF_MOST if h.get("with") else ADD_MOST
+    text, added = h["text"], []
+    for line in [x for x in h.get("left_out") or [] if x in asked]:
+        piece = ("" if ("\n" + ADDED + "\n") in ("\n" + text + "\n") else "\n\n" + ADDED) + "\n- " + line
+        if len(text) + len(piece) > most:
+            break
+        text += piece
+        added.append(line)
+    h["text"] = text
+    h["left_out"] = [x for x in h.get("left_out") or [] if x not in added]
+    if not h["left_out"]:
+        h.pop("left_out")
+    STORE.set_handoff(chat_id, h)
+    return h
 
 
 def _outline_entry(m: dict) -> dict | None:
@@ -1413,24 +1532,12 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
     if not messages:
         return {"error": "This chat has nothing to hand over yet."}
     h = source.get("handoff") if isinstance(source.get("handoff"), dict) else {}
-    s = source.get("summary") if isinstance(source.get("summary"), dict) else {}
-    upto = s["upto"] if s.get("text") and isinstance(s.get("upto"), int) else 0
-    before = "\n\n".join(x.strip() for x in (str(h.get("text") or ""), s.get("text", "") if upto else "") if x.strip())
-    lines = _talk_lines(messages[upto:]) or ["(Nothing came after the summary.)"]
-    facts = chat_memory.handoff_facts(source, TALK_PART, HANDOFF_FACTS)
-    if facts:  # FR-12: no extra request, so a very long chat takes about as long as a short one
-        lines = [FACTS_HEAD] + facts + [FACTS_END] + lines
-    note = _summarise(lines, source.get("model") or "", before, HANDOFF_PROMPT, gone, "handoff",
-                      HANDOFF_TOKENS, 2 * HANDOFF_CHARS)
+    note = write_note(source, gone)  # spec 042: a ready note, topped up, or a new one
     if "error" in note:
         return note
     if gone is not None and gone():
-        return {"error": "Cancelled."}  # Cancel while the model wrote (review of spec 041)
-    text = note["summary"]
-    if len(text) > HANDOFF_CHARS:  # a note that ran long ends at the end of a line
-        cut = text[:HANDOFF_CHARS]
-        end = cut.rfind("\n")
-        text = cut[:end].rstrip() if end > HANDOFF_CHARS // 2 else cut
+        return {"error": "Cancelled."}
+    text = note["text"]
     title = source.get("title") or "New chat"
     notes = next((m["notes"] for m in reversed(messages) if m.get("role") == "tool"
                   and m.get("tool_name") == "keep_notes" and isinstance(m.get("notes"), list)), h.get("notes") or [])
@@ -1446,6 +1553,9 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
     plan = _open_plan(messages)
     if plan:
         handoff["plan"] = [dict(step) for step in plan]
+    left = chat_memory.left_out(text, chat_memory.fact_lines(source))
+    if left:
+        handoff["left_out"] = left  # spec 042 FR-1: what the note did not keep, for the owner to Add
     now = int(time.time() * 1000)
     chat = {"id": new_id, "title": CONTINUED + (title[len(CONTINUED):] if title.startswith(CONTINUED) else title)[:180],
             "model": source.get("model", ""), "created": now, "updated": now, "messages": [], "kind": "continued",
@@ -1477,8 +1587,15 @@ def clean_handoff(h) -> dict | None:
     if (not isinstance(h, dict) or not isinstance(h.get("text"), str) or not h["text"].strip()
             or not isinstance(h.get("from"), str) or not CHAT_ID.match(h["from"])):
         return None
-    out = {"text": h["text"].strip()[:HANDOFF_CHARS], "from": h["from"], "title": str(h.get("title") or "")[:200],
+    out = {"text": h["text"].strip()[:HANDOFF_MOST], "from": h["from"], "title": str(h.get("title") or "")[:200],
            "at": _number(h.get("at"), 0), "outline": clean_outline(h.get("outline"))}
+    left = [" ".join(x.split())[:chat_memory.FACT_LINE] for x in (h.get("left_out") if isinstance(h.get("left_out"), list)
+                                                                  else []) if isinstance(x, str) and x.strip()]
+    if left:
+        out["left_out"] = left[:chat_memory.LEFT_OUT_MOST]  # spec 042 FR-1
+    w = h.get("with")
+    if isinstance(w, dict) and isinstance(w.get("id"), str) and CHAT_ID.match(w["id"]):
+        out["with"] = {"id": w["id"], "title": str(w.get("title") or "")[:200]}  # spec 042 FR-7: a merged chat
     line = [x for x in (h.get("line") if isinstance(h.get("line"), list) else [])
             if isinstance(x, str) and CHAT_ID.match(x)][:chat_memory.LINE_MOST]
     if line:
@@ -1610,6 +1727,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
         n = data.get(key)
         if isinstance(n, int) and not isinstance(n, bool) and 0 < n <= top:
             out[key] = n
+    ready = clean_ready(data.get("ready"), messages)
+    if ready:
+        out["ready"] = ready  # spec 042 FR-2: written by the server only (Store.put keeps the stored one)
     return out
 
 
@@ -1676,6 +1796,9 @@ class Store:
         self.lock = threading.Lock()
         self.index: dict[str, dict] | None = None
         self.handoffs: dict[str, dict] = {}  # spec 041: each continued chat's handoff, as saved
+        self.owned: dict[str, dict] = {}  # spec 042: the fields only the server writes (OWNED), as saved
+
+    OWNED = ("ready", "night")
 
     def _keep(self, index: dict, chat: dict) -> None:
         index[chat["id"]] = self._meta(chat)
@@ -1683,6 +1806,11 @@ class Store:
             self.handoffs[chat["id"]] = chat["handoff"]
         else:
             self.handoffs.pop(chat["id"], None)
+        owned = {k: chat[k] for k in self.OWNED if chat.get(k)}
+        if owned:
+            self.owned[chat["id"]] = owned
+        else:
+            self.owned.pop(chat["id"], None)
 
     @staticmethod
     def _path(chat_id: str, trash: bool = False) -> str:
@@ -1701,6 +1829,7 @@ class Store:
         if self.index is None:
             index = {}
             self.handoffs = {}
+            self.owned = {}
             for name in os.listdir(CHATS_DIR):
                 m = CHAT_FILE.match(name)
                 if not m:
@@ -1732,9 +1861,12 @@ class Store:
         chat = clean_chat(chat_id, data)
         if chat is None:
             return False
+        for key in self.OWNED:
+            chat.pop(key, None)  # spec 042: never from the page
         with self.lock:
             index = self._load()
             if chat_id in index:
+                chat.update(self.owned.get(chat_id) or {})
                 # spec 041: a handoff is fixed when the chat is made (continued, or forked from such a chat). The
                 # page cannot drop, change or add one, or the chat's private standing with it.
                 stored = self.handoffs.get(chat_id)
@@ -1752,6 +1884,61 @@ class Store:
         if chat.get("summary") or chat.get("handoff") or any(m.get("trimmed") for m in chat["messages"]):
             chat_memory.start_index(chat_id)  # spec 039: what the model no longer sees becomes searchable
         return True
+
+    def _rewrite(self, chat_id: str, change) -> bool:
+        """Read one saved chat, let `change(chat)` change it, write it back (like set_model). False when it is
+        not saved."""
+        with self.lock:
+            try:
+                index = self._load()
+                with open(self._path(chat_id), encoding="utf-8") as f:
+                    chat = clean_chat(chat_id, json.load(f))
+            except (OSError, ValueError):
+                return False
+            if not chat:
+                return False
+            chat.update(self.owned.get(chat_id) or {})
+            if self.handoffs.get(chat_id):
+                chat["handoff"] = self.handoffs[chat_id]
+            change(chat)
+            tmp = self._path(chat_id) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(chat, f, ensure_ascii=False)
+            os.replace(tmp, self._path(chat_id))
+            self._keep(index, chat)
+        return True
+
+    def set_owned(self, chat_id, **fields) -> bool:
+        """Spec 042: write fields only the server writes (`ready`, `night`; `summary` for the night tidy-up). None
+        removes a field."""
+        if not isinstance(chat_id, str) or not CHAT_ID.match(chat_id):
+            return False
+
+        def change(chat):
+            for key, value in fields.items():
+                if value is None:
+                    chat.pop(key, None)
+                else:
+                    chat[key] = value
+        return self._rewrite(chat_id, change)
+
+    def set_handoff(self, chat_id, handoff: dict) -> bool:
+        """Spec 042: the server changes a saved handoff (Add on the handoff card)."""
+        if not isinstance(chat_id, str) or not CHAT_ID.match(chat_id) or not self.handoff_of(chat_id):
+            return False
+        clean = clean_handoff(handoff)
+        return bool(clean) and self._rewrite(chat_id, lambda chat: chat.update(handoff=clean))
+
+    def ready_of(self, chat_id) -> dict | None:
+        """Spec 042: the saved ready note of a chat, or None."""
+        if not isinstance(chat_id, str) or not chat_id:
+            return None
+        with self.lock:
+            try:
+                self._load()
+            except OSError:
+                return None
+            return (self.owned.get(chat_id) or {}).get("ready")
 
     def handoff_of(self, chat_id) -> dict | None:
         """Spec 041: the saved handoff of a continued chat (or of a fork or side chat of one), or None."""
@@ -1806,6 +1993,7 @@ class Store:
                 return False
             index.pop(chat_id, None)
             self.handoffs.pop(chat_id, None)
+            self.owned.pop(chat_id, None)
         chat_memory.forget(chat_id)  # spec 039 (worked out again if the chat is restored and goes on)
         return True
 
@@ -2023,6 +2211,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.pc_only():
                 return True
             change = self.read_json()
+            pick = change.get("note_model") if isinstance(change, dict) else None
+            if isinstance(pick, str) and pick and (is_cloud(pick) or pick not in installed_chat_models()):
+                # spec 042 FR-4: notes are written on this PC, by a model that is here
+                self.send_json(400, {"error": "That model is not on this PC."})
+                return True
             result = agent_tools.update_settings(change)
             touched = isinstance(change, dict) and (
                 "remove_doc_folder" in change or "documents" in (change.get("access") or {}))
@@ -2276,6 +2469,16 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             agent_tools.copy_chat_folders(cid, new_id)
             self.send_json(200, {"chat": STORE.get(new_id), "carry_on": out["carry_on"]})
+            return True
+        if path == "/api/handoff/add":
+            # spec 042 FR-1: Add on the handoff card puts lines the note left out into it
+            body = self.read_dict()
+            cid = str(body.get("chat") or "")
+            h = add_to_note(cid, body.get("lines")) if CHAT_ID.match(cid) else None
+            if h is None:
+                self.send_json(404, {"error": "chat not found"})
+            else:
+                self.send_json(200, {"handoff": h})
             return True
         if path in ("/api/pick-folder", "/api/extract"):
             body = self.read_dict()

@@ -155,9 +155,12 @@ class HandoffTests(Base):
         self.assertEqual((listed["kind"], listed["parent"]), ("continued", "aaaa1111"))
         self.assertEqual(server.STORE.get(new_id)["handoff"]["text"], "NOTE")
         self.assertEqual(t.load_settings()["chat_folders"][new_id], [self.docs])
-        with open(path, "rb") as f:
-            self.assertEqual(f.read(), before)
+        with open(path, "rb") as f:  # spec 042 FR-2: only the ready note was added to the old chat
+            after = json.loads(f.read().decode("utf-8"))
+        self.assertEqual(after.pop("ready")["text"], "NOTE")
+        self.assertEqual(after, json.loads(before.decode("utf-8")))
         self.assertEqual(FakeRequest("/api/continue", {"chat": "ffff0000"}).go()[0], 404)
+        server.STORE.set_owned("aaaa1111", ready=None)  # spec 042: else the ready note is used, with no request
         with mock.patch.object(server, "ollama", model_answers(fail=True)):
             code, out = FakeRequest("/api/continue", {"chat": "aaaa1111"}).go()
         self.assertEqual(code, 400)
