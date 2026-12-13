@@ -403,5 +403,44 @@ class PinTests(NoteBase):
         self.assertIsNotNone(server.chat_payload(self.ask(model=CLOUD)))  # a chat that may go, goes with its pins
 
 
+class BriefTests(NoteBase):
+    def test_the_brief_has_its_headings_and_leaves_out_empty_ones(self):
+        chat = dict(copy.deepcopy(OLD), pins=["listen_port = 7443"])
+        text = server.brief_text(chat, "NOTE")
+        self.assertEqual(text, "## Goal of the chat\nPlan a trip\n\n## Handoff\nNOTE\n\n"
+                               "## Plan\n- [done] Book the hotel\n- [todo] Book the train\n\n"
+                               "## Pinned facts\n- listen_port = 7443\n\n## Notes\n- Hotel is booked for two nights\n\n"
+                               "## Last request\nHere is the file")
+        bare = {"id": "abcd1234", "title": "Hi", "messages": [said("hello there")]}
+        self.assertEqual(server.brief_text(bare, "N"), "## Goal of the chat\nHi\n\n## Handoff\nN\n\n"
+                                                       "## Last request\nhello there")
+
+    def test_the_last_request_is_the_owners_words(self):
+        chat = {"id": "abcd1234", "title": "T", "messages": [said("Book the train for Friday"),
+                {"role": "assistant", "content": "ok"}, said("[carry on]", resume=True, mid=True)]}
+        self.assertTrue(server.brief_text(chat, "N").endswith("## Last request\nBook the train for Friday"))
+
+    def test_the_brief_uses_a_fresh_ready_note(self):
+        chat = self.ready(self.keep(OLD), len(OLD["messages"]))
+        asked = []
+        with mock.patch.object(server, "ollama", model_answers("NEW", asked)):
+            code, out = FakeRequest("/api/brief", {"chat": chat["id"]}).go()
+        self.assertEqual(code, 200)
+        self.assertIn("## Handoff\nREADY NOTE", out["text"])
+        self.assertEqual(out["ready"]["upto"], len(OLD["messages"]))
+        self.assertEqual(asked, [])
+        self.assertEqual(FakeRequest("/api/brief", {"chat": "ffff0000"}).go()[0], 404)
+        with mock.patch.object(server, "ollama", model_answers(fail=True)):
+            server.STORE.set_owned(chat["id"], ready=None)
+            self.assertEqual(FakeRequest("/api/brief", {"chat": chat["id"]}).go()[0], 400)
+
+    def test_the_ready_note_can_be_asked_for(self):
+        chat = self.ready(self.keep(OLD), 4)
+        r = FakeRequest("/api/chats/" + chat["id"] + "/ready")
+        r.command = "GET"
+        r.handle_request(False)
+        self.assertEqual(r.answer[1]["ready"]["upto"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()

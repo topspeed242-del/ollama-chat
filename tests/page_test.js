@@ -72,7 +72,8 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
-  "pinText", "unpin", "pinsSection"];
+  "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine"];
+// (clip is the page's clipboard helper; the stand-in above records what was copied)
 const CONSTS = ["PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
@@ -94,7 +95,9 @@ const PRELUDE = `
   const toast = (text, action) => hooks.toast(text, action);
   const renderThread = (opts) => hooks.renderThread(opts || {});
   const showNotice = (text, action) => hooks.notice(text, action);
-  let handing = null;  // as in web/app.js (spec 041)
+  const copyText = async (text) => hooks.copy(text);
+  const clip = async (text) => { hooks.copy(text); return true; };
+  let handing = null, briefing = null;  // as in web/app.js (specs 041, 042)
   const accessNote = (text, bad) => hooks.note(text, bad);
   const stuckOptions = (chat) => hooks.stuckOptions(chat);
   const isAuto = () => hooks.auto;
@@ -131,6 +134,7 @@ class FakeNode {
   }
   append(...nodes) { this.children.push(...nodes); }
   remove() { this.isConnected = false; }
+  replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(type, run) { (this.handlers[type] = this.handlers[type] || []).push(run); }
   setAttribute() {}
   focus() {}
@@ -151,6 +155,7 @@ function makePage(o = {}) {
     note: (text, bad) => { page.notes.push({ text, bad: !!bad }); },
     renderThread: (opts) => { page.renders.push(opts); return []; },
     stuckOptions: () => [],
+    copy: (text) => { page.copied = text; },
   };
   Object.assign(hooks, o.hooks);
   const api = hooks.api, stream = hooks.streamReply;
@@ -1180,6 +1185,59 @@ test("042: the panel lists the pins with remove", async () => {
   await remove.click();
   assert.deepEqual(chat.pins, ["Keep 14 days"]);
   assert.equal(p.saves.length, 1);
+});
+
+test("042: Left out lists the lines with Add and Add all", async () => {
+  const asked = [];
+  const p = makePage({ hooks: { api: async (path, opts) => {
+    asked.push(opts.body);
+    const left = ["a = 111", "b = 222", "c = 333"].filter((x) => !opts.body.lines.includes(x));
+    return { handoff: Object.assign({}, HANDOFF, { text: "NOTE + " + opts.body.lines.join(", "), left_out: left }) };
+  } } });
+  const chat = continued([]);
+  chat.handoff = Object.assign({}, HANDOFF, { left_out: ["a = 111", "b = 222", "c = 333"] });
+  const changed = [];
+  const box = p.leftOutList(chat, (h) => changed.push(h.text));
+  assert.ok(texts(box).includes("Left out of the note (3)"));
+  const find = (n, t) => n.textContent === t ? n : n.children.map((c) => find(c, t)).find(Boolean);
+  const adds = (function all(n) { return (n.textContent === "Add" ? [n] : []).concat(...n.children.map(all)); })(box);
+  assert.equal(adds.length, 3);
+  await adds[1].click();
+  assert.deepEqual(asked[0], { chat: "c2", lines: ["b = 222"] });
+  assert.deepEqual(changed, ["NOTE + b = 222"]);
+  assert.deepEqual(chat.handoff.left_out, ["a = 111", "c = 333"]);
+  assert.ok(texts(box).includes("Left out of the note (2)"));
+  await find(box, "Add all").click();
+  assert.deepEqual(asked[1].lines, ["a = 111", "c = 333"]);
+  assert.equal(p.leftOutList(continued([]), () => {}), null);
+});
+
+test("042: Copy as brief copies and says so", async () => {
+  const p = makePage({ hooks: { api: async (path, opts) => {
+    assert.equal(path, "/api/brief");
+    return { text: "## Goal of the chat\nT", ready: { text: "N", upto: 2, at: 1, model: "m", mark: "x" } };
+  } } });
+  const chat = { id: "c1", model: "m", title: "T", messages: [user("hi"), bot("hello")] };
+  p.state.chat = chat;
+  await p.copyBrief();
+  assert.equal(p.copied, "## Goal of the chat\nT");
+  assert.equal(p.toasts.at(-1), "Copied the brief");
+  assert.equal(chat.ready.upto, 2);
+  assert.ok(p.notices.length >= 1, "a notice with Cancel while the note is written");
+  const q = makePage();
+  q.state.chat = { id: "c3", model: "m", messages: [] };
+  await q.copyBrief();
+  assert.equal(q.toasts.at(-1), "Nothing to hand over yet.");
+});
+
+test("042: Handoff ready shows only for a note that covers the newest message", () => {
+  const p = makePage();
+  const chat = { id: "c1", model: "m", messages: [user("hi"), bot("hello")] };
+  assert.equal(p.readyLine(chat), null);
+  chat.ready = { text: "N", upto: 1 };
+  assert.equal(p.readyLine(chat), null);
+  chat.ready.upto = 2;
+  assert.match(texts(p.readyLine(chat)).join(" "), /^Handoff ready/);
 });
 
 (async () => {

@@ -64,7 +64,7 @@ HOST = "127.0.0.1"
 OLLAMA = "http://127.0.0.1:11434"
 NUM_CTX = 16384  # measured on this PC: still fully on the GPU, same speed as Ollama's 4096 default
 MAX_BODY = 64 * 1024 * 1024
-CHAT_PATH = re.compile(r"^/api/chats/([a-z0-9]{8,32})(/restore|/model)?$")
+CHAT_PATH = re.compile(r"^/api/chats/([a-z0-9]{8,32})(/restore|/model|/ready)?$")
 CHAT_FILE = re.compile(r"^([a-z0-9]{8,32})\.json$")
 CHAT_ID = re.compile(r"^[a-z0-9]{8,32}$")
 COMMAND_PATH = re.compile(r"^/api/command/([0-9a-f]{32})(/stop)?$")
@@ -1568,6 +1568,23 @@ def add_to_note(chat_id: str, lines) -> dict | None:
     return h
 
 
+def brief_text(chat: dict, note: str) -> str:
+    """Spec 042 FR-5: a chat as one Markdown text to carry on elsewhere: Goal of the chat (its title), Handoff,
+    Plan, Pinned facts, Notes and Last request (the owner's words). Empty sections are left out."""
+    messages = chat.get("messages") or []
+    h = chat.get("handoff") if isinstance(chat.get("handoff"), dict) else {}
+    plan = _open_plan(messages) or h.get("plan") or []
+    notes = next((m["notes"] for m in reversed(messages) if m.get("role") == "tool"
+                  and m.get("tool_name") == "keep_notes" and isinstance(m.get("notes"), list)), h.get("notes") or [])
+    last = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"
+                 and m.get("resume") is not True and (m.get("content") or "").strip()), "")
+    parts = [("Goal of the chat", chat.get("title") or ""), ("Handoff", note),
+             ("Plan", "\n".join(f"- [{x.get('status')}] {x.get('step')}" for x in plan)),
+             ("Pinned facts", "\n".join("- " + p for p in chat.get("pins") or [])),
+             ("Notes", "\n".join("- " + str(n) for n in notes)), ("Last request", last.strip())]
+    return "\n\n".join(f"## {head}\n{text.strip()}" for head, text in parts if text and text.strip())
+
+
 def _outline_entry(m: dict) -> dict | None:
     """What one saved message passes on to a chat continued from it: only what decides privacy (spec 032) and
     which page links may be opened. None when it decides nothing."""
@@ -2334,6 +2351,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, answer)
                 return True
         m = CHAT_PATH.match(path)
+        if m and m.group(2) == "/ready":  # spec 042 FR-2: the page asks whether a ready note was written meanwhile
+            self.send_json(200, {"ready": STORE.ready_of(m.group(1))})
+            return True
         if m and not m.group(2):
             chat = STORE.get(m.group(1))
             if chat:
@@ -2612,6 +2632,22 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             agent_tools.copy_chat_folders(cid, new_id)
             self.send_json(200, {"chat": STORE.get(new_id), "carry_on": out["carry_on"]})
+            return True
+        if path == "/api/brief":
+            # spec 042 FR-5: Copy as brief. The note comes from write_note (the ready note when it is fresh).
+            body = self.read_dict()
+            cid = str(body.get("chat") or "")
+            source = STORE.get(cid) if CHAT_ID.match(cid) else None
+            if source is None:
+                self.send_json(404, {"error": "chat not found"})
+                return True
+            gone = (lambda: page_gone(self.connection)) if hasattr(self, "connection") else None
+            with replying():
+                note = write_note(source, gone)
+            if "error" in note:
+                self.send_json(400, {"error": note["error"]})
+                return True
+            self.send_json(200, {"text": brief_text(source, note["text"]), "ready": STORE.ready_of(cid)})
             return True
         if path == "/api/handoff/add":
             # spec 042 FR-1: Add on the handoff card puts lines the note left out into it

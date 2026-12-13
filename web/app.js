@@ -2981,6 +2981,95 @@
     saveChat(chat);
     startReply(chat);
   }
+  // ---- spec 042 FR-1: what the handoff note left out (lines that name something it does not have). Add puts a
+  // line into the note, on the server; `changed(handoff)` lets the card show the new note.
+  function leftOutList(chat, changed) {
+    const h = chat && chat.handoff;
+    if (!h || !Array.isArray(h.left_out) || !h.left_out.length) return null;
+    const box = el("details", "left-out");
+    const add = async (lines) => {
+      let res;
+      try {
+        res = await api("/api/handoff/add", { method: "POST", body: { chat: chat.id, lines } });
+      } catch (e) {
+        toast("That could not be added: " + e.message);
+        return;
+      }
+      chat.handoff = res.handoff;
+      changed(res.handoff);
+      draw();
+    };
+    const draw = () => {
+      const left = (chat.handoff && chat.handoff.left_out) || [];
+      const list = el("ul", "left-out-list");
+      for (const line of left) {
+        const li = el("li");
+        const t = el("code", null, line);
+        t.dir = "auto";
+        const b = el("button", "cp-link", "Add");
+        b.type = "button";
+        b.title = "Put this line into the note";
+        b.addEventListener("click", () => add([line]));
+        li.append(t, b);
+        list.append(li);
+      }
+      const all = el("button", "ghost strong", "Add all");
+      all.type = "button";
+      all.addEventListener("click", () => add(left.slice()));
+      box.replaceChildren(el("summary", null, "Left out of the note (" + left.length + ")"),
+        ...(left.length ? [list, all] : [el("p", "cp-empty", "Every line is in the note now.")]));
+    };
+    draw();
+    return box;
+  }
+  // ---- spec 042 FR-5: Copy as brief. The note is the ready note when it is fresh; else it is written first.
+  let briefing = null;
+  async function clip(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+  }
+  async function copyBrief() {
+    const chat = state.chat;
+    if (!chat || !chat.messages.length) { toast("Nothing to hand over yet."); return; }
+    if (state.busy) { toast("Wait until the answer is finished, or press Stop first."); return; }
+    if (briefing || handing) { toast("A handoff is already being written."); return; }
+    const ctrl = new AbortController();
+    const fresh = !!(chat.ready && chat.ready.upto === chat.messages.length);
+    briefing = ctrl;
+    if (!fresh) showNotice("Writing the handoff for the brief. It takes a minute or so.", { label: "Cancel", run: () => ctrl.abort() });
+    let made;
+    try {
+      await saveChat(chat);  // the server writes the note from the saved chat
+      made = await api("/api/brief", { method: "POST", body: { chat: chat.id }, signal: ctrl.signal });
+    } catch (e) {
+      if (!fresh && state.chat === chat) hideNotice();
+      if (e.name !== "AbortError") toast("The brief could not be made: " + e.message);
+      return;
+    } finally {
+      briefing = null;
+    }
+    if (!fresh && state.chat === chat) hideNotice();
+    if (made.ready) chat.ready = made.ready;
+    renderPanel();
+    // The clipboard may refuse a page that lost the focus while the note was written: then a click copies it.
+    if (await clip(made.text)) toast("Copied the brief");
+    else toast("The brief is ready.", { label: "Copy", run: () => copyText(made.text, el("span")).then(() => toast("Copied the brief")) });
+  }
+  // ---- spec 042 FR-2: "Handoff ready" when the ready note covers the newest message. The server writes ready notes
+  // in the background, so the panel asks for the chat's one now and then.
+  function readyLine(chat) {
+    if (!chat || !chat.ready || chat.ready.upto !== chat.messages.length) return null;
+    return el("p", "cp-sub", "Handoff ready: Continue in a new chat and Copy as brief need no wait.");
+  }
+  const readyAsked = new Map();
+  function refreshReady(chat) {
+    if (!chat || !chat.id || !chat.summary || Date.now() - (readyAsked.get(chat.id) || 0) < 15000) return;
+    readyAsked.set(chat.id, Date.now());
+    api("/api/chats/" + chat.id + "/ready").then((r) => {
+      const was = JSON.stringify(chat.ready || null);
+      if (r && r.ready) chat.ready = r.ready; else delete chat.ready;
+      if (JSON.stringify(chat.ready || null) !== was && state.chat === chat) renderPanel();
+    }).catch(() => { /* asked again later */ });
+  }
   // At the top of a continued chat: what was carried over, folded once the chat has messages of its own.
   function handoffCard(chat) {
     const parent = parentOf(chat), h = chat.handoff;
@@ -2989,7 +3078,10 @@
     const sum = el("summary");
     sum.append(icon("branch", 15), el("span", null, "Carried over from \u201c" + (h.title || (parent && parent.title) || "an earlier chat") + "\u201d"));
     const body = el("div", "handoff-body");
-    body.append(el("p", "handoff-text", h.text));
+    const text = el("p", "handoff-text", h.text);
+    body.append(text);
+    const left = leftOutList(chat, (now) => { text.textContent = now.text; });  // spec 042 FR-1
+    if (left) body.append(left);
     if (Array.isArray(h.plan) && h.plan.length) body.append(planList(h.plan, false));
     const acts = el("div", "handoff-acts");
     if (parent) {
@@ -3004,7 +3096,11 @@
     go.type = "button";
     go.title = "The assistant goes on with the task from this handoff";
     go.addEventListener("click", () => carryOn(chat));
-    acts.append(go);
+    const brief = el("button", "ghost", "Copy as brief");  // spec 042 FR-5
+    brief.type = "button";
+    brief.title = "The handoff, plan, pins and notes as one text, to carry on elsewhere";
+    brief.addEventListener("click", copyBrief);
+    acts.append(go, brief);
     body.append(acts);
     card.append(sum, body);
     return card;
@@ -3578,6 +3674,9 @@
           mem.append(el("p", "cp-sub", "A new chat that starts from a handoff of this one has room again."), go);
         }
       }
+      const ready = readyLine(chat);  // spec 042 FR-2
+      if (ready) mem.append(ready);
+      refreshReady(chat);
       const last = chat.messages.slice().reverse().find((m) => m.role === "assistant" && m.content && m.model);
       if (last) mem.append(el("p", "cp-sub", "Newest answer: " + answerMeta(last) + "."));
       if (mem.childNodes.length > 1) parts.push(mem);
@@ -3591,7 +3690,8 @@
         return x;
       };
       acts.append(b("pencil", "Rename", startRename), b("pin", chat.pinned ? "Pinned" : "Pin", () => togglePin(chat.id), !!chat.pinned),
-        b("download", "Save", exportChat), b("branch", "Continue in new chat", continueChat));  // spec 041
+        b("download", "Save", exportChat), b("branch", "Continue in new chat", continueChat),  // spec 041
+        b("copy", "Copy as brief", copyBrief));  // spec 042
       parts.push(acts);
     }
     ui.panelBody.replaceChildren(...parts);
@@ -3677,6 +3777,7 @@
       { label: ui.panel.hidden ? "Show the This chat panel" : "Hide the This chat panel", icon: "panelR", keys: ["Ctrl", "Shift", "L"], run: togglePanel },
       has && { label: "Start a side chat", icon: "side", hint: "A question on the side; this chat stays as it is", run: sideChat },
       has && { label: "Continue in a new chat", icon: "branch", hint: "A fresh chat that starts from a handoff of this one", run: continueChat },
+      has && { label: "Copy as brief", icon: "copy", hint: "The handoff, plan, pins and notes as Markdown", run: copyBrief },  // spec 042
       { label: "Show background tasks", icon: "spark", hint: "What the app and this PC are running", run: showBackground },
       !isNarrow() && { label: docRoot.dataset.side === "hidden" ? "Show the chat list" : "Hide the chat list", icon: "panel",
         keys: ["Ctrl", "Shift", "S"], run: toggleSide },

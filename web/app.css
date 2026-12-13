@@ -852,3 +852,9 @@ input, textarea { caret-color: var(--accent); }
 .cp-pin { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; font-size: var(--fs-sm); }
 .cp-pin + .cp-pin { border-top: 1px solid var(--line); }
 .cp-pin span { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* spec 042 FR-1: what the handoff note left out */
+.left-out { margin: 8px 0; font-size: var(--fs-sm); }
+.left-out summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.left-out-list { margin: 6px 0; padding: 0; list-style: none; }
+.left-out-list li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.left-out-list code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-xs); }
