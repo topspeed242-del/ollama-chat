@@ -382,6 +382,50 @@ class AutoTests(Base):
         found = self.ask(question)
         self.assertIn("ERROR disk quota exceeded on volume backup7", found["text"])
 
+    def test_a_name_of_the_question_is_enough(self):
+        # round 2 (13 Dec 2026): "How big is archive13?" was one rare word (STRONG_MASS asks for two) and 0.46 by
+        # meaning, so the line of the disk listing that answers it was not brought back.
+        chat = long_chat()
+        listing = "Exit code: 0\nOutput:\n" + "\n".join(f"D:\\shares\\dept{i % 20:02d}\\archive{i:02d}  {12 + i} GB"
+                                                     for i in range(40))
+        chat["messages"] += [user("Show the archive sizes"),
+                             bot("", [("run_command", {"command": "Get-ChildItem D:\\shares", "purpose": "List the archives"})]),
+                             step("run_command", listing, "List the archives", trimmed=True), bot("Listed.")]
+        self.save(chat)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        found = self.ask("How big is archive13?")
+        self.assertIn("archive13  25 GB", found["text"])
+        self.assertEqual(found["steps"], [4])
+        # A year is no name, though only the log's passages hold it here.
+        named = [p for p in cm.search(self.id, "what was the best phone of 2026?", hidden_only=True) if p["named"]]
+        self.assertEqual(named, [])
+        self.assertEqual(self.ask("what was the best phone of 2026?")["text"], "")
+        self.assertTrue([p for p in cm.search(self.id, "what is 8443 for?", hidden_only=True) if p["named"]],
+                        "a port that few passages hold is a name")
+
+    def test_a_reply_that_fits_brings_the_results_it_speaks_of(self):
+        # round 2 (13 Dec 2026): "The log shows ... one backup error during the night" fitted "What was that problem
+        # in the log again?"; the log's passage with the error line did not, and nothing came back.
+        chat = long_chat()
+        for m in chat["messages"]:
+            m.pop("trimmed", None)
+        chat["messages"][4]["content"] = "The night shift saw one problem in the log."
+        chat["summary"] = {"text": "## Goal\nCheck the server.", "upto": 5}
+        self.save(chat)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        found = self.ask("Which problem did the night shift see in the log?")
+        self.assertIn("ERROR disk quota exceeded on volume backup7", found["text"])
+        self.assertIn(2, found["steps"])
+        self.assertNotIn("The night shift saw", found["text"], "a short reply itself is not brought back")
+        self.assertLessEqual(found["count"], cm.FOLLOW_PASSAGES)
+
+    def test_a_reply_is_about_the_results_before_it_and_a_message_about_the_steps_after_it(self):
+        near = {p["n"]: p["near"] for p in cm.passages(long_chat()) if p["step"] == 0}
+        self.assertEqual(near[4], [2, 1], "the reply after the settings and the log")
+        self.assertEqual(near[0], [1, 2], "the owner's message: the steps of the reply to it")
+        self.assertEqual(near[5], [3])
+        self.assertEqual(near[8], [3])
+
     def test_a_message_with_nothing_to_look_for_brings_nothing(self):
         self.save()
         for text in ("continue", "yes do it", "thanks, great work", "ok go on", ""):
@@ -565,6 +609,42 @@ class RecallToolTests(Base):
         self.save(index=False)
         self.embedded.side_effect = t.ToolError("Ollama is not running")
         self.assertIn("backup7", self.recall(query="quota")["content"])
+
+    def test_a_step_that_finds_nothing_says_where_the_chat_has_it(self):
+        # round 2 (13 Dec 2026): server.ini was gone; Gemma and Qwen4 read it again, found nothing and asked the
+        # owner, though the chat's memory held what it said.
+        self.save()
+        note = cm.seen_before(self.id, {"path": "C:\\app\\server.ini"})
+        self.assertIn("step 1 (Read server.ini)", note)
+        self.assertIn("recall(step=1)", note)
+        self.assertIn("recall(step=1)", cm.seen_before(self.id, {"name": "server.ini"}), "its name alone")
+        self.assertIn("recall(step=1)", cm.seen_before(self.id, {"files": "server.ini", "text": "port"}))
+        self.assertEqual(cm.seen_before(self.id, {"path": "C:/app/users.csv"}), "", "the model still sees that one")
+        self.assertEqual(cm.seen_before(self.id, {"path": "C:/other/notes.txt"}), "")
+        self.assertEqual(cm.seen_before(self.id, {"path": "ab"}), "")
+        docs = os.path.join(self.root, "docs")
+        os.makedirs(docs)
+        t.save_settings({"access": {"read": True, "web": False, "write": False, "commands": False}, "folders": [docs],
+                         "work_folder": docs})
+        out = t.run_tool("find_files", {"name": "server.ini"}, [], chat=self.id)
+        self.assertIn('No file name contains "server.ini"', out["content"])
+        self.assertIn("recall(step=1)", out["content"])
+        out = t.run_tool("read_file", {"path": os.path.join(docs, "server.ini")}, [], chat=self.id)
+        self.assertIn("recall(step=1)", out["content"])
+        app = os.path.join(self.root, "app")
+        os.makedirs(app)
+        chat = long_chat()  # the settings were read from a folder that is empty now
+        chat["messages"][1]["tool_calls"][0]["arguments"]["path"] = os.path.join(app, "server.ini")
+        self.save(chat)
+        t.save_settings({"access": {"read": True, "web": False, "write": False, "commands": False}, "folders": [app],
+                         "work_folder": app})
+        out = t.run_tool("list_folder", {"path": app}, [], chat=self.id)
+        self.assertIn("(empty)", out["content"])
+        self.assertIn("recall(step=1)", out["content"])
+        out = t.run_tool("find_files", {"name": "server.ini"}, [], cloud=True, chat=self.id)
+        self.assertNotIn("recall", out["content"], "not for a cloud model")
+        out = t.run_tool("find_files", {"name": "server.ini"}, [])
+        self.assertNotIn("recall", out["content"], "not without a chat")
 
     def test_a_cloud_model_gets_neither_tool(self):
         self.save()

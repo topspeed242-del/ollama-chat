@@ -3264,6 +3264,11 @@ def _folder_walk(messages) -> bool:
     return steps[:2] == ["list_folder", "list_folder"]
 
 
+# What a looking step says when it found nothing (read_file, search_text, find_files, list_folder).
+_FOUND_NOTHING = re.compile(r"^(?:That file was not found|That folder or file was not found|That is not a folder|"
+                            r"No file name contains|No line contains)|\b0 items\s+\(empty\)")
+
+
 def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, chat: str = "", model: str = "",
              gone=None) -> dict:
     """Run one tool for the page. Checks the switch again at this moment. `remote`: asked from the phone.
@@ -3350,6 +3355,9 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
         return {"ok": False, "content": "The tool failed unexpectedly.", "label": "This step did not work"}
     if name == "list_folder" and result.get("ok") and settings["access"]["read"] and _folder_walk(messages):
         result["content"] = str(result.get("content") or "") + SEARCH_HINT
+    if not cloud and chat and _FOUND_NOTHING.search(str(result.get("content") or "")):
+        # Spec 039, round 2: the file is gone or the folder empty, but this chat read it before.
+        result["content"] = str(result.get("content") or "") + _memory().seen_before(chat, args)
     if cloud and settings["keep_private"] and isinstance(result.get("content"), str):
         # What the model reads goes to the cloud: say "the work folder", not where it is on this PC.
         for path in {settings["work_folder"], real(settings["work_folder"])}:

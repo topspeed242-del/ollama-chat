@@ -142,14 +142,16 @@ NOT_KEPT = {"recall", "keep_notes", "update_plan"}
 
 
 def passages(chat: dict) -> list[dict]:
-    """Every passage of a saved chat: {"text", "key", "head", "n" (message), "step", "hidden", "find"}.
+    """Every passage of a saved chat: {"text", "key", "head", "n" (message), "step", "hidden", "find", "turn"}.
 
     `hidden`: the model no longer sees it whole (its step was trimmed, or it is in the summarised part).
     `find`: the text that is searched: the passage with what its step was asked in front, so every piece of a
-    long result still says where it came from."""
+    long result still says where it came from.
+    `near`: for a message or reply, the steps it is about (_near)."""
     upto = chat["summary"]["upto"] if isinstance(chat.get("summary"), dict) else 0
-    out = []
-    for s in _steps(chat):
+    out, steps = [], _steps(chat)
+    around = _near(steps)
+    for s in steps:
         n, m, step = s["n"], s["m"], s["step"]
         if m.get("role") == "tool" and m.get("tool_name") in NOT_KEPT:
             continue
@@ -161,8 +163,29 @@ def passages(chat: dict) -> list[dict]:
         for text, head, lead in texts:
             for piece in doc_search.split_text(text):
                 out.append({"text": piece, "find": lead + piece, "key": _key(lead + piece), "head": head, "n": n,
-                            "step": step, "hidden": hidden})
+                            "step": step, "hidden": hidden, "near": around.get(n, [])})
     return out
+
+
+def _near(steps: list[dict]) -> dict[int, list[int]]:
+    """For each message that is not a step's result: the steps right around it. The results just before it (a
+    reply says what they showed) and the steps it asked for (an owner's message: those of the reply to it).
+    Not the whole turn: in a real chat one message of the owner began a turn of 98 steps."""
+    near = {}
+    for i, s in enumerate(steps):
+        role = s["m"].get("role")
+        if role == "tool":
+            continue
+        got, j = [], i - 1
+        while j >= 0 and steps[j]["m"].get("role") == "tool":
+            got.append(steps[j]["step"])
+            j -= 1
+        k = i + 2 if role == "user" else i + 1
+        while k < len(steps) and steps[k]["m"].get("role") == "tool" and (role == "user" or s["m"].get("tool_calls")):
+            got.append(steps[k]["step"])
+            k += 1
+        near[s["n"]] = got
+    return near
 
 
 # ---------------------------------------------------------------- the numbers on disk
@@ -349,6 +372,15 @@ _STOP = doc_search.words(
     "لماذا ماذا كم انا انت نحن هم")
 
 
+# A name of the question: a word of letters and digits ("archive13", "r58m31xq7tz") or a number of 4 digits or more
+# ("77314") that only a few passages hold. "How big is archive13?" names one line of a disk listing; by meaning it
+# scored 0.46 and as one rare word 4.1 (STRONG_MASS asks for two), so it was not brought back (round 2, 13 Dec 2026).
+# A passage that holds such a name fits (`named`). A year is no name: in a short chat it is in few passages, and
+# "what was the best phone of 2026?" brought them back.
+NAME_PASSAGES = 3
+_NAME_WORD = re.compile(r"(?=\w*\d)(?=\w*[^\W\d_])\w{4,}|(?!(?:19|20)\d\d$)\d{4,}")
+
+
 def _ranked(pool: list[dict], sets: list[set[str]], counts: dict[str, int], vectors: dict, query: str,
             q: array.array | None) -> list[dict]:
     # Only the question's words that the passages looked in use count: "what did adb devices show" is asked about
@@ -360,6 +392,7 @@ def _ranked(pool: list[dict], sets: list[set[str]], counts: dict[str, int], vect
     asked = doc_search.words(query) - _STOP
     known = {w: math.log(1 + len(pool) / counts[w]) for w in asked if w in counts}
     weight = sum(known.values()) or 1.0
+    names = {w for w in known if counts[w] <= NAME_PASSAGES and _NAME_WORD.fullmatch(w)}
     out = []
     for p, ws in zip(pool, sets):
         mass = sum(r for w, r in known.items() if w in ws)
@@ -367,7 +400,7 @@ def _ranked(pool: list[dict], sets: list[set[str]], counts: dict[str, int], vect
         v = vectors.get(p["key"]) if q is not None else None
         meaning = sum(map(operator.mul, q, v)) if v is not None and len(v) == len(q) else None
         score = (meaning + WORD_WEIGHT * by_words) if meaning is not None else by_words
-        out.append(dict(p, meaning=meaning, words=by_words, mass=mass, score=score))
+        out.append(dict(p, meaning=meaning, words=by_words, mass=mass, score=score, named=bool(names & ws)))
     out.sort(key=lambda p: (-p["score"], -p["n"]))
     return out
 
@@ -417,6 +450,8 @@ AUTO_HEAD = ("[From the app: found earlier in this chat for this message. You no
 
 _NAME_LIKE = re.compile(r"[\w-]+[./\\_:][\w./\\:-]+|\d{3,}|[a-z]+[A-Z]\w+|[A-Za-z]{2,}\d\w*")
 REPLY_MIN = 150  # a shorter reply or message holds nothing worth recalling, unless it names something
+FOLLOW_PASSAGES = 2     # a fitting message or reply brings this many passages of its turn's results...
+FOLLOW_MEANING = 0.45   # ...each at least this close to the question (passages for unrelated questions: up to 0.43)
 
 
 def askable(text: str) -> bool:
@@ -431,7 +466,10 @@ def fits(p: dict) -> bool:
     answer up to 0.56, so meaning alone has to be high; with the question's rare words in the passage, less is
     asked of it; and rare words alone count when at least two of them, or one very rare one, are there.
     STRONG_MEANING was 0.40 while stop words counted as words; without them more passages hold "most of the
-    question's words", and a passage for a question about the mail scored 0.397 with 0.63 of its words."""
+    question's words", and a passage for a question about the mail scored 0.397 with 0.63 of its words.
+    A passage that holds a name of the question fits (see NAME_PASSAGES)."""
+    if p.get("named"):
+        return True
     strong = p["mass"] >= STRONG_MASS and p["words"] >= 0.6
     if p["meaning"] is None:
         return strong
@@ -531,14 +569,31 @@ def auto(chat_id: str, text: str, already: str = "") -> dict:
     vectors = _load(chat_id)
     numbers = _questions(queries) if any(p["key"] in vectors for p in pool) else [None] * len(queries)
     lists = []
-    for query, q in zip(queries, numbers):
-        kept = []
-        for p in _ranked(pool, sets, counts, vectors, query, q):
-            if p["step"] == 0 and len(p["text"]) < REPLY_MIN and not _NAME_LIKE.search(p["text"]):
-                # "Let me read the manifest first." Kept when it names something: "connected at 127.0.0.1:7555"
+    for i, (query, q) in enumerate(zip(queries, numbers)):
+        own = i == 0 and askable(text)  # the owner's own words, not one of the open items
+        ranked = _ranked(pool, sets, counts, vectors, query, q)
+        kept, followed = [], set()
+        for p in ranked:
+            if not fits(p):
                 continue
-            if fits(p) and p["text"] not in already:
+            # "Let me read the manifest first." is not brought back itself; one that names something is:
+            # "connected at 127.0.0.1:7555"
+            short = p["step"] == 0 and len(p["text"]) < REPLY_MIN and not _NAME_LIKE.search(p["text"])
+            if not short and p["text"] not in already:
                 kept.append(p)
+            if p["step"] == 0 and p["near"] and p["n"] not in followed:
+                # A message or reply that fits points at the steps it is about. "The log shows the shares
+                # syncing, and one backup error during the night" fitted "What was that problem in the log
+                # again?" (0.63), while the log's own passage with the error line scored 0.52 and was not brought
+                # back (round 2, 13 Dec 2026). So the best passages of those steps' results come with it. Not for
+                # an open item: "The handover note is still to be written" fitted "Write the handover note" and
+                # brought service listings instead of the log's error line.
+                followed.add(p["n"])
+                if not own:
+                    continue
+                kept += [e for e in ranked if e["step"] in p["near"] and e["text"] not in already
+                         and (e["meaning"] >= FOLLOW_MEANING if e["meaning"] is not None else e["words"] > 0)
+                         ][:FOLLOW_PASSAGES]
             if len(kept) >= limit * 2:
                 break
         lists.append(kept)
@@ -555,6 +610,49 @@ def auto(chat_id: str, text: str, already: str = "") -> dict:
     # said what the listing meant no longer fitted (measured 13 Dec 2026). recall(step=N) gives the rest.
     body, steps, count = _shown(found, limit, AUTO_CHARS - len(AUTO_HEAD), per_step=AUTO_PER_STEP)
     return {"text": AUTO_HEAD + body, "steps": steps, "count": count}
+
+
+# A model that no longer sees a file it read earlier reads it again. When the file has gone or the folder is empty,
+# models gave up and asked the owner, though the chat's memory held the result (round 2, 13 Dec 2026: Gemma twice,
+# Qwen4 once; the recall tool was not used). So a step that finds nothing says where this chat has it.
+SEEN_STEPS = 3
+_LOOKED_KEYS = ("path", "folder", "files", "file", "name")
+
+
+def seen_before(chat_id: str, args) -> str:
+    """For a step that found nothing: '' or a note naming the hidden steps of this chat that looked at the same
+    file or folder (the newest SEEN_STEPS), and how to get the last one back."""
+    chat = _chat(chat_id)
+    if chat is None or not isinstance(args, dict):
+        return ""
+    wanted = set()
+    for key in _LOOKED_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and len(value.strip()) >= 3:
+            place = value.strip().replace("/", "\\").rstrip("\\").lower()
+            wanted.add(place)
+            name = place.rsplit("\\", 1)[-1]
+            if "." in name.strip("."):  # a file's name, wherever it was
+                wanted.add(name)
+    if not wanted:
+        return ""
+    upto = chat["summary"]["upto"] if isinstance(chat.get("summary"), dict) else 0
+    found = []
+    for s in _steps(chat):
+        m = s["m"]
+        if m.get("role") != "tool" or m.get("tool_name") in NOT_KEPT:
+            continue
+        if not (s["n"] < upto or m.get("trimmed") is True):
+            continue  # the model still sees this one
+        said = (s["asked"] + " " + str(m.get("label") or "")).replace("/", "\\").lower()
+        if any(w in said for w in wanted):
+            found.append((s["step"], " ".join(str(m.get("label") or m.get("tool_name") or "").split())[:60]))
+    if not found:
+        return ""
+    found = found[-SEEN_STEPS:]
+    where = ", ".join(f"step {n} ({label})" for n, label in found)
+    return (f"\n[From the app: this chat looked at it before, in {where}. You no longer see that result; it is "
+            f"saved as it was then: recall(step={found[-1][0]}) gives it back.]")
 
 
 def step_list(earlier: list) -> str:

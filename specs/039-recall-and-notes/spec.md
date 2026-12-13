@@ -159,6 +159,49 @@ between background runs, chat ids and paths, or what a cloud model is given, and
   of recall and keep_notes show in the chat, a trimmed result says the app keeps the rest, and Settings says
   version 39.
 
+## Round 2: harder questions (13 Dec 2026, afternoon)
+
+Sixteen more questions on the same test chat, about facts the summary lost, asked the way people ask:
+other words than the chat's ("Is encryption switched on?" for `tls = on`), Arabic about English facts, a typo
+("whats the hostname of the fileserver agian?"), a vague one ("What was that problem in the log again?"), one
+that needs two places (the firewall rule's port and the settings' port), a single name ("How big is
+archive13?"), one word ("port?"), "ok, what's next?", and two that only look like the chat ("What port does
+SSH use by default?", "Who wrote the novel Dune?").
+
+What the app brought back by itself, before the changes below: the answer for 11 of 21 questions (round 1's
+included). Measured where questions score (bge-m3), on the test chat and on a real chat of 187 messages:
+questions in Arabic about English facts scored 0.45 to 0.54 by meaning, unrelated questions on the same
+subject up to 0.555; so a lower bar for Arabic would bring wrong parts, and it was not lowered. Three changes:
+
+1. **A name of the question is enough** (`NAME_PASSAGES`, `named`). A word of letters and digits
+   ("archive13", "r58m31xq7tz") or a number of four digits or more ("77314", "8443"), held by at most 3
+   passages, makes a passage that holds it fit. "archive13" was one rare word (STRONG_MASS asks for two) and
+   0.46 by meaning. A year is no name: in a short chat it is in few passages.
+2. **A reply that fits brings the results it speaks of** (`near`, `FOLLOW_PASSAGES` 2, `FOLLOW_MEANING`
+   0.45). "The log shows the shares syncing, and one backup error during the night" fitted the vague question
+   (0.63), the log's passage with the error line did not (0.52). A message or reply that fits now brings the
+   best two passages of the steps right around it: the results just before it, and the steps it asked for.
+   Not its whole turn: in the real chat one message began a turn of 98 steps, and the whole turn brought
+   unrelated listings. Not for "continue": "The handover note is still to be written" fitted the open item
+   and brought service listings instead of the error line.
+3. **A step that finds nothing says where the chat has it** (`seen_before`). The live test showed the rest:
+   models read `server.ini` again, found it gone, and asked the owner (Gemma twice, Qwen4 once), though the
+   recall tool was there. Now `read_file`, `search_text`, `find_files` or `list_folder` that find nothing
+   add: "this chat looked at it before, in step 1 (Read server.ini) ... recall(step=1) gives it back", for
+   hidden steps that looked at the same file or folder. Not for a cloud model.
+
+Results:
+
+- By itself the app now brings the answer for 16 of 21 questions; round 1's still all come back, and the
+  unrelated questions still bring nothing. On the real chat, "where is the apk file saved?" now brings the
+  steps that pulled the APK (before: nothing about its path), "why did the jadx decompile fail?" the failed
+  step; "thanks", the weather, a poem and the mail question still bring nothing.
+- Live, with 1 and 2 (16 questions each): Gemma 14, Qwen4 15, bonsai 15; Gemma without this spec 3 of 16.
+  The misses: the file-gone case (Gemma 2, Qwen4 1), and bonsai, which got the error line back but answered
+  about the handover note instead. With 3, the three file-gone questions on all three models: 9 of 9, each
+  model going from the note straight to recall.
+- 462 Python tests (49 for this spec), 32 page tests and 16 memory-bar tests pass.
+
 ## Not changed
 
 - The room itself (64K to 72K) and when the page trims or summarises. This reaches back; it does not let a
