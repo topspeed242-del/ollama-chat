@@ -44,6 +44,13 @@ class FactTests(unittest.TestCase):
                                  "listen_port = 7443", "Put the cache at D:/work/cache please"])
         self.assertFalse(any("9999" in x for x in lines))  # a recall step is the app's own
 
+    def test_a_name_at_the_end_of_a_sentence_is_not_left_out(self):
+        note = "Set level = 6 in backup.ini; the disk is D:\\vault, and logs go to /var/log/app."
+        lines = ["Set: level = 6 in backup.ini. Anything else?", "Set: backup_disk = D:\\vault. Done.",
+                 "Logs: /var/log/app.", "Mail goes to mail.ini."]
+        self.assertEqual(cm.names(lines[0]), ["backup.ini"])
+        self.assertEqual(cm.left_out(note, lines), ["Set: backup_disk = D:\\vault. Done.", "Mail goes to mail.ini."])
+
     def test_fact_lines_stop_at_upto(self):
         lines = cm.fact_lines(copy.deepcopy(FACTS), upto=5)
         self.assertNotIn("timeout=900", lines)

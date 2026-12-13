@@ -712,8 +712,10 @@ def fact_lines(chat: dict, chars: int = FACT_CHARS, upto: int | None = None) -> 
 
 
 def names(line: str) -> list[str]:
-    """What a fact line names (FR-1): paths, hosts, numbers of three digits or more, settings."""
-    return _NAME_LIKE.findall(line)
+    """What a fact line names (FR-1): paths, hosts, numbers of three digits or more, settings. A name that ends a
+    sentence loses the full stop (live check of spec 042: "backup.ini." was never found in a note)."""
+    cut = (n.rstrip(".:") for n in _NAME_LIKE.findall(line))
+    return [n for n in cut if _NAME_LIKE.fullmatch(n)]
 
 
 def left_out(text: str, lines: list[str], most: int = LEFT_OUT_MOST) -> list[str]:
