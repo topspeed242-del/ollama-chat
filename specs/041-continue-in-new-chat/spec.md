@@ -125,6 +125,13 @@ the panel's "Side chats and forks" section.
     notes if any.
   - The memory panel's breakdown (40.2) shows the handoff as its own line.
 - **FR-11 Version.** The app's version is raised (spec 038).
+- **FR-12 Facts of the summarised part** (41.2, added 13 Dec 2026 after the handoff test of Chat Memory Bench:
+  a note written from the summary and the messages after it held 0 of the 24 facts of the bench's small chat).
+  - The writer of the note also gets, from the part the summary stands for, the user's own messages and every
+    line that names something (a path, a host, a number of three digits or more, a setting).
+  - It also gets those lines from the part of a long step result or attached document past what it reads of it.
+  - At most 12,000 characters, the newest kept when there is more. A line said again comes once.
+  - No extra request to the model: a very long chat takes about as long as a short one.
 
 ## Edge cases
 

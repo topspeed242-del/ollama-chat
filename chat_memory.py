@@ -620,6 +620,60 @@ FOLLOW_PASSAGES = 2     # a fitting message or reply brings this many passages o
 FOLLOW_MEANING = 0.45   # ...each at least this close to the question (passages for unrelated questions: up to 0.43)
 
 
+FACT_LINE = 300     # spec 041 FR-12: a line of the handoff's facts is cut here...
+FACT_MESSAGE = 600  # ...and the owner's own message here
+
+
+def handoff_facts(chat: dict, seen: int, chars: int) -> list[str]:
+    """Spec 041 FR-12: what the writer of a handoff note does not read itself, as blocks under their heads, oldest
+    first. From the summarised part: the owner's messages, and the lines that name something (a path, a host, a
+    number of three digits or more, a setting). From the rest: those lines in a step's result or an attached
+    document after its first `seen` characters. A line said again comes once, where it was said last. When there
+    is more than `chars`, the newest are kept.
+
+    The handoff test of Chat Memory Bench (13 Dec 2026): a note written from the summary and the messages after it
+    held 0 of the 24 facts of its chat; reading the whole chat again would take minutes in a long one."""
+    summary = chat.get("summary")
+    upto = summary["upto"] if isinstance(summary, dict) and isinstance(summary.get("upto"), int) else 0
+    blocks, used, kept = [], 0, set()
+    for s in reversed(_steps(chat)):
+        n, m, step = s["n"], s["m"], s["step"]
+        role = m.get("role")
+        if (role not in ("user", "assistant", "tool") or (role == "tool" and m.get("tool_name") in NOT_KEPT)
+                or (role == "user" and m.get("resume") is True)):
+            continue
+        hidden = n < upto
+        content = str(m.get("content") or "")
+        lines = []
+        if hidden and role == "user":
+            lines.append(" ".join(content.split())[:FACT_MESSAGE])
+            texts = []
+        else:
+            texts = [content if hidden else content[seen:] if role == "tool" else ""]
+        texts += [str(f.get("text") or "")[0 if hidden else seen:] for f in m.get("files") or [] if isinstance(f, dict)]
+        for text in texts:
+            lines += [" ".join(ln.split())[:FACT_LINE] for ln in text.splitlines() if _NAME_LIKE.search(ln)]
+        new = []
+        for line in lines:
+            if line and line.lower() not in kept:
+                kept.add(line.lower())
+                new.append(line)
+        if not new:
+            continue
+        if role == "tool":
+            head = _head(m, step) + (f", asked: {s['asked'][:HEAD_ASKED]}" if s["asked"] else "")
+        else:
+            head = "User" if role == "user" else "Assistant"
+        block = head + ":\n" + "\n".join(new)
+        if used + len(block) > chars:
+            if not blocks:
+                blocks.append(block[:chars])
+            break
+        blocks.append(block)
+        used += len(block) + 2
+    return blocks[::-1]
+
+
 def _one_chapter(found: list[dict]) -> list[dict]:
     """Of the earlier summaries, one piece: of the oldest one that is in `found` (best first). Each summary is made
     from the one before, so later ones repeat it: six copies of one decision took all five places, and the step

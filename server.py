@@ -54,7 +54,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "41.1"
+APP_VERSION = "41.2"
 APP_DATE = "13 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -1217,6 +1217,9 @@ def _pieces(lines: list[str], limit: int) -> list[str]:
     return out + [now] if now else out
 
 
+TALK_PART = 1500  # what a summary or a handoff reads of one step's result or attached document
+
+
 def _talk_lines(messages) -> list[str] | None:
     """A conversation as the lines a summary is made from; None if a message is not valid. Attached documents
     of a saved message come with it; the hidden note to carry on (spec 025) does not."""
@@ -1228,12 +1231,12 @@ def _talk_lines(messages) -> list[str] | None:
         if wire is None:
             return None
         if wire["role"] == "tool":
-            lines.append(f"[Step {m.get('tool_name') or 'tool'}]: " + wire["content"][:1500])
+            lines.append(f"[Step {m.get('tool_name') or 'tool'}]: " + wire["content"][:TALK_PART])
         elif wire["content"]:
             text = wire["content"]
             for f in m.get("files") if isinstance(m.get("files"), list) else []:
                 if isinstance(f, dict):
-                    text += f"\n[Attached {f.get('name')}]: " + str(f.get("text") or "")[:1500]
+                    text += f"\n[Attached {f.get('name')}]: " + str(f.get("text") or "")[:TALK_PART]
             lines.append(("User: " if wire["role"] == "user" else "Assistant: ") + text)
     return lines
 
@@ -1308,6 +1311,12 @@ CONTINUED = "Continued: "
 HANDOFF_CHARS = 4000      # the note: about 1,000 tokens (FR-10); about 500 words are asked for
 HANDOFF_TOKENS = 2000     # a note that runs on is stopped here
 HANDOFF_OUTLINE = 3000    # entries of the old chats' outline a continued chat keeps
+HANDOFF_FACTS = 12000     # FR-12: the facts of what the note's writer does not read itself (about 3,000 tokens)
+FACTS_HEAD = ("[From the app: lines of this chat that you would not read otherwise, from the part the summary "
+              "stands for and from long results past what is shown of them. The user's own messages, and the lines "
+              "that name something, oldest first. Keep in the note those that the goal, the open work and the "
+              "user's instructions need, copied exactly.]")
+FACTS_END = "[End of the lines found by the app. The messages after the summary:]"
 HANDOFF_PROMPT = (
     "You hand a conversation between a user and an assistant over to a new chat. The assistant in the new chat "
     "sees none of the old messages, only your note, and must go on exactly where this one stopped. Use these "
@@ -1408,6 +1417,9 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
     upto = s["upto"] if s.get("text") and isinstance(s.get("upto"), int) else 0
     before = "\n\n".join(x.strip() for x in (str(h.get("text") or ""), s.get("text", "") if upto else "") if x.strip())
     lines = _talk_lines(messages[upto:]) or ["(Nothing came after the summary.)"]
+    facts = chat_memory.handoff_facts(source, TALK_PART, HANDOFF_FACTS)
+    if facts:  # FR-12: no extra request, so a very long chat takes about as long as a short one
+        lines = [FACTS_HEAD] + facts + [FACTS_END] + lines
     note = _summarise(lines, source.get("model") or "", before, HANDOFF_PROMPT, gone, "handoff",
                       HANDOFF_TOKENS, 2 * HANDOFF_CHARS)
     if "error" in note:

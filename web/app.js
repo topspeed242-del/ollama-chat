@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "41.1";
+  const PAGE_VERSION = "41.2";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);

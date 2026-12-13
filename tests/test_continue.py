@@ -102,7 +102,9 @@ class HandoffTests(Base):
         self.assertEqual(asked[0]["messages"][0]["content"], server.HANDOFF_PROMPT)
         text = asked[0]["messages"][1]["content"]
         self.assertTrue(text.startswith("Summary so far:\nS-EARLY"), text[:80])
-        self.assertNotIn("example.org/guide please", text)  # before the summary's end: in the summary already
+        # Before the summary's end: only the owner's own words come again, among the facts (FR-12)
+        self.assertIn(server.FACTS_HEAD + "\n\nUser:\nLook at https://example.org/guide please", text)
+        self.assertEqual(text.count("example.org/guide please"), 1)
         self.assertIn("The hotel is booked; the train is next.", text)
         self.assertIn("budget line 4200", text)  # the model reads the results; the outline keeps none of them
         asked = []
@@ -418,6 +420,69 @@ class ReviewTests(Base):
         self.assertLessEqual(len(h["text"]), 4000)  # FR-10: about 1,000 tokens
         self.assertTrue(h["text"].endswith("matters"), "cut at the end of a line")
         self.assertIn("at most about 500 words", server.HANDOFF_PROMPT)
+
+
+
+FACT_CHAT = {"id": "dddd4444", "title": "Vault", "model": "qwen", "messages": [
+    said("Keep 14 days of backups, not 30."),
+    {"role": "assistant", "content": "", "tool_calls": [{"name": "read_file", "arguments": {"path": "C:/work/vault.conf"}}]},
+    {"role": "tool", "tool_name": "read_file", "ok": True, "label": "Read vault.conf",
+     "content": "intro line\nlisten_port = 7443\nhost = vault.harbor-lane.example\nplain words here"},
+    {"role": "assistant", "content": "The vault listens on 7443.\nThat is all for now."},
+    {"role": "tool", "tool_name": "keep_notes", "ok": True, "content": "notes 9999", "notes": ["n"]},
+    said("Write the handover note"),
+    {"role": "tool", "tool_name": "read_file", "ok": True, "label": "Read settings",
+     "content": "a" * 1600 + "\nadmin_email = ops@harbor-lane.example\nmore plain words"}],
+    "summary": {"text": "Goal: set up the vault.", "upto": 5}}
+
+
+class FactsTests(Base):
+    """FR-12: the facts of the part the note's writer does not read itself (handoff test, 13 Dec 2026)."""
+
+    def facts(self, chat=FACT_CHAT, chars=12000):
+        return "\n\n".join(cm.handoff_facts(copy.deepcopy(chat), server.TALK_PART, chars))
+
+    def test_the_summarised_part_gives_the_user_messages_and_the_named_lines(self):
+        text = self.facts()
+        for kept in ("Keep 14 days of backups, not 30.", "listen_port = 7443", "host = vault.harbor-lane.example",
+                     "The vault listens on 7443.", "C:/work/vault.conf"):
+            self.assertIn(kept, text)
+        for left in ("intro line", "plain words here", "That is all for now.", "notes 9999"):
+            self.assertNotIn(left, text)
+        self.assertLess(text.index("Keep 14 days"), text.index("listen_port"))  # oldest first
+
+    def test_a_long_result_gives_its_named_lines_past_what_the_writer_reads(self):
+        text = self.facts()
+        self.assertIn("admin_email = ops@harbor-lane.example", text)
+        self.assertNotIn("Write the handover note", text)  # after the summary: the writer reads it whole
+        self.assertNotIn("more plain words", text)
+        self.assertNotIn("aaaa", text)
+
+    def test_the_newest_come_first_when_there_is_too_much(self):
+        text = self.facts(chars=120)
+        self.assertIn("admin_email", text)
+        self.assertNotIn("Keep 14 days", text)
+
+    def test_a_line_said_again_comes_once_where_it_was_said_last(self):
+        chat = copy.deepcopy(FACT_CHAT)
+        chat["messages"][3]["content"] = "listen_port = 7443"
+        text = self.facts(chat)
+        self.assertEqual(text.count("listen_port = 7443"), 1)
+        self.assertLess(text.index("vault.harbor-lane.example"), text.index("listen_port = 7443"))
+
+    def test_a_short_chat_has_none(self):
+        self.assertEqual(self.facts(dict(FACT_CHAT, messages=FACT_CHAT["messages"][:4], summary=None)), "")
+
+    def test_the_note_writer_gets_them(self):
+        asked = []
+        with mock.patch.object(server, "ollama", model_answers("NOTE", asked)), \
+                mock.patch.object(server, "capabilities", lambda *a: []):
+            server.continue_chat(copy.deepcopy(FACT_CHAT), "eeee5555")
+        text = asked[0]["messages"][1]["content"]
+        self.assertTrue(text.startswith("Summary so far:\nGoal: set up the vault."), text[:80])
+        self.assertIn(server.FACTS_HEAD, text)
+        self.assertLess(text.index("listen_port = 7443"), text.index("Write the handover note"))
+        self.assertEqual(len(asked), 1)  # no extra request to the model
 
 
 if __name__ == "__main__":
