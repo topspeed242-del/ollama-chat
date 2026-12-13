@@ -71,7 +71,7 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
-  "summaryDivider"];
+  "summaryDivider", "replyBody", "handoffPart", "newestPlan"];
 const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
@@ -106,7 +106,7 @@ const PRELUDE = `
   const modelInfo = (name) => state.models.find((m) => m.name === name);
   const isCloud = (name) => { const m = modelInfo(name); return !!(m && m.cloud); };
   const currentModel = () => (state.chat && modelInfo(state.chat.model) ? state.chat.model : state.models[0].name);
-  const nearEnd = () => true, newestPlan = () => null, stepsThisTask = () => 0, effortOf = () => "", modelLabel = (n) => n;
+  const nearEnd = () => true, stepsThisTask = () => 0, effortOf = () => "", modelLabel = (n) => n;
   const leaveOlderModel = () => null, unreachableText = () => "The app cannot be reached.", newId = () => "new-chat";
   const makeTitle = (text) => text.slice(0, 60);
   const botView = () => ({ node: {}, render() {} });
@@ -917,6 +917,51 @@ test("14: a cloud model gets no recalled text; the stored message keeps it", () 
   assert.ok(p.wireAll([m], false)[0].content.startsWith("found: port 8443"));
   assert.equal(p.wireAll([m], true)[0].content, "Which port?");
   assert.deepEqual(m.recalled, { text: "found: port 8443", count: 1 });
+});
+
+// ---- spec 041: continue in a new chat
+const HANDOFF = { text: "Goal: a trip. Next step: book the train.", title: "Plan a trip", from: "aaaa1111", at: 1,
+  outline: [{ role: "tool", tool_name: "read_file", ok: true, allowed: false, content: "" },
+    { role: "tool", tool_name: "web_search", ok: true, allowed: true, content: "   https://a.example/one" }],
+  notes: ["Hotel is booked"], plan: [{ step: "Book the hotel", status: "done" }, { step: "Book the train", status: "todo" }] };
+const continued = (messages) => ({ id: "c2", title: "Continued: Plan a trip", model: "m", kind: "continued",
+  parent: "aaaa1111", handoff: HANDOFF, messages: messages || [] });
+
+test("041: a continued chat's reply carries the handoff", () => {
+  const p = makePage();
+  const body = p.replyBody(continued([user("go on")]), true);
+  assert.equal(body.handoff.text, HANDOFF.text);
+  assert.deepEqual(body.handoff.outline, HANDOFF.outline);
+  assert.deepEqual(body.handoff.plan, HANDOFF.plan);
+  assert.deepEqual(body.handoff.notes, HANDOFF.notes);
+  assert.deepEqual(contents({ messages: body.messages }), ["go on"]);
+  assert.equal(p.replyBody({ id: "c1", model: "m", messages: [user("hi")] }, true).handoff, undefined);
+});
+
+test("041: the summary of a continued chat does not carry the handoff", async () => {
+  const server = summaries();
+  const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api } });
+  const chat = Object.assign(fullishChat(), { kind: "continued", parent: "aaaa1111", handoff: HANDOFF });
+  p.state.chat = chat;
+  p.compactChat(chat);
+  await until(() => server.calls.length === 1, "the summary request");
+  const body = server.calls[0].body;
+  assert.equal(body.handoff, undefined);
+  assert.ok(!JSON.stringify(body.messages).includes(HANDOFF.text));
+  server.calls[0].answer({ summary: "S" });
+});
+
+test("041: links and plan reach back", () => {
+  const p = makePage();
+  const chat = continued([user("go on", { mid: true, resume: true })]);
+  const ctx = p.linkContext(chat, false);
+  assert.deepEqual(ctx.slice(0, 2), HANDOFF.outline);
+  assert.equal(ctx.length, 3);
+  const all = p.linkContext(chat, true);
+  assert.ok(all.some((m) => m.role === "tool" && m.content === HANDOFF.text), "a free cloud question may not copy the handoff");
+  assert.deepEqual(p.newestPlan(chat), HANDOFF.plan);
+  assert.equal(p.newestPlan(continued([user("something new")])), null);
+  assert.equal(p.newestPlan({ messages: [] }), null);
 });
 
 (async () => {

@@ -3199,7 +3199,8 @@
       if (m.role === "user" && !m.mid) return null;
       if (m.role === "tool" && Array.isArray(m.plan) && m.plan.length) return m.plan;
     }
-    return null;
+    // spec 041: a continued chat goes on with the plan of the chat before it, until the owner asks something new
+    return chat.handoff && Array.isArray(chat.handoff.plan) && chat.handoff.plan.length ? chat.handoff.plan : null;
   }
   // the steps taken since the owner's last message
   function stepsThisTask(chat) {
@@ -4332,7 +4333,12 @@
   // apart), what the owner wrote and what web searches returned (only those page links may be opened).
   // `all` (spec 032, a free cloud question): also every step's result and the attached files' text, so the
   // server can refuse a question that copies from them. It is sent to this PC's app only.
-  const linkContext = (chat, all) => chat.messages
+  // Spec 041: a continued chat starts with the outline of the chats before it (what they read, the links their
+  // searches found), and with `all` its handoff counts as read here: a free cloud question may not copy from it.
+  const linkContext = (chat, all) => (chat.handoff && Array.isArray(chat.handoff.outline) ? chat.handoff.outline : [])
+    .concat(all && chat.handoff && chat.handoff.text
+      ? [{ role: "tool", tool_name: "handoff", ok: true, allowed: false, content: chat.handoff.text }] : [])
+    .concat(chat.messages
     .filter((m) => m.role === "user" || m.role === "tool")
     .map((m) => (m.role === "tool"
       ? { role: "tool", tool_name: m.tool_name, ok: m.ok !== false, allowed: m.allowed === true,
@@ -4343,7 +4349,7 @@
         // task before them: the server counts the free cloud questions of one message across them (code review,
         // 12 Dec 2026).
         ...(m.mid === true ? { mid: true } : {}), ...(m.resume === true ? { resume: true } : {}),
-        ...(all && m.files && m.files.length ? { read: m.files.map((f) => f.text || "") } : {}) }));
+        ...(all && m.files && m.files.length ? { read: m.files.map((f) => f.text || "") } : {}) })));
 
   async function runTool(chat, call, row, signal) {
     row.working();
@@ -4807,6 +4813,28 @@
     return messages.map((m) => wire(cloud && m.recalled ? Object.assign({}, m, { recalled: undefined }) : m));
   }
 
+  // What a reply request carries. Spec 012: in a long chat the model gets the summary of the older part and the
+  // messages after it; the server still sees an outline of every earlier step for the privacy rules. Spec 041: a
+  // continued chat also sends its handoff.
+  function replyBody(chat, tools) {
+    const upto = summaryStart(chat);
+    const body = { model: chat.model, messages: wireAll(chat.messages.slice(upto), isCloud(chat.model)), tools, chat: chat.id };
+    if (upto) body.summary = earlierPart(chat, upto);
+    const handoff = handoffPart(chat);
+    if (handoff) body.handoff = handoff;
+    return body;
+  }
+
+  // Spec 041: the handoff of the chat a chat was continued from, as the server reads it with each reply.
+  function handoffPart(chat) {
+    const h = chat && chat.handoff;
+    if (!h || typeof h.text !== "string") return null;
+    const out = { text: h.text, title: h.title || "", outline: Array.isArray(h.outline) ? h.outline : [] };
+    if (Array.isArray(h.notes) && h.notes.length) out.notes = h.notes;
+    if (Array.isArray(h.plan) && h.plan.length) out.plan = h.plan;
+    return out;
+  }
+
   // One request to the model, written into `msg` as it arrives. tools: false | true | "finish" | "final".
   async function streamReply(chat, msg, view, signal, tools) {
     const out = { failed: null, aborted: false, used: 0, reply: 0, fixed: 0, cut: false };
@@ -4815,11 +4843,7 @@
     const queue = () => { if (!queued) { queued = true; requestAnimationFrame(paint); } };
     const tick = setInterval(() => { if (!msg.content) queue(); }, 1000);  // keeps the seconds counting
     try {
-      // Spec 012: in a long chat the model gets the summary of the older part and the messages after it; the
-      // server still sees an outline of every earlier step for the privacy rules.
-      const upto = summaryStart(chat);
-      const body = { model: chat.model, messages: wireAll(chat.messages.slice(upto), isCloud(chat.model)), tools, chat: chat.id };
-      if (upto) body.summary = earlierPart(chat, upto);
+      const body = replyBody(chat, tools);
       const info = modelInfo(chat.model);
       if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
       const res = await fetch("/api/chat", {
@@ -5193,6 +5217,8 @@
       const upto = summaryStart(chat);
       body.messages = chat.messages.slice(upto).map(wire);
       if (upto) body.summary = earlierPart(chat, upto);
+      const handoff = handoffPart(chat);
+      if (handoff) body.handoff = handoff;  // spec 041
     }
     const info = modelInfo(model);
     if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
