@@ -624,12 +624,13 @@ FACT_LINE = 300     # spec 041 FR-12: a line of the handoff's facts is cut here.
 FACT_MESSAGE = 600  # ...and the owner's own message here
 
 
-def handoff_facts(chat: dict, seen: int, chars: int) -> list[str]:
+def handoff_facts(chat: dict, seen: int, chars: int, start: int = 0) -> list[str]:
     """Spec 041 FR-12: what the writer of a handoff note does not read itself, as blocks under their heads, oldest
     first. From the summarised part: the owner's messages, and the lines that name something (a path, a host, a
     number of three digits or more, a setting). From the rest: those lines in a step's result or an attached
     document after its first `seen` characters. A line said again comes once, where it was said last. When there
-    is more than `chars`, the newest are kept.
+    is more than `chars`, the newest are kept. Messages before `start` are left out (spec 042: a note that is
+    topped up has read them already).
 
     The handoff test of Chat Memory Bench (13 Dec 2026): a note written from the summary and the messages after it
     held 0 of the 24 facts of its chat; reading the whole chat again would take minutes in a long one."""
@@ -639,6 +640,8 @@ def handoff_facts(chat: dict, seen: int, chars: int) -> list[str]:
     for s in reversed(_steps(chat)):
         n, m, step = s["n"], s["m"], s["step"]
         role = m.get("role")
+        if n < start:
+            break
         if (role not in ("user", "assistant", "tool") or (role == "tool" and m.get("tool_name") in NOT_KEPT)
                 or (role == "user" and m.get("resume") is True)):
             continue
@@ -672,6 +675,62 @@ def handoff_facts(chat: dict, seen: int, chars: int) -> list[str]:
         blocks.append(block)
         used += len(block) + 2
     return blocks[::-1]
+
+
+FACT_CHARS = 12000   # spec 042 FR-1: the fact lines a note is checked against (as FR-12's budget)
+LEFT_OUT_MOST = 40   # ...and at most this many of them are listed as left out
+
+
+def fact_lines(chat: dict, chars: int = FACT_CHARS, upto: int | None = None) -> list[str]:
+    """Spec 042 FR-1: the lines of the chat that name something (a path, a host, a number of three digits or more,
+    a setting), from every message, attached file and step result, the whole text of each, newest first. A line
+    said again counts once, at its newest place. Only the messages before `upto` when it is given (a summary
+    covers those). At most `chars` characters in all."""
+    out, used, kept = [], 0, set()
+    for s in reversed(_steps(chat)):
+        n, m = s["n"], s["m"]
+        role = m.get("role")
+        if upto is not None and n >= upto:
+            continue
+        if (role not in ("user", "assistant", "tool") or (role == "tool" and m.get("tool_name") in NOT_KEPT)
+                or (role == "user" and m.get("resume") is True)):
+            continue
+        texts = [str(m.get("content") or "")]
+        texts += [str(f.get("text") or "") for f in m.get("files") or [] if isinstance(f, dict)]
+        lines = []
+        for text in texts:
+            lines += [" ".join(ln.split())[:FACT_LINE] for ln in text.splitlines() if _NAME_LIKE.search(ln)]
+        for line in reversed(lines):  # the newest first within a message too
+            if not line or line.lower() in kept:
+                continue
+            if used + len(line) > chars:
+                return out
+            kept.add(line.lower())
+            out.append(line)
+            used += len(line) + 1
+    return out
+
+
+def names(line: str) -> list[str]:
+    """What a fact line names (FR-1): paths, hosts, numbers of three digits or more, settings."""
+    return _NAME_LIKE.findall(line)
+
+
+def left_out(text: str, lines: list[str], most: int = LEFT_OUT_MOST) -> list[str]:
+    """Spec 042 FR-1: the lines not all of whose names are in `text`, case ignored, in the order given."""
+    low = text.lower()
+    out = []
+    for line in lines:
+        if len(out) >= most:
+            break
+        if not all(n.lower() in low for n in names(line)):
+            out.append(line)
+    return out
+
+
+def kept_facts(text: str, lines: list[str]) -> int:
+    """How many of `lines` a text keeps (FR-1's measure; the night tidy-up compares two summaries with it)."""
+    return len(lines) - len(left_out(text, lines, len(lines)))
 
 
 def _one_chapter(found: list[dict]) -> list[dict]:
