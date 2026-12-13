@@ -280,6 +280,42 @@ test("spec 039: the model's newest notes never leave its memory; older ones can"
   assert.ok(chat.messages[1].trimmed && chat.messages[6].trimmed);
 });
 
+// Spec 040: chapters. Each summary a new one replaces is kept, with the messages it covered.
+const summarised = () => ({ messages: Array.from({ length: 50 }, (_, i) => user("m" + i)) });
+
+test("a summary that is replaced is kept as a chapter", () => {
+  const chat = summarised();
+  B.keepChapter(chat);
+  assert.equal(chat.chapters, undefined, "without a summary nothing changes");
+  chat.summary = { text: "S1", upto: 10 };
+  B.keepChapter(chat);
+  assert.deepEqual(chat.chapters, [{ text: "S1", from: 0, upto: 10 }]);
+  chat.summary = { text: "S2", upto: 25 };
+  B.keepChapter(chat);
+  assert.deepEqual(chat.chapters, [{ text: "S1", from: 0, upto: 10 }, { text: "S2", from: 10, upto: 25 }]);
+});
+
+test("a cut before the summary's end brings back the newest chapter before it", () => {
+  const make = () => Object.assign(summarised(), { summary: { text: "S3", upto: 40 },
+    chapters: [{ text: "S1", from: 0, upto: 10 }, { text: "S2", from: 10, upto: 25 }] });
+  let chat = make();
+  assert.equal(B.cutSummary(chat, 30), true);
+  assert.deepEqual(chat.summary, { text: "S2", upto: 25 });
+  assert.deepEqual(chat.chapters, [{ text: "S1", from: 0, upto: 10 }]);
+  chat = make();
+  assert.equal(B.cutSummary(chat, 5), true, "before every chapter's end: all of them go");
+  assert.equal(chat.summary, undefined);
+  assert.equal(chat.chapters, undefined);
+  chat = make();
+  assert.equal(B.cutSummary(chat, 50), false, "after the summary: nothing changes");
+  assert.deepEqual(chat.summary, { text: "S3", upto: 40 });
+  assert.equal(chat.chapters.length, 2);
+  chat = make();
+  assert.equal(B.cutSummary(chat, 40), false, "a cut at the summary's end keeps it");
+  chat = { messages: [user("a")] };
+  assert.equal(B.cutSummary(chat, 0), false, "a chat without a summary");
+});
+
 let failed = 0;
 for (const [name, run] of tests) {
   try { run(); console.log("ok   " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n" + (e.stack || e)); }

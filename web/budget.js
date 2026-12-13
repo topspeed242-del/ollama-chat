@@ -87,6 +87,32 @@
       ? s.upto : 0;
   }
 
+  // Spec 040: chapters. A summary covers the chat from its start up to `upto`; a new one is made from it and the
+  // messages after it, and replaced it. The one it replaces is kept as a chapter, with the messages it was the
+  // first to cover (from the chapter before's end), so the chat's memory still finds what only it said.
+  function keepChapter(chat) {
+    const s = chat.summary;
+    if (!s || typeof s.text !== "string" || !s.text || !Number.isInteger(s.upto)) return;
+    const parts = Array.isArray(chat.chapters) ? chat.chapters : [];
+    const from = parts.length ? parts[parts.length - 1].upto : 0;
+    if (s.upto <= from) return;
+    chat.chapters = parts.concat([{ text: s.text, from, upto: s.upto }]);
+  }
+
+  // Edit, Try again and Start over take out the messages from `limit` on. A chapter or summary that covered any of
+  // them is gone; the newest chapter left becomes the summary again (it covers the chat up to its end).
+  // True when the summary changed.
+  function cutSummary(chat, limit) {
+    const parts = (Array.isArray(chat.chapters) ? chat.chapters : []).filter((c) => c.upto <= limit);
+    if (parts.length) chat.chapters = parts; else delete chat.chapters;
+    if (!chat.summary || !(chat.summary.upto > limit)) return false;
+    delete chat.summary;
+    const newest = parts.pop();
+    if (newest) chat.summary = { text: newest.text, upto: newest.upto };
+    if (parts.length) chat.chapters = parts; else delete chat.chapters;
+    return true;
+  }
+
   // Tokens of everything the model sees, worked out from the text alone. `base`: the app's own instructions
   // and tool list (the server says how large they are).
   function rough(chat, base) {
@@ -209,7 +235,7 @@
   }
 
   const api = { AFTER_REPLY, BEFORE_SEND, TRIM_TO, KEEP, WORTH, FRESH, TRIM_KEEP, TRIM_NOTE, NOTE_TOKENS, FRAME, STAMP,
-    CUT_ARG, CUT_MARK, cutArgs, callOf, trimGain, textTokens, trimmedTokens, messageTokens, summaryStart, rough, measured, counted, estimate, pickKeep, pickTrim, trim,
+    CUT_ARG, CUT_MARK, cutArgs, callOf, trimGain, textTokens, trimmedTokens, messageTokens, summaryStart, keepChapter, cutSummary, rough, measured, counted, estimate, pickKeep, pickTrim, trim,
     kept, refused };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.Budget = api;

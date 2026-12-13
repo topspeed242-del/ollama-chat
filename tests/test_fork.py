@@ -49,3 +49,22 @@ class ForkTests(Base):
         t.save_settings(s)
         t.copy_chat_folders("aaaa1111", "ffff6666")
         self.assertEqual(t.load_settings()["chat_folders"]["ffff6666"], [self.docs])
+
+    def test_a_fork_keeps_the_chapters_before_its_end(self):
+        # spec 040: as Try again does, a fork before the summary's end gets the newest chapter before it as its summary
+        msgs = []
+        for i in range(15):
+            msgs += [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}]
+        chat = {"id": "aaaa1111", "title": "Long", "model": "m", "messages": msgs,
+                "summary": {"text": "S3", "upto": 24},
+                "chapters": [{"text": "S1", "from": 0, "upto": 8}, {"text": "S2", "from": 8, "upto": 16}]}
+        fork = server.fork_chat(chat, 20, "fork", "bbbb2222")
+        self.assertEqual(fork["summary"], {"text": "S2", "upto": 16})
+        self.assertEqual(fork["chapters"], [{"text": "S1", "from": 0, "upto": 8}])
+        whole = server.fork_chat(chat, None, "side", "cccc3333")
+        self.assertEqual(whole["summary"], {"text": "S3", "upto": 24})
+        self.assertEqual(len(whole["chapters"]), 2)
+        early = server.fork_chat(chat, 6, "fork", "dddd4444")
+        self.assertNotIn("summary", early)
+        self.assertNotIn("chapters", early)
+        self.assertIsNot(whole["chapters"][0], chat["chapters"][0], "the fork has its own copy")

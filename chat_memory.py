@@ -139,6 +139,26 @@ def _steps(chat: dict) -> list[dict]:
 # every open task, so they came back first for "continue" and took the room of what the tasks need (measured
 # 13 Dec 2026: 2 of the 6 passages). recall(step=N) still gives each of them back.
 NOT_KEPT = {"recall", "keep_notes", "update_plan"}
+# Spec 040: what a piece is about, put in front of it in what is searched (never in what the model is shown). A piece
+# out of the middle of a long result or reply did not say what it was (measured 13 Dec 2026: the server.ini piece
+# with max_upload_mb never said "file server", and in a long chat other chats' passages that read alike came first).
+CONTEXT_CHARS = 150
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())[:CONTEXT_CHARS]
+
+
+# The lines the app puts above a result (agent_tools: read_file, run_command): the step's lead already says what
+# was read or run, so they say nothing a piece needs.
+_APP_HEAD = re.compile(r"(?:File: .*|Characters \d+ to \d+ of \d+\.|Exit code: -?\d+|Output:)")
+
+
+def _start(text: str) -> str:
+    """The first two lines of a result that hold something: what it is (a file's first lines, a listing's
+    columns), not the app's own lines above it."""
+    lines = [" ".join(line.split()) for line in text.splitlines()[:12]]
+    return "\n".join([ln for ln in lines if ln and not _APP_HEAD.fullmatch(ln)][:2])[:CONTEXT_CHARS]
 
 
 def passages(chat: dict) -> list[dict]:
@@ -153,17 +173,63 @@ def passages(chat: dict) -> list[dict]:
     around = _near(steps)
     for s in steps:
         n, m, step = s["n"], s["m"], s["step"]
-        if m.get("role") == "tool" and m.get("tool_name") in NOT_KEPT:
+        role = m.get("role")
+        if role == "tool" and m.get("tool_name") in NOT_KEPT:
             continue
-        hidden = n < upto or (m.get("role") == "tool" and m.get("trimmed") is True)
+        hidden = n < upto or (role == "tool" and m.get("trimmed") is True)
+        content = m.get("content") or ""
         lead = f"{m.get('tool_name')}: {s['asked']}\n" if s["asked"] else ""
-        texts = [(m.get("content") or "", _head(m, step) + (f", asked: {s['asked'][:HEAD_ASKED]}" if s["asked"] else ""), lead)]
+        # (context on the first piece, context on the later ones): what the piece does not say about itself.
+        # Not the owner's message in front of a reply: measured 13 Dec 2026 with bge-m3, the replies of one turn
+        # then read alike and like the message itself, took the first places, and a reply's own meaning for "What
+        # was that problem in the log again?" fell from 0.63 to 0.52 (long chat: "days", "vague" lost).
+        if role == "tool":
+            context = ("", _start(content) + "\n" if _start(content) else "")
+        else:
+            line = next((ln for ln in content.splitlines() if ln.strip()), "")
+            context = ("", _flat(line) + "\n" if line.strip() else "")
+        texts = [(content, _head(m, step) + (f", asked: {s['asked'][:HEAD_ASKED]}" if s["asked"] else ""), lead,
+                  context)]
         for f in m.get("files") or []:  # documents attached to a message are part of what the model read
-            texts.append((f.get("text") or "", f"Attached document {f.get('name')}", f"{f.get('name')}\n"))
-        for text, head, lead in texts:
-            for piece in doc_search.split_text(text):
-                out.append({"text": piece, "find": lead + piece, "key": _key(lead + piece), "head": head, "n": n,
-                            "step": step, "hidden": hidden, "near": around.get(n, [])})
+            texts.append((f.get("text") or "", f"Attached document {f.get('name')}", f"{f.get('name')}\n", ("", "")))
+        for text, head, lead, context in texts:
+            for i, piece in enumerate(doc_search.split_text(text)):
+                extra = context[1 if i else 0]
+                find = (lead + extra + piece) if role == "tool" else (extra + lead + piece)
+                out.append({"text": piece, "find": find, "key": _key(find), "head": head, "n": n, "role": role,
+                            "step": step, "hidden": hidden, "near": around.get(n, []), "context": extra})
+    for c in _chapters(chat):  # spec 040: what an earlier summary said, under the part it covered
+        # Searched without the head's message and step numbers: "Did invoice 1350 get paid?" brought back the part
+        # of "messages 1202–1350" by that number alone (final review, 13 Dec 2026).
+        context = f"Earlier part {c['k']}, as summarised then\n"
+        for piece in doc_search.split_text(c["text"]):
+            out.append({"text": piece, "find": context + piece, "key": _key(context + piece), "head": c["head"],
+                        "n": c["from"], "step": 0, "hidden": True, "near": [], "context": context,
+                        "chapter": c["k"]})
+    return out
+
+
+def _span(first: int, last: int, one: str, many: str) -> str:
+    return f"{one} {first}" if first == last else f"{many} {first}–{last}"
+
+
+def _chapters(chat: dict) -> list[dict]:
+    """Spec 040: the summaries newer ones replaced, oldest first, each with its head ("Earlier part 1 (messages
+    1–10, steps 1–4), as summarised then") and the owner's first message in it."""
+    steps = _steps(chat)
+    out = []
+    for k, c in enumerate(chat.get("chapters") or [], 1):
+        if not (isinstance(c, dict) and isinstance(c.get("text"), str) and isinstance(c.get("from"), int)
+                and isinstance(c.get("upto"), int) and c["from"] < c["upto"]):
+            continue
+        inside = [s for s in steps if c["from"] <= s["n"] < c["upto"]]
+        numbers = [s["step"] for s in inside if s["step"]]
+        where = (_span(c["from"] + 1, c["upto"], "message", "messages") + ", "
+                 + (_span(numbers[0], numbers[-1], "step", "steps") if numbers else "no steps"))
+        first = next((_flat(s["m"].get("content") or "") for s in inside
+                      if s["m"].get("role") == "user" and not s["m"].get("resume") and (s["m"].get("content") or "").strip()), "")
+        out.append({"k": k, "text": c["text"], "from": c["from"], "where": where, "first": first,
+                    "head": f"Earlier part {k} ({where}), as summarised then"})
     return out
 
 
@@ -348,13 +414,34 @@ def _question(text: str) -> array.array | None:
 
 def _looked_in(chat: dict, hidden_only: bool) -> tuple[list[dict], list[set[str]], dict[str, int]]:
     """The passages a search looks in, the words of each, and in how many of them each word is."""
-    pool = [p for p in passages(chat) if p["hidden"] or not hidden_only]
+    # The same text twice (a file read again, a listing run twice, "continue" said ten times) is one passage, the
+    # newest copy: in a long chat four copies of one reply took four of the five places (spec 040). When the newest
+    # copy is still in the model's memory, the older hidden ones are not news.
+    newest: dict[str, tuple[int, dict]] = {}
+    for i, p in enumerate(passages(chat)):
+        same = " ".join(p["text"].split())
+        if same not in newest or p["n"] >= newest[same][1]["n"]:
+            newest[same] = (i, p)
+    pool = [p for _, p in sorted(newest.values(), key=lambda kept: kept[0]) if p["hidden"] or not hidden_only]
     sets = [doc_search.words(p["find"]) for p in pool]
+    # How rare a word is: counted on what each passage says itself, not on its context (spec 040). The start of a
+    # result is in front of every piece of it: counted there, "8443" of server.ini was in 5 passages, no longer
+    # rare, and the piece that holds it no longer fitted by its words. A word only a context holds counts there.
     counts: dict[str, int] = {}
+    pool = [dict(p, own=_own(p, ws)) for p, ws in zip(pool, sets)]  # worked out once: _ranked uses it per query
+    for p in pool:
+        for w in p["own"]:
+            counts[w] = counts.get(w, 0) + 1
     for ws in sets:
         for w in ws:
-            counts[w] = counts.get(w, 0) + 1
+            if w not in counts:
+                counts[w] = 1
     return pool, sets, counts
+
+
+def _own(p: dict, ws: set[str]) -> set[str]:
+    """The words a passage says itself: its `find` without the context in front (ws: the words of `find`)."""
+    return doc_search.words(p["find"].replace(p["context"], "", 1)) if p.get("context") else ws
 
 
 # Words that say nothing about what a message asks for. In a chat whose hidden part is mostly step results (logs,
@@ -378,6 +465,7 @@ _STOP = doc_search.words(
 # A passage that holds such a name fits (`named`). A year is no name: in a short chat it is in few passages, and
 # "what was the best phone of 2026?" brought them back.
 NAME_PASSAGES = 3
+NEIGHBOURS = 40  # spec 040: the passages closest by meaning whose words decide which of the question's words count
 _NAME_WORD = re.compile(r"(?=\w*\d)(?=\w*[^\W\d_])\w{4,}|(?!(?:19|20)\d\d$)\d{4,}")
 
 
@@ -391,16 +479,35 @@ def _ranked(pool: list[dict], sets: list[set[str]], counts: dict[str, int], vect
     # without the message saved, 0.19 and nothing with it).
     asked = doc_search.words(query) - _STOP
     known = {w: math.log(1 + len(pool) / counts[w]) for w in asked if w in counts}
-    weight = sum(known.values()) or 1.0
     names = {w for w in known if counts[w] <= NAME_PASSAGES and _NAME_WORD.fullmatch(w)}
+    meanings = []
+    for p in pool:
+        v = vectors.get(p["key"]) if q is not None else None
+        meanings.append(sum(map(operator.mul, q, v)) if v is not None and len(v) == len(q) else None)
+    if q is not None:
+        # Spec 040: in a long chat almost every word of a question is somewhere, rarely, and weighed a lot against
+        # the passage that answers in other words ("What is the biggest file someone can send to the file server?":
+        # max_upload_mb = 250 had all the word weight alone, 17% in a long chat). A word counts only if one of the
+        # passages closest by meaning holds it (or one without numbers yet); a name of the question always does.
+        close = sorted((i for i, m in enumerate(meanings) if m is not None), key=lambda i: -meanings[i])[:NEIGHBOURS]
+        near = set().union(*(sets[i] for i in close), *(ws for ws, m in zip(sets, meanings) if m is None))
+        known = {w: r for w, r in known.items() if w in near or w in names}
+    weight = sum(known.values()) or 1.0
     out = []
-    for p, ws in zip(pool, sets):
+    for p, ws, meaning in zip(pool, sets, meanings):
         mass = sum(r for w, r in known.items() if w in ws)
         by_words = mass / weight
-        v = vectors.get(p["key"]) if q is not None else None
-        meaning = sum(map(operator.mul, q, v)) if v is not None and len(v) == len(q) else None
-        score = (meaning + WORD_WEIGHT * by_words) if meaning is not None else by_words
-        out.append(dict(p, meaning=meaning, words=by_words, mass=mass, score=score, named=bool(names & ws)))
+        # Ranked by the words the passage says itself; those of its context still count for whether it fits. The
+        # later pieces of vault.ini carried its first lines ("; archive server of the office"), held "vault" and
+        # "server" as fully as the piece with "tls = on", came first by meaning (0.58 against 0.57) and took both
+        # places of the step (Chat Memory Bench 1.0, 13 Dec 2026).
+        own = p["own"] if "own" in p else _own(p, ws)
+        said = by_words if not p.get("context") else sum(r for w, r in known.items() if w in own) / weight
+        score = (meaning + WORD_WEIGHT * said) if meaning is not None else said
+        # A name only in the context is not the passage's own: every later piece of a result carries its first
+        # lines, and a name there named them all (final review, 13 Dec 2026). The piece that holds it is named.
+        named = bool(names & ws) and bool(names & own)
+        out.append(dict(p, meaning=meaning, words=by_words, mass=mass, score=score, named=named))
     out.sort(key=lambda p: (-p["score"], -p["n"]))
     return out
 
@@ -454,6 +561,22 @@ FOLLOW_PASSAGES = 2     # a fitting message or reply brings this many passages o
 FOLLOW_MEANING = 0.45   # ...each at least this close to the question (passages for unrelated questions: up to 0.43)
 
 
+def _one_chapter(found: list[dict]) -> list[dict]:
+    """Of the earlier summaries, one piece: of the oldest one that is in `found` (best first). Each summary is made
+    from the one before, so later ones repeat it: six copies of one decision took all five places, and the step
+    result with the details did not come back (final review, 13 Dec 2026). The oldest one's part holds where it
+    was decided."""
+    oldest = min((p["chapter"] for p in found if p.get("chapter")), default=None)
+    out, took = [], False
+    for p in found:
+        if p.get("chapter"):
+            if took or p["chapter"] != oldest:
+                continue
+            took = True
+        out.append(p)
+    return out
+
+
 def askable(text: str) -> bool:
     """A message with something to look for: at least 4 words, or a name (a file, an address, a number).
     "continue", "yes do it" and "thanks, great work" are not: they fit any short line of the chat."""
@@ -499,6 +622,14 @@ def going_on(text: str) -> bool:
     """A short message that asks to go on with the work: "continue", "ok, go on", "what's next?", "كمل"."""
     text = _ARABIC_MARKS.sub("", " ".join(str(text or "").split()))
     return 0 < len(text) <= GO_ON_CHARS and bool(_GO_ON.match(text))
+
+
+def _asks_more(text: str) -> bool:
+    """A go-on message that also asks for something: after "ok, go on" two words that say something, or a name."""
+    text = _ARABIC_MARKS.sub("", " ".join(str(text or "").split()))
+    m = _GO_ON.match(text)
+    rest = text[m.end():] if m else text
+    return len(doc_search.words(rest) - _STOP) >= 2 or bool(_NAME_LIKE.search(rest))
 
 
 def _still_open(summary_text: str) -> list[str]:
@@ -554,8 +685,13 @@ def auto(chat_id: str, text: str, already: str = "") -> dict:
     text = " ".join(str(text or "").split())
     if chat is None:
         return none
-    opened = open_items(chat) if going_on(text) else []
-    queries = ([text] if askable(text) else []) + [q for q in opened if q.lower() != text.lower()]
+    # Spec 040: "continue" looks only for what the open items need. As a query of its own it found the owner's
+    # earlier "continue" and "go ahead" (0.77 and 0.70 in a long chat), which took the room. A go-on message that
+    # also asks something ("ok go on, and check port 8443 too") is still asked.
+    going = going_on(text)
+    opened = open_items(chat) if going else []
+    own = askable(text) and (not going or _asks_more(text))
+    queries = ([text] if own else []) + [q for q in opened if q.lower() != text.lower()]
     if not queries:
         return none
     pool, sets, counts = _looked_in(chat, hidden_only=True)
@@ -570,15 +706,16 @@ def auto(chat_id: str, text: str, already: str = "") -> dict:
     numbers = _questions(queries) if any(p["key"] in vectors for p in pool) else [None] * len(queries)
     lists = []
     for i, (query, q) in enumerate(zip(queries, numbers)):
-        own = i == 0 and askable(text)  # the owner's own words, not one of the open items
+        own_words = i == 0 and own  # the owner's own words, not one of the open items
         ranked = _ranked(pool, sets, counts, vectors, query, q)
         kept, followed = [], set()
-        for p in ranked:
-            if not fits(p):
-                continue
+        for p in _one_chapter([p for p in ranked if fits(p)]):
             # "Let me read the manifest first." is not brought back itself; one that names something is:
             # "connected at 127.0.0.1:7555"
             short = p["step"] == 0 and len(p["text"]) < REPLY_MIN and not _NAME_LIKE.search(p["text"])
+            # ...nor is the owner's own short instruction, when it holds the question's rare words (spec 040:
+            # "Keep 14 days of backups, not 30. ..." fitted "How many days of backups did I ask you to keep?" best)
+            short = short and not (p.get("role") == "user" and p["mass"] >= STRONG_MASS and p["words"] >= 0.6)
             if not short and p["text"] not in already:
                 kept.append(p)
             if p["step"] == 0 and p["near"] and p["n"] not in followed:
@@ -589,7 +726,7 @@ def auto(chat_id: str, text: str, already: str = "") -> dict:
                 # an open item: "The handover note is still to be written" fitted "Write the handover note" and
                 # brought service listings instead of the log's error line.
                 followed.add(p["n"])
-                if not own:
+                if not own_words:
                     continue
                 kept += [e for e in ranked if e["step"] in p["near"] and e["text"] not in already
                          and (e["meaning"] >= FOLLOW_MEANING if e["meaning"] is not None else e["words"] > 0)
@@ -677,6 +814,33 @@ def step_list(earlier: list) -> str:
             + "\n".join(lines))
 
 
+CHAPTER_LINES = 20
+CHAPTER_CHARS = 2400  # 20 lines whose first message fills its 70 characters, about 600 tokens
+
+
+def chapter_list(chat_id: str) -> str:
+    """Spec 040: the earlier parts of the chat whose summaries were replaced, one line each, for the model's
+    instructions ('' if there are none): which messages and steps, and what the owner asked first in it. It
+    changes only with a new summary, so the engine keeps its place."""
+    chat = _chat(chat_id)
+    parts = _chapters(chat) if chat else []
+    if not parts:
+        return ""
+    lines = [f"Part {c['k']}, {c['where']}: {c['first'][:70]}".rstrip(": ") for c in parts]
+    left = max(0, len(lines) - CHAPTER_LINES)
+    lines = lines[-CHAPTER_LINES:]
+    head = ("\n\nParts of this chat that were summarised before (each one's summary is saved: recall finds it by "
+            "its words):\n")
+
+    def text():
+        return head + (f"(and {left} older parts)\n" if left else "") + "\n".join(lines)
+
+    while len(text()) > CHAPTER_CHARS and len(lines) > 1:
+        lines.pop(0)
+        left += 1
+    return text()[:CHAPTER_CHARS]
+
+
 # ---------------------------------------------------------------- the tool
 
 RECALL_TOOL = {
@@ -721,19 +885,25 @@ def _lines(chat: dict, query: str) -> list[str]:
     asked = doc_search.words(query)
     low = query.lower()
     phrase = len(low) > 3 and not re.fullmatch(r"[^\W_]+", low)
-    groups, step = [], 0
+    groups, step, chapters, said = [], 0, _chapters(chat), set()
     for n, m in enumerate(chat["messages"]):
         if m.get("role") == "tool":
             step += 1
             if m.get("tool_name") == "recall":
                 continue
-        texts = [(m.get("content") or "", _head(m, step))]
-        texts += [(f.get("text") or "", f"Attached document {f.get('name')}") for f in m.get("files") or []]
-        for text, head in texts:
+        texts = [(m.get("content") or "", _head(m, step), False)]
+        texts += [(f.get("text") or "", f"Attached document {f.get('name')}", False) for f in m.get("files") or []]
+        texts += [(c["text"], c["head"], True) for c in chapters if c["from"] == n]  # spec 040
+        for text, head, chapter in texts:
             rows = text.split("\n")
             for i, row in enumerate(rows):
                 if not row.strip() or len(row) > 2000:
                     continue
+                if chapter:  # a summary repeats the one before it: a line is shown once, where it first was
+                    same = " ".join(row.split())
+                    if same in said:
+                        continue
+                    said.add(same)
                 as_written = phrase and low in row.lower()
                 if as_written or (asked and asked <= doc_search.words(row)):
                     near = [r[:400] for r in rows[max(0, i - 1):i + 2] if r.strip()]
@@ -775,8 +945,8 @@ def recall(args: dict, chat_id: str) -> dict:
         out.append(g)
         used += len(g)
     covered = "\n".join(out)
-    found = [p for p in search(chat_id, query, hidden_only=True) if p["text"] not in covered
-             and (fits(p) or p["meaning"] is not None and p["meaning"] >= 0.50)]
+    found = _one_chapter([p for p in search(chat_id, query, hidden_only=True) if p["text"] not in covered
+                          and (fits(p) or p["meaning"] is not None and p["meaning"] >= 0.50)])
     body, _, _ = _shown(found, RECALL_PASSAGES, RECALL_CHARS - used)
     if body and (len(out) < 3 or used < RECALL_CHARS * 0.4):
         out.append(body)

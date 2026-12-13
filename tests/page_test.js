@@ -70,7 +70,8 @@ function grabConst(name) {
 const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "startReply", "stop", "takeBox",
   "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
-  "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll"];
+  "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
+  "summaryDivider"];
 const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
@@ -328,6 +329,61 @@ test("2: Try again drops a summary that reaches the owner's message, so it canno
   await p.regenerate();
   assert.deepEqual(again.summary, { text: "Summary of the older questions", upto: 10 });
   await until(() => !p.state.gen, "the second answer");
+});
+
+test("2: Try again before the summary's end brings back the chapter before it (spec 040)", async () => {
+  let round = 0;
+  const seen = [];
+  const p = makePage({ hooks: { access: true,
+    streamReply: async (chat, msg) => {
+      seen.push(chat.messages.slice(Budget.summaryStart(chat)).some((m) => m.content === "THE OWNER'S TASK"));
+      if (round++ < 1) msg.tool_calls = [{ name: "read_file", arguments: { path: "C:/b/" + round } }];
+      else msg.content = "the new answer";
+      return { used: 0 };
+    } } });
+  const chat = stoppedTask();
+  chat.chapters = [{ text: "Summary of the older questions", from: 0, upto: 10 }];
+  chat.summary = { text: "Summary of the first attempt", upto: 16 };
+  p.state.chat = chat;
+  await p.regenerate();
+  assert.deepEqual(chat.summary, { text: "Summary of the older questions", upto: 10 });
+  assert.equal(chat.chapters, undefined);
+  await until(() => !p.state.gen, "the new answer");
+  assert.ok(seen.length && seen.every(Boolean), "every request had the owner's task");
+});
+
+test("2: a second summary keeps the first one as a chapter (spec 040)", async () => {
+  const server = summaries();
+  const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api } });
+  const chat = fullishChat();
+  p.state.chat = chat;
+  const keep = Budget.pickKeep(chat, SMALL_ROOM);
+  const run = p.compactChat(chat, "m", SMALL_ROOM);
+  server.calls[0].answer({ summary: "S1" });
+  assert.equal(await run, true);
+  assert.equal(chat.chapters, undefined, "the first summary replaces nothing");
+  for (let i = 10; i < 20; i++) chat.messages.push(bot("answer " + i + " " + words(1600)), user("question " + i + " " + words(1600)));
+  const keep2 = Budget.pickKeep(chat, SMALL_ROOM);
+  assert.ok(keep2 > keep);
+  const run2 = p.compactChat(chat, "m", SMALL_ROOM);
+  assert.equal(server.calls[1].body.summary, "S1");
+  server.calls[1].answer({ summary: "S2" });
+  assert.equal(await run2, true);
+  assert.deepEqual(chat.summary, { text: "S2", upto: keep2 });
+  assert.deepEqual(chat.chapters, [{ text: "S1", from: 0, upto: keep }]);
+});
+
+test("2: the summary line says how many earlier parts there are and shows them, newest first (spec 040)", () => {
+  const p = makePage();
+  const texts = (node) => node.children.map((c) => c.textContent);
+  const box = p.summaryDivider({ text: "S3", upto: 40 }, [{ text: "S1", from: 0, upto: 10 }, { text: "S2", from: 10, upto: 25 }]);
+  assert.equal(box.className, "summary-line");
+  assert.deepEqual(texts(box), ["Earlier part summarised for the model · 2 earlier parts · show summary", "S3",
+    "Messages 11–25", "S2", "Messages 1–10", "S1"]);
+  const one = p.summaryDivider({ text: "S2", upto: 25 }, [{ text: "S1", from: 0, upto: 10 }]);
+  assert.equal(one.children[0].textContent, "Earlier part summarised for the model · 1 earlier part · show summary");
+  const none = p.summaryDivider({ text: "S1", upto: 10 });
+  assert.deepEqual(texts(none), ["Earlier part summarised for the model · show summary", "S1"]);
 });
 
 test("2: a summary that was being made while messages were taken out is not used", async () => {

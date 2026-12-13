@@ -212,6 +212,36 @@ class LongChatTests(Base):
             self.assertNotIn("summary", server.clean_chat("c1", {"messages": msgs, "summary": bad}))
         self.assertNotIn("summary", server.clean_chat("c1", {"messages": msgs}))  # old chats stay as they were
 
+    def test_saved_chats_keep_their_chapters_only_when_they_fit(self):
+        # spec 040: each summary a newer one replaced, with the messages it was the first to cover
+        msgs = [{"role": "user", "content": str(i)} for i in range(30)]
+        chapters = [{"text": " S1 ", "from": 0, "upto": 10}, {"text": "S2", "from": 10, "upto": 20}]
+        kept = server.clean_chat("c1", {"messages": msgs, "summary": {"text": "S3", "upto": 25}, "chapters": chapters})
+        self.assertEqual(kept["chapters"], [{"text": "S1", "from": 0, "upto": 10}, {"text": "S2", "from": 10, "upto": 20}])
+        long = server.clean_chat("c1", {"messages": msgs, "summary": {"text": "S3", "upto": 25},
+                                        "chapters": [{"text": "x" * (server.SUMMARY_CHARS + 50), "from": 0, "upto": 10}]})
+        self.assertEqual(len(long["chapters"][0]["text"]), server.SUMMARY_CHARS)
+        bad_lists = [
+            [{"text": "S1", "from": 0, "upto": 10}, {"text": "S2", "from": 5, "upto": 20}],   # overlaps
+            [{"text": "S1", "from": 0, "upto": 10}, {"text": "S2", "from": 12, "upto": 20}],  # a gap
+            [{"text": "S1", "from": 0, "upto": 26}],                                          # past the summary
+            [{"text": "S1", "from": 3, "upto": 3}],                                           # covers nothing
+            [{"text": "", "from": 0, "upto": 10}], [{"text": "S1", "from": 0, "upto": True}],
+            [{"text": "S1", "from": -1, "upto": 10}], ["S1"], "S1", [{"text": 5, "from": 0, "upto": 10}],
+        ]
+        for bad in bad_lists:
+            out = server.clean_chat("c1", {"messages": msgs, "summary": {"text": "S3", "upto": 25}, "chapters": bad})
+            self.assertNotIn("chapters", out, bad)  # dropped whole; the save itself goes on
+            self.assertEqual(out["summary"], {"text": "S3", "upto": 25})
+        no_summary = server.clean_chat("c1", {"messages": msgs, "chapters": chapters})
+        self.assertNotIn("chapters", no_summary)
+        many = [{"text": f"S{i}", "from": i, "upto": i + 1} for i in range(server.MAX_CHAPTERS + 5)]
+        msgs = [{"role": "user", "content": str(i)} for i in range(server.MAX_CHAPTERS + 10)]
+        out = server.clean_chat("c1", {"messages": msgs, "summary": {"text": "S", "upto": server.MAX_CHAPTERS + 8},
+                                       "chapters": many})
+        self.assertEqual(len(out["chapters"]), server.MAX_CHAPTERS)
+        self.assertEqual(out["chapters"][-1]["text"], f"S{server.MAX_CHAPTERS + 4}", "the newest are kept")
+
     def test_compact_uses_a_model_on_this_pc(self):
         t.save_settings({"model_roles": {"everyday": "m"}})
         sent = {}

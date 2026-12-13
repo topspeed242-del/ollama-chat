@@ -54,7 +54,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "39"
+APP_VERSION = "40"
 APP_DATE = "13 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -993,7 +993,7 @@ def chat_payload(data, remote: bool = False) -> dict | None:
                         if wire["content"].endswith(TRIM_NOTE) and m.get("trimmed") is True:
                             wire["content"] = m["content"][:TRIM_KEEP] + trim_note(step)
                 if earlier["text"]:
-                    memory = chat_memory.step_list(earlier["outline"])
+                    memory = chat_memory.step_list(earlier["outline"]) + chat_memory.chapter_list(data.get("chat"))
             # The model's notes only for a model on this PC, as in the plain prompt below (a cloud model gets no
             # keep_notes tool, and its notes would go to Ollama's servers).
             notes = "" if cloud else agent_tools.notes_note(earlier["notes"])
@@ -1030,6 +1030,45 @@ def fixed_tokens(payload: dict, summary_text: str = "") -> int:
 # ---------------------------------------------------------------- long chats (spec 012)
 
 SUMMARY_CHARS = 8000
+MAX_CHAPTERS = 200  # spec 040: the newest earlier summaries a chat keeps
+
+
+def _whole(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def clean_chapters(chapters, summary_upto: int, n: int) -> list:
+    """Spec 040: the summaries newer ones replaced, each {text, from, upto}: the messages it was the first to cover.
+    Oldest first, each starting where the one before ended, none past the summary or the chat. A list that is
+    not like that (a hand-edited file, an old page) is dropped whole; the chat is still saved."""
+    if not isinstance(chapters, list):
+        return []
+    out, end = [], None
+    for c in chapters[-MAX_CHAPTERS:]:
+        if not (isinstance(c, dict) and isinstance(c.get("text"), str) and c["text"].strip()
+                and _whole(c.get("from")) and _whole(c.get("upto"))):
+            return []
+        if not (0 <= c["from"] < c["upto"] <= min(summary_upto, n)) or (end is not None and c["from"] != end):
+            return []
+        out.append({"text": c["text"].strip()[:SUMMARY_CHARS], "from": c["from"], "upto": c["upto"]})
+        end = c["upto"]
+    return out
+
+
+def cut_summary(chat: dict, limit: int) -> None:
+    """As the page's Budget.cutSummary (spec 040): the summary and chapters that covered messages from `limit` on
+    go; the newest chapter left becomes the summary again."""
+    parts = [dict(c) for c in chat.get("chapters") or [] if c["upto"] <= limit]
+    s = chat.get("summary")
+    if s and s["upto"] > limit:
+        chat.pop("summary", None)
+        if parts:
+            newest = parts.pop()
+            chat["summary"] = {"text": newest["text"], "upto": newest["upto"]}
+    if parts:
+        chat["chapters"] = parts
+    else:
+        chat.pop("chapters", None)
 OUTLINE_KEYS = ("tool_name", "ok", "allowed", "attached", "images", "private")  # private: spec 034
 OUTLINE_LABEL = 80  # spec 039: what the chat shows for a step, for the list of earlier steps
 
@@ -1295,6 +1334,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
             and isinstance(s.get("upto"), int) and not isinstance(s["upto"], bool) and 0 < s["upto"] <= len(messages)):
         # spec 012: the model sees this summary instead of the messages before `upto`; the screen shows them all
         out["summary"] = {"text": s["text"].strip()[:SUMMARY_CHARS], "upto": s["upto"]}
+        chapters = clean_chapters(data.get("chapters"), s["upto"], len(messages))
+        if chapters:
+            out["chapters"] = chapters  # spec 040
     stuck = data.get("stuck")
     if (isinstance(stuck, dict) and isinstance(stuck.get("why"), list) and isinstance(stuck.get("n"), int)
             and not isinstance(stuck["n"], bool) and 0 < stuck["n"] <= len(messages)):
@@ -1339,7 +1381,8 @@ def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
     """Spec 028: a new chat with the first `upto` messages of `source` (all of them if not given).
 
     It never ends halfway through a step: an answer that asked for tools whose results are not kept is left out.
-    The summary of the older part stays if it covers only messages that are kept. The memory count is left out:
+    The summary of the older part stays if it covers only messages that are kept (else the newest earlier part
+    that does, spec 040). The memory count is left out:
     it is worked out again."""
     messages = source["messages"]
     n = len(messages) if not isinstance(upto, int) or isinstance(upto, bool) else max(0, min(upto, len(messages)))
@@ -1351,9 +1394,11 @@ def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
     now = int(time.time() * 1000)
     out = {"id": new_id, "title": ("Side chat: " if kind == "side" else "Fork: ") + title[:180], "model": source.get("model", ""),
            "created": now, "updated": now, "messages": kept, "kind": kind, "parent": source["id"]}
-    s = source.get("summary")
-    if s and s["upto"] <= len(kept):
-        out["summary"] = dict(s)
+    if source.get("summary"):
+        out["summary"] = dict(source["summary"])
+        if source.get("chapters"):
+            out["chapters"] = [dict(c) for c in source["chapters"]]
+        cut_summary(out, len(kept))  # spec 040: before the summary's end, the chapter before the fork's end
     return out
 
 

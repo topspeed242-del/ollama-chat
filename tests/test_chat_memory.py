@@ -52,10 +52,16 @@ def step(name, content, label="Done", **more):
     return dict({"role": "tool", "tool_name": name, "content": content, "label": label, "ok": True}, **more)
 
 
-FILLER = "\n".join(f"line {i}: the stock list of the shop has rice, sugar, tea and flour in store" for i in range(60))
-INI = "[server]\nhost = files.example.net\nport = 8443\ntimeout = 120\n" + FILLER
+def filler(start=0):
+    return "\n".join(f"line {i}: the stock list of the shop has rice, sugar, tea and flour in store"
+                     for i in range(start, start + 60))
+
+
+# Each result has its own filler: the same text in two results is one passage since spec 040 (the newest copy).
+FILLER = filler()
+INI = "[server]\nhost = files.example.net\nport = 8443\ntimeout = 120\n" + filler(100)
 LOG = "Exit code: 0\nOutput:\n" + "\n".join(f"2026-12-01 10:{i:02d} INFO request served" for i in range(40)) \
-      + "\n2026-12-01 10:41 ERROR disk quota exceeded on volume backup7\n" + FILLER
+      + "\n2026-12-01 10:41 ERROR disk quota exceeded on volume backup7\n" + filler(200)
 
 
 def long_chat():
@@ -419,6 +425,28 @@ class AutoTests(Base):
         self.assertNotIn("The night shift saw", found["text"], "a short reply itself is not brought back")
         self.assertLessEqual(found["count"], cm.FOLLOW_PASSAGES)
 
+    def test_a_short_instruction_of_the_owner_comes_back_when_it_holds_the_questions_words(self):
+        # spec 040, measured 13 Dec 2026 (bge-m3): "Keep 14 days of backups, not 30. Now check which phone is
+        # connected, then look at the server log." (97 characters) fitted "How many days of backups did I ask you to
+        # keep?" best, and only the log it led to came back: a message under REPLY_MIN that names nothing was
+        # never brought back itself. The owner's own words that hold the question's rare words are.
+        chat = long_chat()
+        for m in chat["messages"]:
+            m.pop("trimmed", None)
+        chat["messages"][0]["content"] = "Keep 14 days of backups, not 30. Then read the server settings and the log."
+        chat["summary"] = {"text": "## Goal\nCheck the server.", "upto": 5}
+        self.save(chat)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        found = self.ask("How many days of backups did I ask you to keep?")
+        self.assertIn("Keep 14 days of backups, not 30.", found["text"])
+        # a short reply that holds them is still not brought back itself
+        chat = server.STORE.get(self.id)
+        chat["messages"][4]["content"] = "Noted: 14 days of backups are kept."
+        self.embedded.side_effect = fake_embed
+        self.save(chat)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        self.assertNotIn("Noted: 14 days", self.ask("How many days of backups are kept?")["text"])
+
     def test_a_reply_is_about_the_results_before_it_and_a_message_about_the_steps_after_it(self):
         near = {p["n"]: p["near"] for p in cm.passages(long_chat()) if p["step"] == 0}
         self.assertEqual(near[4], [2, 1], "the reply after the settings and the log")
@@ -478,9 +506,9 @@ class AutoTests(Base):
         self.summarised_chat()
         self.embedded.side_effect = fake_embed
         self.embedded.reset_mock()
-        self.ask("Continue with what is left to do.")  # the message itself and both open items
+        self.ask("Continue with what is left to do.")  # both open items; not the message itself (spec 040)
         self.assertEqual(self.embedded.call_count, 1)
-        self.assertEqual(self.embedded.call_args.args[0], ["Continue with what is left to do."] + HANDOVER)
+        self.assertEqual(self.embedded.call_args.args[0], HANDOVER)
 
     def test_go_on_works_from_the_notes_and_from_the_plan(self):
         notes = [bot("", [("keep_notes", {"notes": HANDOVER})]),
@@ -495,6 +523,47 @@ class AutoTests(Base):
         self.summarised_chat("## Goal\nCheck the file server.", plan)
         self.assertEqual(cm.open_items(server.STORE.get(self.id)), HANDOVER, "the step in hand first")
         self.assert_open_work_found(self.ask("ok, go on"))
+
+    def test_continue_does_not_bring_back_earlier_continues(self):
+        # Spec 040: in a long chat the owner's earlier "continue" and "go ahead" fitted the new one (0.77 and 0.70)
+        # and took the room. The fake search model cannot score a bare "continue" that high, so the earlier one
+        # here is a long go-on message that fits by its words.
+        earlier = ("Continue with what is left to do: count the stock of rice, sugar, tea and flour in the shop, "
+                   "then write the totals for every shelf in a short list for me today please")
+        chat = long_chat()
+        for m in chat["messages"]:
+            m.pop("trimmed", None)
+        chat["messages"] = [user(earlier), bot("Counting the stock now.")] + chat["messages"]
+        chat["summary"] = {"text": OPEN_SUMMARY, "upto": 7}
+        self.save(chat)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")  # judged by words, as in summarised_chat
+        found = self.ask("Continue with what is left to do.")
+        self.assertNotIn("count the stock of rice", found["text"])
+        self.assert_open_work_found(found)
+
+    def test_a_go_on_message_that_asks_more_is_still_asked(self):
+        self.summarised_chat()
+        self.embedded.side_effect = fake_embed
+        self.embedded.reset_mock()
+        self.ask("ok go on, and also check which volume had the quota error")
+        self.assertEqual(self.embedded.call_args.args[0][0], "ok go on, and also check which volume had the quota error")
+        self.assertFalse(cm._asks_more("Yes please proceed"))
+        self.assertFalse(cm._asks_more("Continue with what is left to do."))
+        self.assertTrue(cm._asks_more("go on, and check port 8443 too"))
+
+    def test_continue_with_nothing_open_brings_nothing(self):
+        # Review Focus 4: nothing open, and an earlier go-on message that would fit: nothing comes back
+        earlier = ("Continue with what is left to do: count the stock of rice, sugar, tea and flour in the shop, "
+                   "then write the totals for every shelf in a short list for me today please")
+        chat = long_chat()
+        for m in chat["messages"]:
+            m.pop("trimmed", None)
+        chat["messages"] = [user(earlier), bot("Counting the stock now.")] + chat["messages"]
+        chat["summary"] = {"text": "## Goal\nCheck the file server.\n## Still open\n", "upto": 7}
+        self.save(chat)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        found = self.ask("Continue with what is left to do.")
+        self.assertEqual(found["count"], 0)
 
     def test_go_on_in_arabic(self):
         self.summarised_chat()
@@ -760,6 +829,393 @@ class PayloadTests(Base):
         self.assertIn("\n400 run_command: Ran command number 399", text)
         self.assertEqual(cm.step_list([{"role": "user"}, {"role": "assistant"}]), "")
         self.assertEqual(cm.step_list(None), "")
+
+
+class ContextTests(Base):
+    """Spec 040: what is searched carries a short context in front of each piece (what it is about); what the model
+    is shown does not. Measured 13 Dec 2026: a piece out of the middle of server.ini never said "file server", and
+    passages of other chats that read alike came first."""
+
+    def passages_of(self, chat):
+        self.save(chat, index=False)
+        return cm.passages(server.STORE.get(self.id))
+
+    def test_a_reply_is_searched_as_it_is(self):
+        # Measured 13 Dec 2026 (bge-m3): the owner's message in front of every reply made the replies of one turn
+        # read alike and like the message itself; they took the first places, and a reply's own meaning for "What
+        # was that problem in the log again?" fell from 0.63 to 0.52. A reply carries no context; a later piece of a
+        # long one carries its first line, as a long message does.
+        ps = self.passages_of(long_chat())
+        reply = [p for p in ps if p["step"] == 0 and p["text"].startswith("The server listens on port 8443")]
+        self.assertEqual([p["find"] for p in reply], [p["text"] for p in reply])
+        chat = {"title": "Long reply", "model": "m", "messages": [
+            user("Check the stock"), bot("Here is the stock of the shop\n" + FILLER)]}
+        pieces = [p for p in self.passages_of(chat) if p["n"] == 1]
+        self.assertTrue(len(pieces) > 2)
+        self.assertEqual(pieces[0]["find"], pieces[0]["text"])
+        for p in pieces[1:]:
+            self.assertTrue(p["find"].startswith("Here is the stock of the shop\n"), p["find"][:80])
+
+    def test_a_later_piece_of_a_result_carries_the_start_of_the_result(self):
+        chat = {"title": "Ini", "model": "m", "messages": [
+            user("Read the settings"),
+            bot("", [("read_file", {"path": "C:/app/server.ini"})]),
+            step("read_file", "File: C:/app/server.ini\nCharacters 1 to 6200 of 6200.\n\n; file server of the shop\n"
+                 "[server]\n" + FILLER, "Read server.ini", trimmed=True),
+            bot("Read.")]}
+        pieces = [p for p in self.passages_of(chat) if p["step"] == 1]
+        self.assertTrue(len(pieces) > 2)
+        self.assertEqual(pieces[0]["find"], "read_file: C:/app/server.ini\n" + pieces[0]["text"])
+        for p in pieces[1:]:
+            self.assertTrue(p["find"].startswith("read_file: C:/app/server.ini\n; file server of the shop\n[server]\n"),
+                            p["find"][:120])  # the file's own first lines, not the app's lines above them
+            self.assertTrue(p["find"].endswith(p["text"]))
+            self.assertNotIn("file server of the shop", p["text"])
+
+    def test_a_later_piece_of_a_long_message_carries_its_first_line(self):
+        chat = {"title": "Printer", "model": "m", "summary": {"text": "Older part.", "upto": 2}, "messages": [
+            user("Please set up the printer in the office\n" + FILLER), bot("Done."), user("next")]}
+        pieces = [p for p in self.passages_of(chat) if p["n"] == 0]
+        self.assertTrue(len(pieces) > 2)
+        self.assertEqual(pieces[0]["find"], pieces[0]["text"])
+        for p in pieces[1:]:
+            self.assertTrue(p["find"].startswith("Please set up the printer in the office\n"), p["find"][:80])
+
+    def test_context_is_never_longer_than_its_limit(self):
+        chat = {"title": "Long", "model": "m", "summary": {"text": "Older part.", "upto": 1},
+                "messages": [user("word " * 400 + "\n" + FILLER), bot("Done, every word is read.")]}
+        later = [p for p in self.passages_of(chat) if p["n"] == 0][1:]
+        self.assertTrue(later)
+        for p in later:
+            self.assertLessEqual(len(p["context"]), cm.CONTEXT_CHARS + 1)
+            self.assertGreater(len(p["context"]), cm.CONTEXT_CHARS // 2)
+        result = {"title": "Wide", "model": "m", "messages": [
+            user("Read it"), bot("", [("read_file", {"path": "C:/a.txt"})]),
+            step("read_file", ("col " * 100 + "\n") * 2 + FILLER, "Read a.txt", trimmed=True), bot("Read.")]}
+        for p in [p for p in self.passages_of(result) if p["step"] == 1][1:]:
+            self.assertLessEqual(len(p["context"]), cm.CONTEXT_CHARS + 1)
+
+    def test_numbers_made_by_version_39_are_made_again(self):
+        # Review Focus 1. A guard more than a new rule: the keys change with the context, so a chat indexed by
+        # version 39 has numbers under keys that are no longer wanted. They go, the new ones are made, and until
+        # then the lookup answers by words.
+        self.save(index=False)
+        hidden = [p for p in cm.passages(server.STORE.get(self.id)) if p["hidden"]]
+        old = {cm._key("v39 " + p["find"]): fake_embed([p["find"]])[0] for p in hidden}
+        cm._save(self.id, old)
+        cm._vectors.clear()
+        found = cm.auto(self.id, "Which port is 8443 used for, on which host?")
+        self.assertIn("8443", found["text"])
+        made = cm.index(self.id)
+        self.assertEqual(made, len({p["key"] for p in hidden}))
+        self.assertEqual(set(cm._load(self.id)), {p["key"] for p in hidden})
+
+
+class CopyTests(Base):
+    """Spec 040: the same text (a file read twice, a reply saved twice) counts once, the newest copy."""
+
+    LISTING = "Name   Path\n" + FILLER
+
+    def chat_with_copies(self, newer_hidden=True):
+        return {"title": "Shares", "model": "m", "messages": [
+            user("List the shares"),
+            bot("", [("run_command", {"command": "Get-SmbShare", "purpose": "List the shares"})]),
+            step("run_command", self.LISTING, "List the shares", trimmed=True),
+            bot("Listed."),
+            user("List them again"),
+            bot("", [("run_command", {"command": "Get-SmbShare", "purpose": "List the shares again"})]),
+            step("run_command", self.LISTING, "List the shares again", trimmed=newer_hidden),
+            bot("Same as before.")]}
+
+    def test_the_same_text_counts_once_the_newest(self):
+        self.save(self.chat_with_copies(), index=False)
+        pool, sets, counts = cm._looked_in(server.STORE.get(self.id), hidden_only=True)
+        pieces = [p for p in pool if p["step"] in (1, 2)]
+        self.assertTrue(pieces)
+        self.assertEqual({p["step"] for p in pieces}, {2})
+        self.assertEqual(len(pieces), len({p["text"] for p in pieces}))
+        self.assertEqual(counts["rice"], len(pieces))
+
+    def test_a_copy_still_seen_hides_the_older_one(self):
+        # Review Focus 5: the model still has the newer copy; the older hidden one is not news
+        self.save(self.chat_with_copies(newer_hidden=False), index=False)
+        chat = server.STORE.get(self.id)
+        hidden, _, _ = cm._looked_in(chat, hidden_only=True)
+        self.assertFalse([p for p in hidden if p["step"] in (1, 2)])
+        every, _, _ = cm._looked_in(chat, hidden_only=False)
+        self.assertEqual({p["step"] for p in every if p["step"] in (1, 2)}, {2})
+
+
+class FarWordsTests(Base):
+    """Spec 040: in a long chat almost every word of a question is somewhere, rarely, so it weighed a lot against
+    the passage that answers in other words (max_upload_mb = 250: 100% of the word weight alone, 17% in a long
+    chat). Words only far-off passages hold (by meaning) no longer count. Hand-made numbers, no search model."""
+
+    QUESTION = "What is the biggest file someone could ever send or upload to the file server?"
+
+    @staticmethod
+    def at(cos, axis):
+        v = array.array("f", [0.0] * DIMS)
+        v[0], v[axis] = cos, math.sqrt(1 - cos * cos)
+        return v
+
+    def ranked(self, q, far_words=("biggest", "someone", "could", "ever", "send", "upload")):
+        def passage(key, find, n):
+            return {"text": find.split("\n")[-1], "find": find, "key": key, "n": n, "step": n, "head": f"Step {n}",
+                    "hidden": True, "near": []}
+        pool = [passage("A", "read_file: server.ini\nFile: server.ini\n; file server of the shop\nmax_upload_mb = 250", 1)]
+        pool += [passage(f"F{i}", f"{w} news item {i}", 2 + i) for i, w in enumerate(far_words)]
+        pool += [passage(f"S{i}", f"stock item {i} on the shelf", 20 + i) for i in range(40)]
+        vectors = {"A": self.at(0.58, 1)}
+        vectors.update({f"F{i}": self.at(0.05, 2) for i in range(len(far_words))})
+        vectors.update({f"S{i}": self.at(0.10, 3) for i in range(40)})
+        sets = [doc_search.words(p["find"]) for p in pool]
+        counts = {}
+        for ws in sets:
+            for w in ws:
+                counts[w] = counts.get(w, 0) + 1
+        with mock.patch.object(cm, "NEIGHBOURS", 5):
+            return {p["key"]: p for p in cm._ranked(pool, sets, counts, vectors, self.QUESTION, q)}
+
+    def test_rare_words_far_away_do_not_count_against_a_passage(self):
+        a = self.ranked(self.at(1.0, 1))["A"]
+        self.assertEqual(a["words"], 1.0)
+        self.assertTrue(cm.fits(a))
+        without = self.ranked(None)["A"]  # no search model: words only, as before (the far words count)
+        self.assertLess(without["words"], 0.5)
+
+    def test_a_name_far_away_still_marks_its_passage(self):
+        q = self.at(1.0, 1)
+        pool = [{"text": "archive13  25 GB", "find": "archive13  25 GB", "key": "N", "n": 1, "step": 1, "head": "Step 1",
+                 "hidden": True, "near": []}]
+        pool += [{"text": f"stock item {i}", "find": f"stock item {i}", "key": f"S{i}", "n": 2 + i, "step": 2 + i,
+                  "head": "Step", "hidden": True, "near": []} for i in range(10)]
+        vectors = {"N": self.at(0.1, 2)}
+        vectors.update({f"S{i}": self.at(0.5, 3) for i in range(10)})
+        sets = [doc_search.words(p["find"]) for p in pool]
+        counts = {}
+        for ws in sets:
+            for w in ws:
+                counts[w] = counts.get(w, 0) + 1
+        with mock.patch.object(cm, "NEIGHBOURS", 5):
+            ranked = {p["key"]: p for p in cm._ranked(pool, sets, counts, vectors, "How big is archive13?", q)}
+        self.assertTrue(ranked["N"]["named"])
+        self.assertTrue(cm.fits(ranked["N"]))
+
+
+def chapter_chat():
+    """A chat summarised three times (spec 040): two earlier summaries kept as chapters, then the summary."""
+    return {"title": "Office", "model": "m", "messages": [
+        user("Set up the office printer on the network"),                                              # 0
+        bot("", [("run_command", {"command": "Get-Printer", "purpose": "List the printers"})]),
+        step("run_command", "Name  Port\nHP-Office  USB001\n" + filler(300), "List the printers", trimmed=True),
+        bot("The printer HP-Office is on USB001 now."),                                                # 3
+        user("Now update the price list for the shop"),                                                # 4
+        bot("", [("read_file", {"path": "C:/shop/prices.csv"})]),
+        step("read_file", "item,price\nrice,12\ntea,30\n" + filler(400), "Read prices.csv", trimmed=True),
+        bot("Updated: rice 12, tea 30."),                                                              # 7
+        user("Move the website to the new host"),                                                      # 8
+        bot("", [("run_command", {"command": "scp -r site host2:/var/www", "purpose": "Copy the site"})]),
+        step("run_command", "Exit code: 0\nOutput:\nsent 120 files\n" + filler(500), "Copy the site", trimmed=True),
+        bot("The site is on host2 now."),                                                              # 11
+        user("Which tasks are left this week?"),                                                       # 12
+        bot("The backup check is left."),
+    ], "summary": {"text": "Goal: office work. The site moved to host2.", "upto": 12},
+        "chapters": [
+            {"text": "Goal: the office printer. Decided: the printer HP-Office gets the fixed address 10.0.0.77 "
+                     "and stays on the second floor next to the archive cabinet.", "from": 0, "upto": 4},
+            {"text": "Goal: office work. The price list was updated (rice 12, tea 30).\nDecided: prices are "
+                     "rounded to whole dirhams from January on.", "from": 4, "upto": 8}]}
+
+
+class ChapterTests(Base):
+    """Spec 040: each summary a newer one replaced is kept as a chapter, and the chat's memory finds it."""
+
+    def test_every_chapter_is_a_hidden_passage_under_its_head(self):
+        self.save(chapter_chat(), index=False)
+        ps = [p for p in cm.passages(server.STORE.get(self.id)) if p["head"].startswith("Earlier part")]
+        self.assertEqual([p["head"] for p in ps],
+                         ["Earlier part 1 (messages 1–4, step 1), as summarised then",
+                          "Earlier part 2 (messages 5–8, step 2), as summarised then"])
+        for k, p in enumerate(ps, 1):
+            self.assertTrue(p["hidden"])
+            self.assertEqual(p["step"], 0)
+            # searched under its part's name, without the head's message and step numbers (final review)
+            self.assertEqual(p["find"], f"Earlier part {k}, as summarised then\n" + p["text"])
+            self.assertEqual(p["chapter"], k)
+        self.assertEqual([p["n"] for p in ps], [0, 4])
+        chat = chapter_chat()
+        chat["chapters"][0].update(upto=1)
+        chat["chapters"][1].update(**{"from": 1})
+        self.save(chat, index=False)
+        first = [p for p in cm.passages(server.STORE.get(self.id)) if p["head"].startswith("Earlier part 1")]
+        self.assertEqual(first[0]["head"], "Earlier part 1 (message 1, no steps), as summarised then")
+
+    def test_a_decision_only_a_chapter_holds_is_brought_back(self):
+        self.save(chapter_chat())
+        question = "Which fixed address does the printer HP-Office have, and on which floor is it?"
+        chat = server.STORE.get(self.id)
+        chat["messages"].append(user(question))
+        self.save(chat)
+        found = cm.auto(self.id, question)
+        self.assertIn("10.0.0.77", found["text"])
+        self.assertIn("Earlier part 1 (messages 1–4, step 1), as summarised then:", found["text"])
+
+    def test_recall_finds_a_chapters_line_as_it_is_written(self):
+        self.save(chapter_chat())
+        out = cm.recall({"query": "rounded to whole dirhams"}, self.id)["content"]
+        self.assertIn("Earlier part 2 (messages 5–8, step 2), as summarised then, line 2:", out)
+        self.assertIn("Decided: prices are rounded to whole dirhams from January on.", out)
+
+    def test_the_chapter_list(self):
+        self.save(chapter_chat(), index=False)
+        text = cm.chapter_list(self.id)
+        self.assertTrue(text.startswith("\n\nParts of this chat that were summarised before (each one's summary "
+                                        "is saved: recall finds it by its words):\n"), text[:120])
+        self.assertIn("Part 1, messages 1–4, step 1: Set up the office printer on the network", text)
+        self.assertIn("Part 2, messages 5–8, step 2: Now update the price list for the shop", text)
+        self.assertEqual(cm.chapter_list("nochat00"), "")
+        chat = chapter_chat()
+        del chat["chapters"]
+        self.save(chat, index=False)
+        self.assertEqual(cm.chapter_list(self.id), "")
+
+    def test_the_chapter_list_is_short_also_for_many_parts(self):
+        msgs = []
+        for i in range(30):
+            msgs += [user(f"Task number {i}: " + "word " * 40), bot(f"Done {i}.")]
+        chapters = [{"text": f"Summary {i}", "from": 2 * i, "upto": 2 * i + 2} for i in range(25)]
+        self.save({"title": "Many", "model": "m", "messages": msgs, "summary": {"text": "S", "upto": 52},
+                   "chapters": chapters}, index=False)
+        text = cm.chapter_list(self.id)
+        self.assertIn("(and 5 older parts)", text)
+        self.assertNotIn("Part 5,", text)
+        self.assertIn("Part 6, messages 11–12, no steps: Task number 5: word word", text)
+        self.assertIn("Part 25,", text)
+        self.assertLessEqual(len(text), cm.CHAPTER_CHARS)
+        parts = [line for line in text.split("\n") if line.startswith("Part ")]
+        self.assertEqual(len(parts), cm.CHAPTER_LINES)
+        for line in parts:
+            self.assertLessEqual(len(line.split(": ", 1)[1]), 70, line)
+
+    def test_the_model_reads_the_chapter_list_after_the_step_list(self):
+        t.save_settings({"access": {"read": True, "web": False, "write": False, "commands": False}})
+        chat = self.save(chapter_chat(), index=False)
+        outline = [{"role": m["role"], "tool_name": m.get("tool_name", ""), "label": m.get("label", "")}
+                   for m in chat["messages"][:12]]
+        data = {"model": "m", "tools": True, "chat": self.id, "messages": chat["messages"][12:],
+                "summary": {"text": chat["summary"]["text"], "outline": outline}}
+        system = server.chat_payload(dict(data))["messages"][0]["content"]
+        self.assertIn("Steps you took in that earlier part.", system)
+        self.assertIn("Parts of this chat that were summarised before", system)
+        self.assertLess(system.index("Steps you took"), system.index("Parts of this chat"))
+        self.assertEqual(server.chat_payload(dict(data))["messages"][0]["content"], system, "the same every time")
+        plain = server.chat_payload(dict(data, tools=False))["messages"][0]["content"]
+        self.assertNotIn("Parts of this chat that were summarised before", plain)
+
+
+
+def repeating_chapters_chat():
+    """Spec 040 review (13 Dec 2026): each summary is made from the one before, so later chapters repeat earlier
+    ones. Six chapters say the printer's address again; the step result holds the details."""
+    messages = [user("Set up the office printer HP-Office on the network"),                            # 0
+                bot("", [("run_command", {"command": "Get-Printer HP-Office", "purpose": "Read the printer"})]),
+                step("run_command", "Printer HP-Office\nFixed address 10.0.0.77\nPort 9100\nDriver PCL6\n"
+                     + filler(300), "Read the printer", trimmed=True),
+                bot("Done.")]
+    for k in range(6):
+        messages += [user(f"Check shelf {k}"), bot("Checked.")]
+    said = "Goal: office work. Decided: the printer HP-Office has the fixed address 10.0.0.77."
+    ends = [4, 6, 8, 10, 12, 14]
+    chapters = [{"text": f"{said}\nShelf {k} was checked.", "from": ([0] + ends)[k], "upto": ends[k]} for k in range(6)]
+    return {"title": "Office", "model": "m", "messages": messages + [user("And now?"), bot("The backup.")],
+            "summary": {"text": said, "upto": 14}, "chapters": chapters}
+
+
+class ReviewTests(Base):
+    """Spec 040's final review: what chats summarised many times bring back."""
+
+    def ask(self, text):
+        chat = server.STORE.get(self.id)
+        chat["messages"].append(user(text))
+        self.save(chat, index=False)
+        return cm.auto(self.id, text)
+
+    def test_copies_of_a_decision_in_later_chapters_take_one_place_the_oldest(self):
+        self.save(repeating_chapters_chat(), index=False)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        found = self.ask("Which fixed address does the printer HP-Office have?")
+        self.assertEqual(found["text"].count("Earlier part"), 1, found["text"])
+        self.assertIn("Earlier part 1 (", found["text"])
+        self.assertIn("Port 9100", found["text"], "the step result with the details still comes back")
+        told = cm.recall({"query": "what was decided about the office printer and its fixed address"}, self.id)["content"]
+        self.assertEqual(told.count("Earlier part"), 1, told)
+
+    def test_recall_shows_a_line_of_the_earlier_summaries_once_where_it_first_was(self):
+        self.save(repeating_chapters_chat(), index=False)
+        lines = [g for g in cm._lines(server.STORE.get(self.id), "10.0.0.77") if g.startswith("Earlier part")]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("Earlier part 1 ("), lines[0])
+        shelves = [g for g in cm._lines(server.STORE.get(self.id), "shelf") if g.startswith("Earlier part")]
+        self.assertEqual(len(shelves), 6, "lines that differ are all kept")
+
+    def test_the_numbers_in_a_chapters_head_do_not_answer_a_question(self):
+        # "Earlier part 2 (messages 1202–1350, no steps)": "Did invoice 1350 get paid by the customer?" brought back
+        # that part's price list, by its head's number alone.
+        messages = []
+        for i in range(700):
+            messages += [user(f"Shelf {i} is checked"), bot("Noted.")]
+        self.save({"title": "Shop", "model": "m", "messages": messages,
+                   "summary": {"text": "Goal: shop work.", "upto": 1350},
+                   "chapters": [{"text": "Goal: the shelves. All shelves were checked.", "from": 0, "upto": 1201},
+                                {"text": "Goal: the price list of the shop. Decided: prices are rounded to "
+                                         "whole dirhams (rice 12, tea 30, flour 9), the old list is kept next to "
+                                         "the new one, and the new prices count from January on.",
+                                 "from": 1201, "upto": 1350}]}, index=False)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        self.assertIn("(messages 1202–1350", cm._chapters(server.STORE.get(self.id))[1]["head"], "the head still says it")
+        self.assertEqual(self.ask("Did invoice 1350 get paid by the customer?")["text"], "")
+
+    def test_a_name_only_in_the_start_of_a_result_names_its_first_piece_only(self):
+        # A later piece of a result carries the result's first lines; a name there is not the piece's own.
+        self.save({"title": "Logs", "model": "m", "messages": [
+            user("Read the report"), bot("", [("read_file", {"path": "C:/r/report.txt"})]),
+            step("read_file", "Report r58m31xq7tz of the night shift\n" + filler(500) + "\n" + filler(600),
+                 "Read report.txt", trimmed=True),
+            bot("Read it."), user("thanks")]}, index=False)
+        self.embedded.side_effect = t.ToolError("Ollama is not running")
+        ranked = cm.search(self.id, "what is r58m31xq7tz?", hidden_only=True)
+        self.assertGreater(len([p for p in ranked if p["step"] == 1]), 1, "the result has several pieces")
+        named = [p for p in ranked if p["named"]]
+        self.assertEqual(len(named), 1, [p["text"][:40] for p in named])
+        self.assertIn("r58m31xq7tz", named[0]["text"])
+
+
+class BenchTests(Base):
+    """What Chat Memory Bench 1.0 found (13 Dec 2026)."""
+
+    def test_a_piece_that_says_the_words_itself_comes_before_pieces_that_borrow_them(self):
+        # "Is encryption switched on for the vault server?" The later pieces of vault.ini carry its first lines
+        # ("; archive server of the office", "[server]") in front, so they held "vault" and "server" as fully as
+        # the piece with "tls = on", ranked above it by meaning with bge-m3 (0.58 against 0.57), and took both
+        # places of the step: the answer was in no version 40 run, in all of version 39's.
+        ini = ("; archive server of the office\n[server]\nhost = vault.example\ntls = on\n"
+               + "\n".join(f"share{i:02d} = E:\\archive\\dept{i:02d} ; read-write for group dept{i:02d}"
+                           for i in range(60)))
+        chat = {"title": "Vault", "model": "m", "summary": {"text": "Goal: the vault.", "upto": 4}, "messages": [
+            user("Read the settings."), bot("", [("read_file", {"path": "C:/work/vault/vault.ini"})]),
+            step("read_file", ini, "Read vault.ini"), bot("Read."), user("thanks")]}
+        question = "Is encryption switched on for the vault server?"
+        pool, sets, counts = cm._looked_in(chat, hidden_only=True)
+        self.assertGreater(len([p for p in pool if p["step"] == 1]), 2, "the file is in several pieces")
+        q = array.array("f", [1.0, 0.0])
+
+        def toward(m):
+            return array.array("f", [m, math.sqrt(1 - m * m)])
+        vectors = {p["key"]: toward(0.20 if p["step"] == 0 else 0.57 if "tls = on" in p["text"] else 0.58)
+                   for p in pool}
+        ranked = [p for p in cm._ranked(pool, sets, counts, vectors, question, q) if p["step"] == 1]
+        self.assertIn("tls = on", ranked[0]["text"])
 
 
 if __name__ == "__main__":

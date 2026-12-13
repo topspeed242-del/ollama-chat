@@ -269,6 +269,8 @@ button { cursor: pointer; }
 /* spec 012: where the model's memory switches from the summary to the messages themselves */
 .summary-line { margin: 6px 0; padding: 10px 0; border-block: 1px dashed color-mix(in srgb, var(--line) 80%, transparent); }
 .summary-line summary { font-size: var(--fs-sm); color: var(--muted); cursor: pointer; width: fit-content; }
+/* spec 040: each earlier part's own summary, under the newest one */
+.summary-line .summary-part { margin: 14px 0 2px; font-size: var(--fs-sm); color: var(--muted); }
 
 .retry-row {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;

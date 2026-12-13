@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "39";
+  const PAGE_VERSION = "40";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -3011,7 +3011,7 @@
       if (!text || state.busy) return;
       if (state.chat !== chat || chat.messages[at] !== m) { back(); return; }
       chat.messages.splice(at);
-      if (chat.summary && chat.summary.upto > at) delete chat.summary;
+      Budget.cutSummary(chat, at);  // spec 040: the chapter before the cut, if any, is the summary again
       const edited = Object.assign({}, m, { content: text, at: Date.now() });
       delete edited.recalled;  // spec 039: the chat's memory is asked again, for the new text
       chat.messages.push(edited);
@@ -4534,7 +4534,7 @@
     const showModel = new Set(chat.messages.filter((m) => m.role === "assistant" && m.model).map((m) => m.model)).size > 1;
     const upto = summaryStart(chat);
     chat.messages.forEach((m, i) => {
-      if (upto && i === upto) els.messages.append(summaryDivider(chat.summary.text));
+      if (upto && i === upto) els.messages.append(summaryDivider(chat.summary, chat.chapters));
       if (m.role === "user") {
         if (!m.resume) els.messages.append(userNode(m));  // spec 025: the note to carry on is for the model only
         if (m.recalled && m.recalled.text) els.messages.append(recalledLine(m.recalled));  // spec 039
@@ -5357,6 +5357,7 @@
       // came first: this one no longer fits the chat and is not used (code review, 12 Dec 2026: it hid the
       // owner's new question and steps in the middle of the next reply). Messages added at the end change nothing.
       if (chat.messages[keep] !== first || chat.summary !== before) return false;
+      Budget.keepChapter(chat);  // spec 040: the summary it replaces is kept as a chapter
       chat.summary = { text: res.summary, upto: keep };
       // the room is emptier now: worked out from the text until the next reply is counted by the engine
       chat.used = Budget.rough(chat, fixedCost(chat));
@@ -5387,12 +5388,21 @@
   }
 
   // The line in the chat where the model's memory switches from the summary to the messages themselves.
-  function summaryDivider(text) {
+  // Spec 040: the summary, and below it each earlier part's own summary (chapters), newest first.
+  function summaryDivider(summary, chapters) {
+    const parts = Array.isArray(chapters) ? chapters : [];
+    const count = parts.length ? " · " + parts.length + " earlier part" + (parts.length === 1 ? "" : "s") : "";
     const box = el("details", "summary-line");
-    box.append(el("summary", null, "Earlier part summarised for the model · show summary"));
-    const body = el("div", "thinking-text", text);
+    box.append(el("summary", null, "Earlier part summarised for the model" + count + " · show summary"));
+    const body = el("div", "thinking-text", summary.text);
     body.dir = "auto";
     box.append(body);
+    for (const part of parts.slice().reverse()) {
+      box.append(el("p", "summary-part", "Messages " + (part.from + 1) + "–" + part.upto));
+      const text = el("div", "thinking-text", part.text);
+      text.dir = "auto";
+      box.append(text);
+    }
     return box;
   }
 
@@ -5541,8 +5551,7 @@
     // on): kept, it came back in the middle of the new reply and hid the owner's question and the new steps
     // (code review, 12 Dec 2026). As after Edit, the engine's last count covered what is gone: worked out again.
     const last = chat.messages.length - 1;
-    const dropped = !!chat.summary && chat.summary.upto > last;
-    if (dropped) delete chat.summary;
+    const dropped = Budget.cutSummary(chat, last);  // spec 040: the chapter before it, if any, is the summary again
     if (dropped || chat.messages.length < was) {
       chat.used = Budget.rough(chat, fixedCost(chat));
       chat.counted = chat.messages.length;
