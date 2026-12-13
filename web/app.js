@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "40";
+  const PAGE_VERSION = "40.1";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -5343,7 +5343,7 @@
   // a model on this PC summarise everything before them, together with any earlier summary.
   async function compactChat(chat, model, room, signal, error) {
     const from = summaryStart(chat);
-    const keep = Budget.pickKeep(chat, room);
+    const keep = Budget.pickKeep(chat, room, fixedCost(chat));
     if (keep < 0) return false;  // nothing old enough to summarise
     const first = chat.messages[keep], before = chat.summary;  // where the kept part starts, and what it follows
     const sameChat = () => state.chat === chat;

@@ -352,6 +352,23 @@ test("2: Try again before the summary's end brings back the chapter before it (s
   assert.ok(seen.length && seen.every(Boolean), "every request had the owner's task");
 });
 
+test("2: a large app part still lets the older exchange be summarised (bug summary-keeps-too-much)", async () => {
+  // 13 Dec 2026: 16,384 tokens of room, 8,322 of them the app's instructions and tools. All messages after the
+  // summary fit in a third of the room, so compactChat sent nothing and the page said the chat could not be
+  // summarised, while the chat stayed over 70%.
+  const server = summaries();
+  const p = makePage({ room: 16384, hooks: { api: server.api } });
+  const chat = { id: "c1", title: "Long chat", model: "m", fixed: 8322, summary: { text: "Earlier", upto: 2 },
+    messages: [user("old"), bot("old"), user("go"), bot("a".repeat(5779)), user("go"), bot("b".repeat(2901))] };
+  p.state.chat = chat;
+  const run = p.compactChat(chat, "m", 16384);
+  assert.equal(server.calls.length, 1, "the older exchange was sent to be summarised");
+  assert.equal(server.calls[0].body.messages.length, 2);
+  server.calls[0].answer({ summary: "Earlier, and the first go" });
+  assert.equal(await run, true);
+  assert.deepEqual(chat.summary, { text: "Earlier, and the first go", upto: 4 });
+});
+
 test("2: a second summary keeps the first one as a chapter (spec 040)", async () => {
   const server = summaries();
   const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api } });

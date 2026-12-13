@@ -142,10 +142,14 @@
   // Where the messages that stay as they are begin: the newest ones that fit in about a third of the room,
   // starting at a message the user wrote. What lies between the summary and that point gets summarised.
   // -1: nothing is old enough.
-  function pickKeep(chat, room) {
+  // `base`: the app's own instructions and tools. Bug summary-keeps-too-much (13 Dec 2026): with 8,322 of 16,384
+  // tokens taken by them, a third of the room kept everything after the summary, so nothing was summarised and
+  // the chat stayed over AFTER_REPLY. The kept messages get at most what is left of half the room after them.
+  function pickKeep(chat, room, base = 0) {
     const msgs = chat.messages, from = summaryStart(chat);
+    const most = Math.min(room * KEEP, Math.max(0, room * TRIM_TO - (base > 0 ? base : 0)));
     let keep = msgs.length, size = 0;
-    while (keep > from && size + messageTokens(msgs[keep - 1]) < room * KEEP) size += messageTokens(msgs[--keep]);
+    while (keep > from && size + messageTokens(msgs[keep - 1]) < most) size += messageTokens(msgs[--keep]);
     while (keep < msgs.length && msgs[keep].role !== "user") keep++;
     if (keep >= msgs.length) {
       // the newest exchange alone is big: keep it whole, from the user's last message

@@ -142,6 +142,23 @@ test("the newest third of the room is kept through a summary, from a message of 
   assert.equal(B.pickKeep(chat, 16000), 14);
 });
 
+test("the app's own part leaves less room for the kept messages (bug summary-keeps-too-much)", () => {
+  // 13 Dec 2026: a Coder with 16,384 tokens of room; the app's instructions and tools took 8,322. Everything after
+  // the summary fit in a third of the room, so nothing was summarised and the chat stayed over 70%.
+  const messages = [];
+  for (let i = 0; i < 4; i++) messages.push(user("q".repeat(5000)), bot("a".repeat(5000)));  // 862 tokens each
+  const chat = { messages };
+  assert.equal(B.pickKeep(chat, 16384), 2);           // no app part given: a third of the room, as before
+  assert.equal(B.pickKeep(chat, 16384, 200), 2);      // a small app part changes nothing
+  assert.equal(B.pickKeep(chat, 16384, 4300), 4);     // half the room less 4,300: four messages fit
+  assert.equal(B.pickKeep(chat, 16384, 8322), 6);     // more than half the room: only the newest exchange stays
+  // the case seen: a summary, then two short questions with long answers that all fit in a third of the room
+  const seen = { summary: { text: "s", upto: 2 },
+    messages: [user("old"), bot("old"), user("go"), bot("a".repeat(5779)), user("go"), bot("b".repeat(2901))] };
+  assert.equal(B.pickKeep(seen, 16384), -1);
+  assert.equal(B.pickKeep(seen, 16384, 8322), 4);     // the first exchange after the summary can now be summarised
+});
+
 test("results of earlier steps leave first, oldest first, the newest two stay", () => {
   const chat = { messages: [user("go"), bot(""), step(35000), bot(""), step(3500), bot(""), step(35000), bot(""), step(35000), bot("done")] };
   assert.equal(gain(step(35000)), 5866);
