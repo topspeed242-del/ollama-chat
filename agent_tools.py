@@ -26,6 +26,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -2339,26 +2340,37 @@ def run_powershell(command: str, folder: str, key: str = "") -> dict:
                "$Error.Clear(); $global:LASTEXITCODE = 0; & $sb; $ok = $?; $code = $LASTEXITCODE; "
                "if ($code) { exit $code } elseif (-not $ok) { exit 1 } elseif ($Error.Count -gt 0) { exit 97 }")
     argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", wrapper]
+    # Bug command-pipe-hang (13 Dec 2026): the output goes to a file, not a pipe, and the step waits for the
+    # command's own process. A program the command started (adb's server) may keep the output open; nothing
+    # waits on it. With a pipe the step waited until that program ended: 2,525 s for adb.
+    output = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, stdout=output,
                                 stderr=subprocess.STDOUT, env=dict(os.environ, OLLAMA_CHAT_COMMAND=command),
                                 creationflags=0x08000000 if os.name == "nt" else 0)
     except OSError as exc:
+        output.close()
         return {"ok": False, "content": f"The command could not be started ({exc}).", "label": "The command could not start"}
     with _lock:
         _running[key] = proc
     timed_out = False
     try:
-        out, _ = proc.communicate(timeout=COMMAND_SECONDS)
+        proc.wait(timeout=COMMAND_SECONDS)
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_tree(proc.pid)
-        out, _ = proc.communicate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass  # still ending: what it wrote so far is read below
     finally:
         with _lock:
             _running.pop(key, None)
             stopped = key in _stopped
             _stopped.discard(key)
+    with output:
+        output.seek(0)
+        out = output.read()
     text = (out or b"").decode("utf-8", "replace").replace("\r\n", "\n").strip()
     if len(text) > COMMAND_CHARS:
         text = text[:8000] + "\n[... the middle of the output was left out ...]\n" + text[-4000:]

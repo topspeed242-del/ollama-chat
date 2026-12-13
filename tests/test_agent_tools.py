@@ -536,6 +536,25 @@ class CommandTests(Base):
         self.assertIn("stopped after 2 seconds", ran["content"])
         self.assertNotIn("finished", ran["content"])
 
+    def test_program_left_running_does_not_hold_the_step(self):
+        # Bug command-pipe-hang (13 Dec 2026): `adb start-server` left adb's server running with the command's
+        # output open, and the step waited 2,525 s. The step ends when the command ends.
+        old = t.COMMAND_SECONDS
+        t.COMMAND_SECONDS = 6
+        command = ("$psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', "
+                   "'-NoProfile -Command Start-Sleep -Seconds 25'; $psi.UseShellExecute = $false; "
+                   "$psi.CreateNoWindow = $true; [void][System.Diagnostics.Process]::Start($psi); "
+                   "Write-Output 'helper started'")
+        try:
+            asked = self.tool("run_command", command=command)
+            began = time.monotonic()
+            ran = t.answer_command(asked["approval"], True)
+        finally:
+            t.COMMAND_SECONDS = old
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertTrue(ran["ok"], ran["content"][:300])
+        self.assertIn("helper started", ran["content"])
+
 
 class CommandErrorTests(Base):
     """3 Dec 2026: an error printed with exit code 0 counts as failed; an unreadable command says so plainly."""
