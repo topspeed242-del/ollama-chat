@@ -20,6 +20,7 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import itertools
 import http.client
 import json
 import logging
@@ -893,7 +894,9 @@ def night_tick(now=None, quiet=None) -> bool:
         return False  # asked while the card was read
     _night_on = now.date().isoformat()
     log.info("night tidy-up begins")
-    for line in night_work(lambda: _replying > 0 or _asked_at != began):
+    # Anything asked, a reply, or the end of the night window stops it before its next step (final review).
+    for line in night_work(lambda: _replying > 0 or _asked_at != began
+                           or not tidy.night_open(datetime.now(), FORCE_NIGHT)):
         log.info("night tidy-up: %s", line)
     log.info("night tidy-up ends")
     return True
@@ -1179,7 +1182,10 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
     # files is still such a chat after a handoff, whatever the new chat holds.
     before = handoff_part(STORE.handoff_of(data.get("chat")) or data.get("handoff"))  # the saved one wins
     history = before["outline"] + earlier["outline"] + data["messages"]
-    pinned = pins_note(clean_pins(data.get("pins")))  # spec 042 FR-3: the owner's pinned facts, every request
+    pins = clean_pins(data.get("pins"))
+    pinned = pins_note(pins)  # spec 042 FR-3: the owner's pinned facts, every request
+    if pins and (data.get("pins_private") is True or STORE.owned_of(data.get("chat"), "pins_private")):
+        history = [PINS_PRIVATE] + history  # pinned while the chat was private: the pins still are
     settings = agent_tools.load_settings()
     cloud = is_cloud(model)
     if not cloud:  # the chat's own folders (a cloud model is told about none)
@@ -1385,6 +1391,19 @@ def clean_pins(raw) -> list[str]:
         out.append(text)
         used += len(text)
     return out
+
+
+# Spec 042 (final review): a pin saved while its chat counted as private keeps the chat private for the cloud and
+# the web, also after the private step is edited away or the chat is forked before it. In the history it counts as
+# a step that read a file.
+PINS_PRIVATE = {"role": "tool", "tool_name": "read_file", "ok": True, "content": "",
+                "label": "Pinned while the chat held private material"}
+
+
+def pins_private_now(chat: dict) -> bool:
+    """Whether a saved chat counts as private now: its steps, or the outline its handoff brought."""
+    h = chat.get("handoff") if isinstance(chat.get("handoff"), dict) else {}
+    return agent_tools.chat_kind((h.get("outline") or []) + (chat.get("messages") or []))[0]
 
 
 def pins_note(pins: list[str]) -> str:
@@ -1707,8 +1726,6 @@ def write_note(source: dict, gone=None, quiet: bool = False) -> dict:
                           HANDOFF_TOKENS, 2 * HANDOFF_CHARS, quiet=quiet)
         if "error" in note:
             return note
-        if gone is not None and gone():
-            return {"error": "Cancelled."}  # Cancel while the model wrote (review of spec 041)
         text = note["summary"]
         if len(text) > HANDOFF_CHARS:  # a note that ran long ends at the end of a line
             cut = text[:HANDOFF_CHARS]
@@ -1717,7 +1734,12 @@ def write_note(source: dict, gone=None, quiet: bool = False) -> dict:
         out = {"text": text, "upto": len(messages), "at": int(time.time() * 1000), "model": note["model"],
                "mark": ready_mark(messages, len(messages))}
         if source.get("id"):
+            # A whole note is kept as the ready note even when its caller went away meanwhile (a request came,
+            # or Cancel): a Continue waiting for it uses it (final review of spec 042). A note cut off between
+            # its pieces never gets here.
             STORE.set_owned(source["id"], ready=out)
+        if gone is not None and gone():
+            return {"error": "Cancelled."}  # Cancel while the model wrote (review of spec 041)
         return dict(out, asked=note["asked"])
 
 
@@ -1871,6 +1893,8 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
             "parent": source["id"], "handoff": handoff}
     if source.get("pins"):
         chat["pins"] = list(source["pins"])  # spec 042 FR-3
+        if source.get("pins_private"):
+            chat["pins_private"] = True
     return {"chat": chat, "carry_on": carries_on(source)}
 
 
@@ -1938,7 +1962,9 @@ def merge_chats(a: dict, b: dict, new_id: str, gone=None) -> dict:
                "line": line[:chat_memory.LINE_MOST]}
     if notes:
         handoff["notes"] = notes
-    left = chat_memory.left_out(text, chat_memory.fact_lines(a) + chat_memory.fact_lines(b))
+    fa, fb = chat_memory.fact_lines(a), chat_memory.fact_lines(b)
+    both = [x for pair in itertools.zip_longest(fa, fb) for x in pair if x is not None]  # each chat in turn
+    left = chat_memory.left_out(text, both)
     if left:
         handoff["left_out"] = left
     bare = lambda t: t[len(CONTINUED):] if t.startswith(CONTINUED) else t  # noqa: E731
@@ -1949,6 +1975,8 @@ def merge_chats(a: dict, b: dict, new_id: str, gone=None) -> dict:
     pins = clean_pins((a.get("pins") or []) + (b.get("pins") or []))
     if pins:
         chat["pins"] = pins
+        if a.get("pins_private") or b.get("pins_private"):
+            chat["pins_private"] = True
     return {"chat": chat}
 
 
@@ -2119,6 +2147,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
     pins = clean_pins(data.get("pins"))
     if pins:
         out["pins"] = pins  # spec 042 FR-3
+        if data.get("pins_private") is True:
+            out["pins_private"] = True
     ready = clean_ready(data.get("ready"), messages)
     if ready:
         out["ready"] = ready  # spec 042 FR-2: written by the server only (Store.put keeps the stored one)
@@ -2178,6 +2208,8 @@ def fork_chat(source: dict, upto, kind: str, new_id: str) -> dict:
         out["handoff"] = json.loads(json.dumps(source["handoff"]))
     if source.get("pins"):
         out["pins"] = list(source["pins"])  # spec 042 FR-3
+        if source.get("pins_private"):
+            out["pins_private"] = True
     if source.get("summary"):
         out["summary"] = dict(source["summary"])
         if source.get("chapters"):
@@ -2196,7 +2228,7 @@ class Store:
         self.owned: dict[str, dict] = {}  # spec 042: the fields only the server writes (OWNED), as saved
         self.shape: dict[str, dict] = {}  # spec 042: each chat's message count and summary, for the background work
 
-    OWNED = ("ready", "night")
+    OWNED = ("ready", "night", "pins_private")
 
     def _keep(self, index: dict, chat: dict) -> None:
         index[chat["id"]] = self._meta(chat)
@@ -2261,6 +2293,7 @@ class Store:
         chat = clean_chat(chat_id, data)
         if chat is None:
             return False
+        raised = chat.get("pins_private") is True  # the page (or a chat made from one) may raise it, never clear it
         for key in self.OWNED:
             chat.pop(key, None)  # spec 042: never from the page
         swapped = None
@@ -2278,6 +2311,10 @@ class Store:
                                 handoff=stored)
                 else:
                     chat.pop("handoff", None)
+            if chat.get("pins") and (raised or chat.get("pins_private") or pins_private_now(chat)):
+                chat["pins_private"] = True
+            else:
+                chat.pop("pins_private", None)
             tmp = self._path(chat_id) + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(chat, f, ensure_ascii=False)
@@ -2358,6 +2395,17 @@ class Store:
             except OSError:
                 return None
             return (self.owned.get(chat_id) or {}).get("ready")
+
+    def owned_of(self, chat_id, key: str):
+        """A field only the server writes, of a saved chat; None when there is none."""
+        if not isinstance(chat_id, str) or not chat_id:
+            return None
+        with self.lock:
+            try:
+                self._load()
+            except OSError:
+                return None
+            return (self.owned.get(chat_id) or {}).get(key)
 
     def night_of(self, chat_id) -> dict | None:
         """Spec 042: what the night tidy-up did to a chat's summary, or None."""

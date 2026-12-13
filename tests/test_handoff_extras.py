@@ -325,6 +325,32 @@ class ReadyTests(NoteBase):
         self.assertEqual(len(asked), 1)  # the second piece was never asked for
         self.assertNotIn("ready", server.STORE.get(LONG["id"]))
 
+    def test_continue_while_a_ready_note_is_written_uses_that_note(self):
+        self.keep(LONG)
+        asked, started, release, out = [], threading.Event(), threading.Event(), {}
+
+        def slow():
+            started.set()
+            release.wait(5)
+
+        def go():
+            out["answer"] = FakeRequest("/api/continue", {"chat": LONG["id"]}).go()
+
+        with mock.patch.object(server, "ollama", engine(asked=asked, on_chat=slow)), \
+                mock.patch.object(server, "room_for", return_value=65536), mock.patch.object(cm, "start_index"):
+            tick = threading.Thread(target=server.ready_tick)
+            tick.start()
+            self.assertTrue(started.wait(5))
+            cont = threading.Thread(target=go)
+            cont.start()
+            time.sleep(0.3)  # Continue now waits for the note being written
+            release.set()
+            tick.join(5)
+            cont.join(5)
+        self.assertEqual(out["answer"][0], 200, out["answer"])
+        self.assertEqual(out["answer"][1]["chat"]["handoff"]["text"], "READY")
+        self.assertEqual([p for p, _ in asked if p == "api/chat"], ["api/chat"])  # one note, used by both
+
     def test_polls_do_not_count_as_asked(self):
         self.idle.stop()
         server.mark_asked()
@@ -354,6 +380,11 @@ class ReadyTests(NoteBase):
             time.sleep(0.01)
         loop.stop()
         self.assertGreaterEqual(len(calls), 3)
+
+
+MAIL_FOR_PINS = {"id": "bbbb0005", "title": "Mail", "model": "qwen", "messages": [
+    said("Set up the mail please"), {"role": "assistant", "content": "On it."},
+    {"role": "assistant", "content": "Mail works now."}], "pins": ["Seat 12A"]}
 
 
 class PinTests(NoteBase):
@@ -404,6 +435,33 @@ class PinTests(NoteBase):
         with self.assertRaises(server.Refused):
             server.chat_payload(self.ask(model=CLOUD, messages=private))
         self.assertIsNotNone(server.chat_payload(self.ask(model=CLOUD)))  # a chat that may go, goes with its pins
+
+    def test_pins_from_a_private_chat_stay_private_after_a_fork_or_an_edit(self):
+        cid = "bbbb0006"
+        private = dict(copy.deepcopy(MAIL_FOR_PINS), id=cid, messages=MAIL_FOR_PINS["messages"] + [READ],
+                       pins=["listen_port = 7443"])
+        self.assertTrue(self.keep(private)["pins_private"])
+        ask = lambda chat_id, **more: dict({"model": CLOUD, "messages": [said("go on")], "tools": True,  # noqa: E731
+                                            "pins": ["listen_port = 7443"], "chat": chat_id}, **more)
+        edited = dict(copy.deepcopy(private), messages=MAIL_FOR_PINS["messages"][:2], pins_private=False)
+        self.keep(edited)  # the owner edited an earlier message: the private step is gone, the pin is not
+        self.assertTrue(server.STORE.get(cid)["pins_private"], "the page cannot clear it")
+        with self.assertRaises(server.Refused):
+            server.chat_payload(ask(cid))
+        fork = server.fork_chat(server.STORE.get(cid), 1, "fork", "dddd5555")
+        self.assertTrue(fork["pins_private"])
+        self.keep(fork)
+        with self.assertRaises(server.Refused):
+            server.chat_payload(ask("dddd5555"))
+        with self.assertRaises(server.Refused):  # a chat not saved yet says so itself
+            server.chat_payload(ask("ffff0009", pins_private=True))
+        with mock.patch.object(server, "ollama", model_answers("NOTE")):
+            self.assertTrue(server.continue_chat(server.STORE.get(cid), "dddd6666")["chat"]["pins_private"])
+        self.keep(dict(copy.deepcopy(edited), pins=[]))  # no pins left: nothing to keep private
+        self.assertNotIn("pins_private", server.STORE.get(cid))
+        clean = self.keep(dict(copy.deepcopy(MAIL_FOR_PINS), id="bbbb0007"))
+        self.assertNotIn("pins_private", clean)
+        self.assertIsNotNone(server.chat_payload(ask("bbbb0007")))
 
 
 class BriefTests(NoteBase):
@@ -521,6 +579,16 @@ class NightTests(NoteBase):
             self.save(night_tidy=False)
             self.assertFalse(server.night_tick(night + later(days=2), quiet=lambda: True))
         self.assertEqual(len(ran), 2)
+
+    def test_the_tidy_up_stops_at_six(self):
+        seen = []
+        with mock.patch.object(server, "night_work", lambda stop: seen.append(stop()) or []), \
+                mock.patch.object(server, "datetime") as clock:
+            clock.now.return_value = datetime.datetime(2026, 12, 14, 5, 30)
+            self.assertTrue(server.night_tick(datetime.datetime(2026, 12, 14, 5, 30), quiet=lambda: True))
+            clock.now.return_value = datetime.datetime(2026, 12, 14, 6, 1)
+            self.assertTrue(server.night_tick(datetime.datetime(2026, 12, 15, 5, 59), quiet=lambda: True))
+        self.assertEqual(seen, [False, True])  # past 06:00 the next step does not start
 
     def test_the_work_comes_in_order_and_stops_when_asked(self):
         self.keep(SMALLER)
@@ -641,6 +709,14 @@ class MergeTests(NoteBase):
         self.assertLessEqual(len(parts[0].split(":\n", 1)[1]), server.MERGE_PART)
         self.assertTrue(parts[0].endswith(("w" * 60)))  # cut at a line end
         self.assertLessEqual(len(chat["handoff"]["text"]), server.HANDOFF_MOST)
+
+    def test_the_left_out_list_has_lines_of_both_chats(self):
+        many = dict(copy.deepcopy(MAIL), id="bbbb0008", title="Many",
+                    messages=[said(f"set port_{i} = {7000 + i} in cfg_{i}.ini") for i in range(50)])
+        one = dict(copy.deepcopy(MAIL), id="bbbb0009", title="One", messages=[said("smtp_port = 2525 in mail.ini")])
+        left = self.merged(many, one)["chat"]["handoff"]["left_out"]
+        self.assertEqual(len(left), 40)
+        self.assertTrue(any("smtp_port" in x for x in left), left[-3:])
 
     def test_a_merged_chat_is_private_when_either_is(self):
         clean = dict(copy.deepcopy(MAIL), id="bbbb0002", title="Clean")

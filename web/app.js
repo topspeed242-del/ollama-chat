@@ -3302,6 +3302,13 @@
     keepBtn.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left)) + "px";
     keepBtn.style.top = (rect.bottom + h + 12 < window.innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - h - 6)) + "px";
   }
+  // What a moved selection does to the button: on a phone the selection handles fire no touch or mouse events on the
+  // page, so the button follows selectionchange (final review of spec 042). While the mouse is still selecting, mouseup
+  // shows it.
+  function selectionMoved(sel, mouseHeld) {
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) return "hide";
+    return mouseHeld ? "wait" : "show";
+  }
   function wireKeep() {
     keepBtn.type = "button";
     keepBtn.className = "keep-btn";
@@ -3319,7 +3326,15 @@
     els.messages.addEventListener("mouseup", later);
     els.messages.addEventListener("touchend", later);
     els.messages.addEventListener("keyup", (e) => { if (e.shiftKey) later(); });
-    document.addEventListener("selectionchange", () => { const sel = window.getSelection(); if (!sel || sel.isCollapsed) hideKeep(); });
+    let mouseHeld = false, keepTimer = 0;
+    document.addEventListener("mousedown", () => { mouseHeld = true; });
+    document.addEventListener("mouseup", () => { mouseHeld = false; });
+    document.addEventListener("selectionchange", () => {
+      const what = selectionMoved(window.getSelection(), mouseHeld);
+      clearTimeout(keepTimer);
+      if (what === "hide") hideKeep();
+      else if (what === "show") keepTimer = setTimeout(showKeep, 250);  // once the handles rest
+    });
     els.thread.addEventListener("scroll", hideKeep, { passive: true });
   }
   const parentOf = (chat) => chat && chat.parent && state.chats.find((c) => c.id === chat.parent);
@@ -5288,6 +5303,7 @@
     const handoff = handoffPart(chat);
     if (handoff) body.handoff = handoff;
     if (chat.pins && chat.pins.length) body.pins = chat.pins;  // spec 042 FR-3
+    if (body.pins && chat.pins_private) body.pins_private = true;  // the server knows it too, for a saved chat
     return body;
   }
 

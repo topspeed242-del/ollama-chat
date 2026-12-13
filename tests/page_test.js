@@ -72,7 +72,7 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
-  "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
+  "pinText", "selectionMoved", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
   "takeSaved", "nightLine", "mergeChoices", "mergeWith"];
 // (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
 const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
@@ -1160,6 +1160,15 @@ test("042: Keep this pins the selected text once", () => {
   chat.pins = ["y".repeat(3900)];
   assert.equal(p.pinText(chat, "z".repeat(200)), false);
   assert.match(p.toasts.at(-1), /4,000/);
+});
+
+test("042: Keep this follows a selection moved without the mouse (phone handles)", () => {
+  const p = makePage();
+  const sel = (text) => ({ isCollapsed: !text, toString: () => text });
+  assert.equal(p.selectionMoved(sel(""), false), "hide");
+  assert.equal(p.selectionMoved(null, false), "hide");
+  assert.equal(p.selectionMoved(sel("listen_port = 7443"), false), "show");  // a handle was dragged: show it again there
+  assert.equal(p.selectionMoved(sel("listen_port"), true), "wait");  // the mouse is still selecting: mouseup shows it
 });
 
 test("042: a reply and a wake-up carry the pins", async () => {
