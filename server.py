@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import access_center
 import agent_tools
 import background
+import chat_memory
 import pictures
 import doc_search
 import free_pool
@@ -53,7 +54,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "38.1"
+APP_VERSION = "39"
 APP_DATE = "13 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -92,6 +93,7 @@ def configure(port: int, data_dir: str) -> None:
     TRASH_DIR = os.path.join(CHATS_DIR, "deleted")
     agent_tools.configure(DATA_DIR)
     # spec 026; lambdas because this runs before those functions are defined
+    chat_memory.configure(lambda chat_id: STORE.get(chat_id), lambda: _replying > 0)  # spec 039
     pictures.configure(DATA_DIR, lambda m: free_other_models(m), lambda: seer_model(),
                        lambda m: {"options": model_options(m), "keep_alive": keep_for(m)},  # spec 036
                        lambda m: not is_cloud(m) and "vision" in capabilities(m, m))  # never a cloud model
@@ -866,6 +868,15 @@ def cut_args(value):
 TRIM_KEEP = 300  # characters of a step's result the model keeps once the app took that result out of its memory
 TRIM_NOTE = ("\n[The app took the rest of this result out of your memory to make room in a long chat. "
              "If you need it again, take the step again.]")
+# Spec 039: with the chat's saved memory, the note says which step it was and how to get it back. As long as
+# TRIM_NOTE for a step below 1,000, so the page's count of a trimmed result (budget.js) holds for both.
+TRIM_RECALL = ("\n[Step {n}. The app took the rest of this result out of your memory to make room. It is saved: "
+               "recall(step={n}) gives it back.{pad}]")
+
+
+def trim_note(step: int) -> str:
+    note = TRIM_RECALL.format(n=step, pad="")
+    return TRIM_RECALL.format(n=step, pad=" " * max(0, len(TRIM_NOTE) - len(note)))
 
 
 def _stamp(at) -> str:
@@ -970,7 +981,24 @@ def chat_payload(data, remote: bool = False) -> dict | None:
                 payload["tools"] = tools
             elif data["tools"] == "final":
                 prompt += "\n\nYou have used all the tool steps for this reply. Answer the user now with what you have."
-            payload["messages"] = [{"role": "system", "content": prompt + summary_note(earlier["text"])}] + messages
+            memory = ""
+            if any(t["function"]["name"] == "recall" for t in tools):
+                # Spec 039: this model can read the chat's saved memory. Each result that left its memory says
+                # which step it was, and the steps of the summarised part are listed after the summary. Both
+                # stay the same from request to request (until the next summary), so the engine keeps its place.
+                step = sum(1 for m in earlier["outline"] if m["role"] == "tool")
+                for m, wire in zip(data["messages"], messages):
+                    if wire["role"] == "tool":
+                        step += 1
+                        if wire["content"].endswith(TRIM_NOTE) and m.get("trimmed") is True:
+                            wire["content"] = m["content"][:TRIM_KEEP] + trim_note(step)
+                if earlier["text"]:
+                    memory = chat_memory.step_list(earlier["outline"])
+            # The model's notes only for a model on this PC, as in the plain prompt below (a cloud model gets no
+            # keep_notes tool, and its notes would go to Ollama's servers).
+            notes = "" if cloud else agent_tools.notes_note(earlier["notes"])
+            payload["messages"] = [{"role": "system", "content": prompt + summary_note(earlier["text"])
+                                    + notes + memory}] + messages
             if data["tools"] in ("finish", "final"):
                 # Measured (3 Dec 2026): with only the system line, mimo-v2.6 still called a tool on the last round
                 # and never answered; this closing line, as the user's words, made it answer 4 times out of 4.
@@ -979,6 +1007,8 @@ def chat_payload(data, remote: bool = False) -> dict | None:
     if payload["messages"] is messages:
         # No tools in this chat: it still gets the honesty rules (spec 011: "not sure" beats a wrong answer).
         prompt = agent_tools.plain_prompt(cloud, history) + summary_note(earlier["text"])
+        if not cloud:
+            prompt += agent_tools.notes_note(earlier["notes"])
         payload["messages"] = [{"role": "system", "content": prompt}] + messages
     return payload
 
@@ -1001,20 +1031,26 @@ def fixed_tokens(payload: dict, summary_text: str = "") -> int:
 
 SUMMARY_CHARS = 8000
 OUTLINE_KEYS = ("tool_name", "ok", "allowed", "attached", "images", "private")  # private: spec 034
+OUTLINE_LABEL = 80  # spec 039: what the chat shows for a step, for the list of earlier steps
 
 
 def earlier_part(summary) -> dict:
     """The summary the page sent for a long chat's older part: its text, and an outline of its steps (which
     tools ran, which messages carried attachments) for the privacy rules. Anything malformed is ignored."""
-    out = {"text": "", "outline": []}
+    out = {"text": "", "outline": [], "notes": []}
     if not isinstance(summary, dict):
         return out
     if isinstance(summary.get("text"), str):
         out["text"] = summary["text"].strip()[:SUMMARY_CHARS]
+    if out["text"]:
+        # spec 039: the model's own notes, when the step that wrote them is in the summarised part
+        out["notes"] = agent_tools.clean_notes(summary.get("notes"))
     for m in summary.get("outline") if isinstance(summary.get("outline"), list) else []:
         if isinstance(m, dict) and m.get("role") in ("user", "tool", "assistant"):
             step = {"role": m["role"], "content": str(m.get("content") or "")[:200]}
             step.update({k: m[k] for k in OUTLINE_KEYS if k in m and isinstance(m[k], (str, bool))})
+            if m["role"] == "tool" and isinstance(m.get("label"), str) and m["label"]:
+                step["label"] = m["label"][:OUTLINE_LABEL]
             out["outline"].append(step)
     return out
 
@@ -1195,6 +1231,14 @@ def clean_chat(chat_id: str, data) -> dict | None:
                 out["mid"] = True  # spec 024: written while the assistant worked; the task goes on across it
             if m.get("resume") is True:
                 out["resume"] = True  # spec 025: the note to carry on after an interruption, not shown in the chat
+            r = m.get("recalled")
+            if isinstance(r, dict) and isinstance(r.get("text"), str) and r["text"].strip():
+                # spec 039: what the app found in the chat's saved memory for this message; the model gets it
+                # with the message every time, so its memory of the chat does not change from request to request
+                count = r.get("count")
+                out["recalled"] = {"text": r["text"][:chat_memory.AUTO_CHARS + 200],
+                                   "count": count if isinstance(count, int) and not isinstance(count, bool)
+                                   and 0 < count <= 20 else 1}
         elif role == "assistant":
             out = {"role": "assistant", "content": m["content"]}
             if isinstance(m.get("thinking"), str) and m["thinking"]:
@@ -1227,6 +1271,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
             ][:agent_tools.PLAN_STEPS]
             if plan:
                 out["plan"] = plan  # spec 023: the checklist as it was at this step
+            if m["tool_name"] == "keep_notes" and isinstance(m.get("notes"), list):
+                out["notes"] = agent_tools.clean_notes(m["notes"])  # spec 039: the model's notes from this step on
         else:
             return None
         messages.append(out)
@@ -1372,6 +1418,8 @@ class Store:
                 json.dump(chat, f, ensure_ascii=False)
             os.replace(tmp, self._path(chat_id))
             index[chat_id] = self._meta(chat)
+        if chat.get("summary") or any(m.get("trimmed") for m in chat["messages"]):
+            chat_memory.start_index(chat_id)  # spec 039: what the model no longer sees becomes searchable
         return True
 
     def model_of(self, chat_id) -> str:
@@ -1415,6 +1463,7 @@ class Store:
             except OSError:
                 return False
             index.pop(chat_id, None)
+        chat_memory.forget(chat_id)  # spec 039 (worked out again if the chat is restored and goes on)
         return True
 
     def restore(self, chat_id: str) -> bool:
@@ -1674,6 +1723,19 @@ class Handler(BaseHTTPRequestHandler):
             with replying():
                 result = compact(self.read_dict())
             self.send_json(200 if "summary" in result else 400, result)
+            return True
+        if path == "/api/memory/recall":
+            # Spec 039: what in this chat's hidden part belongs to the message the owner is sending. Read from
+            # the saved chat on this PC; nothing leaves it.
+            body = self.read_dict()
+            chat_id = body.get("chat") if isinstance(body.get("chat"), str) and CHAT_ID.match(body["chat"]) else ""
+            try:
+                found = chat_memory.auto(chat_id, str(body.get("text") or "")[:4000]) if chat_id else {}
+            except Exception:  # noqa: BLE001  the message is sent without it; never an error for the owner
+                log.exception("chat memory: recall for %s failed", chat_id)
+                found = {}
+            self.send_json(200, {"text": found.get("text") or "", "count": found.get("count") or 0,
+                                 "steps": found.get("steps") or []})
             return True
         if path == "/api/warm":
             # The owner started to write: load the model and let it read the chat so far (spec 021).

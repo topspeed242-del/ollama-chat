@@ -317,7 +317,7 @@ class CardTests(Base):
         self.turn_on()
         payload = server.chat_payload({"model": "m", "messages": [said("hi")], "tools": True, "chat": CHAT})
         self.assertEqual([d["function"]["name"] for d in payload["tools"]],
-                         ["ask_free_model", "save_lesson", "calculate", "ask_user", "update_plan"])
+                         ["ask_free_model", "save_lesson", "calculate", "ask_user", "update_plan", "recall", "keep_notes"])
         self.assertIn("ask_free_model", payload["messages"][0]["content"])
         pool.switch(CHAT, False)
         self.assertNotIn("tools", server.chat_payload({"model": "m", "messages": [said("hi")], "tools": True, "chat": CHAT}))

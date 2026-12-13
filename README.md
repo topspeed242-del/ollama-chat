@@ -9,7 +9,10 @@ the browser at `http://127.0.0.1:8770`. It can also be used from a phone over Ta
   files needs a click, unless the owner allowed that kind for the chat's project folder (spec 016).
 - Document search over a chosen library (`doc_search.py`), voice in and out (`voice.py`), Claude skills
   as playbooks (`skills.py`).
-- Long chats are summarised so the model keeps them in mind (spec 012).
+- Long chats are summarised so the model keeps them in mind (spec 012). What a model no longer sees stays
+  findable (`chat_memory.py`, spec 039): the app looks in the chat's saved memory before each message goes to
+  the model, and the model has `recall` and `keep_notes`. The same memory, as a package for other chat apps:
+  https://github.com/topspeed242-del/chat-recall
 
 Each feature has its spec in `specs/` (Spec Kit). Bugs are written up in `.specify/bugs/`.
 

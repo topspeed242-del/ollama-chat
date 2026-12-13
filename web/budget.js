@@ -75,6 +75,7 @@
     if (m.role === "user" && m.at) n += STAMP;
     if (m.images) n += m.images.length * 800;
     for (const f of m.files || []) n += textTokens(f.text) + 20;
+    if (m.recalled && m.recalled.text) n += textTokens(m.recalled.text) + 20;  // spec 039: sent with the message
     for (const c of m.tool_calls || []) n += callTokens(c);
     return n;
   }
@@ -157,8 +158,12 @@
     const stay = Number.isInteger(fresh) && fresh >= 0 ? fresh : FRESH;
     const indexes = [];
     let freed = 0;
+    // Spec 039: the model's newest notes (keep_notes) are its memory of the task: they never leave.
+    let notes = -1;
+    for (const i of tools) if (msgs[i].tool_name === "keep_notes") notes = i;
     for (const i of tools.slice(0, Math.max(0, tools.length - stay))) {
       if (freed >= need) break;
+      if (i === notes) continue;
       const gain = trimGain(msgs, i);
       if (gain < WORTH) continue;
       indexes.push(i);

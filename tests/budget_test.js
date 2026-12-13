@@ -263,6 +263,23 @@ test("spec 029: a step's long arguments are cut with its result", () => {
   assert.equal(short.purpose, "look");
 });
 
+test("spec 039: what the app found in the chat's memory for a message is counted with it", () => {
+  const plain = user("Which port does the server use?", { at: 1765000000000 });
+  const found = "[From the app: found earlier in this chat]\nStep 1 (read_file):\n" + "x".repeat(1000);
+  const withMemory = Object.assign({}, plain, { recalled: { text: found, count: 1 } });
+  assert.equal(B.messageTokens(withMemory), B.messageTokens(plain) + B.textTokens(found) + 20);
+});
+
+test("spec 039: the model's newest notes never leave its memory; older ones can", () => {
+  const notes = (chars) => step(chars, { tool_name: "keep_notes" });
+  const chat = { messages: [user("task"), notes(2000), step(2000), notes(2000), step(2000), step(2000), step(2000)] };
+  const { indexes } = B.pickTrim(chat, 100000, 2);
+  assert.deepEqual(indexes, [1, 2, 4], "the older notes and the old results go; the newest notes (3) stay");
+  B.trim(chat, 100000, 0);
+  assert.ok(!chat.messages[3].trimmed);
+  assert.ok(chat.messages[1].trimmed && chat.messages[6].trimmed);
+});
+
 let failed = 0;
 for (const [name, run] of tests) {
   try { run(); console.log("ok   " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n" + (e.stack || e)); }

@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "38.1";
+  const PAGE_VERSION = "39";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -58,6 +58,7 @@
     calculate: "calc", query_table: "grid",  // spec 033: exact sums, and questions to a spreadsheet
     save_lesson: "pen", find_examples: "book",  // spec 034: a rule for every chat, and solved examples
     search_text: "search",  // spec 037: text inside files
+    recall: "book", keep_notes: "pen",  // spec 039: the chat's saved memory, and the model's own notes
   };
   function icon(name, size = 16) {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -3011,7 +3012,9 @@
       if (state.chat !== chat || chat.messages[at] !== m) { back(); return; }
       chat.messages.splice(at);
       if (chat.summary && chat.summary.upto > at) delete chat.summary;
-      chat.messages.push(Object.assign({}, m, { content: text, at: Date.now() }));
+      const edited = Object.assign({}, m, { content: text, at: Date.now() });
+      delete edited.recalled;  // spec 039: the chat's memory is asked again, for the new text
+      chat.messages.push(edited);
       // the engine's last count covered messages that are gone now: worked out again from the text
       chat.used = Budget.rough(chat, fixedCost(chat));
       chat.counted = chat.messages.length;
@@ -3855,6 +3858,11 @@
       case "read_mail": return "Reading a mail";
       case "ask_user": return "Has a question for you";
       case "update_plan": return "Writing the plan";
+      case "recall": {  // spec 039
+        const q = String(a.query || "").replace(/\s+/g, " ").trim();
+        return a.step ? "Looking back at step " + a.step : 'Looking back in this chat: "' + (q.length > 70 ? q.slice(0, 67) + "..." : q) + '"';
+      }
+      case "keep_notes": return "Writing its notes";
       case "use_skill": return "Opening the skill " + (a.name || "");
       case "read_skill_file": return "Reading " + baseName(a.path) + " of the skill " + (a.name || "");
       case "ask_helper": {  // spec 031
@@ -3960,8 +3968,8 @@
           if (what) body.append(el("div", "step-cap", String(what)));
         }
         body.append(el("div", "step-cap", m.ok === false ? "What happened" : "Result"), preBlock(clip(m.content || "", 4000)));
-        if (m.trimmed) {  // spec 021: said here, so the owner knows why the model may take the step again
-          body.append(el("div", "step-cap", "To make room in this long chat, the model now keeps only the first lines of this result."));
+        if (m.trimmed) {  // spec 021: said here, so the owner knows why the model may look at the step again
+          body.append(el("div", "step-cap", "To make room in this long chat, the model now keeps only the first lines of this result. The app keeps the rest and gives it back when it is needed."));
         }
       },
     };
@@ -3990,6 +3998,8 @@
     download_file: ["downloaded 1 file", "downloaded # files"], use_skill: ["opened 1 skill", "opened # skills"],
     read_skill_file: ["read 1 skill file", "read # skill files"], ask_user: ["asked you 1 question", "asked you # questions"],
     update_plan: ["updated the plan once", "updated the plan # times"],
+    recall: ["looked back in this chat once", "looked back in this chat # times"],  // spec 039
+    keep_notes: ["wrote its notes", "wrote its notes # times"],
     ask_helper: ["asked a helper once", "asked helpers # times"],  // spec 031
     ask_free_model: ["asked a free cloud model once", "asked a free cloud model # times"],  // spec 032
     calculate: ["calculated once", "calculated # times"], query_table: ["queried a table once", "queried tables # times"],
@@ -4527,6 +4537,7 @@
       if (upto && i === upto) els.messages.append(summaryDivider(chat.summary.text));
       if (m.role === "user") {
         if (!m.resume) els.messages.append(userNode(m));  // spec 025: the note to carry on is for the model only
+        if (m.recalled && m.recalled.text) els.messages.append(recalledLine(m.recalled));  // spec 039
       } else if (m.role === "tool") {
         let row = pending.shift();
         if (!row) {
@@ -4715,9 +4726,31 @@
   function outline(m) {
     if (m.role === "tool") {
       return { role: "tool", tool_name: m.tool_name, ok: m.ok !== false, allowed: m.allowed === true,
-        content: m.ok === false ? String(m.content || "").slice(0, 200) : "", ...(m.private === true ? { private: true } : {}) };
+        content: m.ok === false ? String(m.content || "").slice(0, 200) : "", ...(m.private === true ? { private: true } : {}),
+        label: String(m.label || "").slice(0, 80) };  // spec 039: for the list of earlier steps the model gets
     }
     return { role: m.role, attached: !!(m.files && m.files.length), images: !!(m.images && m.images.length) };
+  }
+
+  // Spec 039: the model's own notes (the keep_notes tool): the newest list it wrote, and where. { at, notes } or null.
+  // `before`: only steps before that index count (spec 039: the newest list written before the summary's end).
+  function newestNotes(chat, before) {
+    for (let i = (before === undefined ? chat.messages.length : Math.min(before, chat.messages.length)) - 1; i >= 0; i--) {
+      const m = chat.messages[i];
+      if (m.role === "tool" && m.tool_name === "keep_notes" && Array.isArray(m.notes)) return { at: i, notes: m.notes };
+    }
+    return null;
+  }
+  // The older part of a long chat as the server gets it: the summary, an outline of its messages, and the
+  // model's notes if the step that wrote them lies in that part (later ones it still reads in the chat).
+  function earlierPart(chat, upto) {
+    const out = { text: chat.summary.text, outline: chat.messages.slice(0, upto).map(outline) };
+    // Spec 039: the newest list written BEFORE the summary's end, whatever the model wrote after it. Looking at
+    // the newest list overall dropped the notes block from the instructions as soon as newer notes came, and
+    // the engine read the whole chat again.
+    const kept = newestNotes(chat, upto);
+    if (kept && kept.notes.length) out.notes = kept.notes;
+    return out;
   }
 
   // A saved message in the form the server passes to the model. Attached documents travel inside the text.
@@ -4742,11 +4775,21 @@
       // the task it was on (measured 11 Dec 2026, gemma4).
       content = "[Written while you were working. Take it into account, and still finish everything asked above.]\n" + content;
     }
+    if (m.recalled && m.recalled.text) {
+      // Spec 039: kept with the message, so the model gets the same text every time and the engine keeps its place.
+      content = m.recalled.text + "\n[End of what the app found. The user's message:]\n" + content;
+    }
     const out = { role: "user", content };
     if (m.at) out.at = m.at;  // when it was sent: the server puts the time before it for the model (spec 021)
     if (m.images && m.images.length) out.images = m.images;
     if (m.files && m.files.length) out.attached = true;  // tells the server this chat holds the owner's files
     return out;
+  }
+
+  // Spec 039: the messages for a request. For a cloud model each goes without what the chat's memory found (a
+  // copy without `recalled`; the stored message is not changed), so that text stays on this PC.
+  function wireAll(messages, cloud) {
+    return messages.map((m) => wire(cloud && m.recalled ? Object.assign({}, m, { recalled: undefined }) : m));
   }
 
   // One request to the model, written into `msg` as it arrives. tools: false | true | "finish" | "final".
@@ -4760,8 +4803,8 @@
       // Spec 012: in a long chat the model gets the summary of the older part and the messages after it; the
       // server still sees an outline of every earlier step for the privacy rules.
       const upto = summaryStart(chat);
-      const body = { model: chat.model, messages: chat.messages.slice(upto).map(wire), tools, chat: chat.id };
-      if (upto) body.summary = { text: chat.summary.text, outline: chat.messages.slice(0, upto).map(outline) };
+      const body = { model: chat.model, messages: wireAll(chat.messages.slice(upto), isCloud(chat.model)), tools, chat: chat.id };
+      if (upto) body.summary = earlierPart(chat, upto);
       const info = modelInfo(chat.model);
       if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
       const res = await fetch("/api/chat", {
@@ -4898,7 +4941,10 @@
       // Spec 021: the request has to fit in the model's room, or the engine refuses it. If the chat is still
       // too large after room was made, this is the last round: no more steps, an answer with what there is.
       const whole = chat.messages.filter((m) => m.role === "tool" && !m.trimmed);
-      const full = await makeRoom(chat, model, room, ctrl.signal);
+      let full = await makeRoom(chat, model, room, ctrl.signal);
+      // Spec 039: after room was made (so what just left the model's memory counts too), and room again for
+      // what was found.
+      if (!cloud && !ctrl.signal.aborted && await remember(chat, ctrl.signal) && !ctrl.signal.aborted) full = await makeRoom(chat, model, room, ctrl.signal);
       // A result taken out to make room tells the model to take its step again if it needs it: that step is no
       // longer "the same step again" (code review, 12 Dec 2026: it was refused, so it could not be read again).
       for (const m of whole) {
@@ -5023,6 +5069,7 @@
         // the stuck card for no real reason: code review, 12 Dec 2026).
         if (step.tool_name === "ask_free_model" && res.allowed === true) escalated = true;  // spec 035
         else if (!step.ok && !res.cancelled && !/^(You did not|Refused|Stopped|The approval ran out|Skipped)/.test(step.label)) failedSteps++;
+        if (step.tool_name === "keep_notes" && Array.isArray(res.notes)) step.notes = res.notes;  // spec 039
         if (Array.isArray(res.plan)) step.plan = res.plan;  // spec 023: the checklist above the message box
         else if (!newestPlan(chat) && stepsThisTask(chat) === 1) {
           // Spec 023: small models often skip the plan (measured 11 Dec 2026: mimo-v2.6 never called it). At the
@@ -5128,7 +5175,7 @@
     if (chat) {  // the same as streamReply sends, without the new message
       const upto = summaryStart(chat);
       body.messages = chat.messages.slice(upto).map(wire);
-      if (upto) body.summary = { text: chat.summary.text, outline: chat.messages.slice(0, upto).map(outline) };
+      if (upto) body.summary = earlierPart(chat, upto);
     }
     const info = modelInfo(model);
     if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
@@ -5209,6 +5256,36 @@
 
   // Before a request: makes it fit in the model's room. Results of earlier steps go first, then the older part
   // is summarised, then every result but the newest goes. True if the chat is still too large.
+  // Spec 039: the model no longer sees part of this chat (results taken out, an older part summarised). Before
+  // the owner's new message goes to it, the app looks in the chat's saved memory for what belongs to the message
+  // and sends it along, so the model answers as if it still had it. Asked once a message; true if something
+  // was found. The chat is saved first: the memory reads the saved chat.
+  const remembered = new WeakSet();
+  // `signal`: Stop or leaving the chat ends the question at once (it does not wait for the server).
+  async function remember(chat, signal) {
+    const last = chat.messages[chat.messages.length - 1];
+    if (!last || last.role !== "user" || last.resume || last.recalled || remembered.has(last)) return false;
+    if (!String(last.content || "").trim()) return false;
+    if (!summaryStart(chat) && !chat.messages.some((m) => m.trimmed)) return false;
+    remembered.add(last);
+    try {
+      await saveChat(chat);
+      const found = await api("/api/memory/recall", { method: "POST", body: { chat: chat.id, text: last.content }, signal });
+      if (!found || !found.text) return false;
+      const at = chat.messages.indexOf(last);
+      if (at < 0) return false;  // the message is gone (the chat was edited meanwhile)
+      last.recalled = { text: found.text, count: found.count || 1 };
+      // Spec 039: the engine's last count does not include this text, but it covers this message: add it, so the
+      // estimate before the next reply holds it (a message past the count gets it from messageTokens).
+      if (Budget.measured(chat) && at < Budget.counted(chat)) chat.used += Budget.textTokens(found.text) + 20;
+    } catch {
+      if (signal && signal.aborted) remembered.delete(last);  // stopped, not answered: asked again next time
+      return false;  // the message goes without it; the model can still look back itself
+    }
+    if (state.chat === chat) renderThread({ keepScroll: true });
+    return true;
+  }
+
   async function makeRoom(chat, model, room, signal) {
     if (!room) return false;
     const base = fixedCost(chat);
@@ -5296,6 +5373,17 @@
     } finally {
       if (sameChat()) setPhase(state.busy ? "replying" : "");
     }
+  }
+
+  // Spec 039: under a message, what the app gave the model from the chat's saved memory with it.
+  function recalledLine(recalled) {
+    const n = recalled.count || 1;
+    const box = el("details", "summary-line recalled-line");
+    box.append(el("summary", null, "Remembered " + n + (n === 1 ? " earlier part" : " earlier parts") + " of this chat for the model · show"));
+    const body = el("div", "thinking-text", recalled.text);
+    body.dir = "auto";
+    box.append(body);
+    return box;
   }
 
   // The line in the chat where the model's memory switches from the summary to the messages themselves.
@@ -5443,7 +5531,7 @@
   }
 
   // "Try again": drop everything after the last message of the owner, then answer it again.
-  function regenerate() {
+  async function regenerate() {
     const chat = state.chat;
     if (state.busy || !chat) return;
     const was = chat.messages.length;
@@ -5463,6 +5551,13 @@
     if (!chat.messages.length) { renderThread(); return; }
     if (!modelInfo(chat.model)) chat.model = currentModel();
     if (!chat.model) { toast("Ollama is not ready yet. Try again in a few seconds."); renderThread(); return; }
+    // Spec 039: the model's recall tool reads the SAVED chat. The old reply is gone from the page, so save before
+    // the new one starts, or recall returns lines of the discarded reply. Only when something was removed.
+    if (dropped || chat.messages.length < was) {
+      state.busy = true;  // a second click on Try again while the save runs must not start a second reply
+      try { await saveChat(chat); } finally { state.busy = false; }
+      if (state.chat !== chat) return;  // the owner moved to another chat meanwhile
+    }
     startReply(chat);
   }
 

@@ -137,7 +137,7 @@ class SettingsTests(Base):
         t.update_settings({"access": {"read": False, "web": True, "write": False, "commands": False}})
         names = [d["function"]["name"] for d in t.tool_definitions(t.load_settings())]
         # spec 034: save_lesson at the PC; spec 033: calculate whenever there are tools
-        self.assertEqual(names, ["web_search", "open_page", "save_lesson", "calculate", "ask_user", "update_plan"])
+        self.assertEqual(names, ["web_search", "open_page", "save_lesson", "calculate", "ask_user", "update_plan", "recall", "keep_notes"])
         t.update_settings({"access": {"web": False}})
         self.assertEqual(t.tool_definitions(t.load_settings()), [])
         self.assertFalse(self.tool("web_search", query="x")["ok"])
@@ -229,6 +229,12 @@ class ReadTests(Base):
         self.assertIn("Supplier contract 2026.docx", found)
         self.assertIn("orders.csv", self.tool("find_files", name="*.csv")["content"])
         self.assertIn("No file name", self.tool("find_files", name="zzzz")["content"])
+        # spec 038: when it was last changed, with the weekday and the time (a model got the weekday wrong)
+        path = os.path.join(self.docs, "sub", "orders.csv")
+        stamp = time.mktime((2026, 11, 20, 14, 5, 0, 0, 0, -1))
+        os.utime(path, (stamp, stamp))
+        self.assertIn("Fri 2026-11-20 14:05)", self.tool("list_folder", path=os.path.join(self.docs, "sub"))["content"])
+        self.assertIn("Fri 2026-11-20 14:05)", self.tool("find_files", name="*.csv")["content"])
 
     def test_switch_off_means_refused(self):
         self.put(self.docs, "notes.txt", "Buy milk")
@@ -818,7 +824,7 @@ class AskTests(Base):
 
     def test_it_is_offered_only_next_to_other_tools(self):
         names = [d["function"]["name"] for d in t.tool_definitions(t.load_settings())]
-        self.assertEqual(names[-2:], ["ask_user", "update_plan"])
+        self.assertEqual(names[-4:], ["ask_user", "update_plan", "recall", "keep_notes"])
         self.assertIn("ask_user", t.system_prompt(self.settings))
         self.assertIn("update_plan", t.system_prompt(self.settings))
         t.update_settings({"access": {k: False for k in t.ACCESS_KEYS}})

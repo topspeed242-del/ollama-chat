@@ -70,8 +70,8 @@ function grabConst(name) {
 const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "startReply", "stop", "takeBox",
   "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
-  "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat"];
-const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed"];
+  "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll"];
+const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -311,10 +311,11 @@ test("2: Try again drops a summary that reaches the owner's message, so it canno
   chat.summary = { text: "Summary of the first attempt", upto: keep };
   chat.used = 30000; chat.counted = chat.messages.length;
   p.state.chat = chat;
-  p.regenerate();
+  const first = p.regenerate();
   assert.equal(chat.messages.length, 11);
   assert.equal(chat.summary, undefined);
   assert.equal(chat.used, Budget.rough(chat, 4300));  // the count covered what is gone: worked out again
+  await first;  // saved first (spec 039), then the reply starts
   await until(() => !p.state.gen, "the new answer");
   assert.equal(contents(chat).at(-1), "the new answer");
   assert.deepEqual(seen, [true, true, true, true, true]);  // every request had the owner's task
@@ -324,7 +325,7 @@ test("2: Try again drops a summary that reaches the owner's message, so it canno
   again.summary = { text: "Summary of the older questions", upto: 10 };
   p.state.chat = again;
   round = 4;
-  p.regenerate();
+  await p.regenerate();
   assert.deepEqual(again.summary, { text: "Summary of the older questions", upto: 10 });
   await until(() => !p.state.gen, "the second answer");
 });
@@ -673,6 +674,164 @@ test("13: the free cloud check sees messages written while it worked and the not
   assert.equal(sent[1].mid, true);
   assert.equal(sent[1].resume, undefined);
   assert.deepEqual([sent[2].mid, sent[2].resume], [true, true]);
+});
+
+// ---- 14 (spec 039): the chat's saved memory
+// A chat with one result that already left the model's memory.
+function trimmedChat(question) {
+  return { id: "c1", title: "Long chat", model: "m", messages: [
+    user("Read the server settings", { at: 1765000000000 }), callMsg("read_file", { path: "C:/app/server.ini" }),
+    Object.assign(result("read_file", "port = 8443\n" + words(2000)), { trimmed: true, label: "Read server.ini" }),
+    bot("The settings are read."), user(question, { at: 1765000100000 })] };
+}
+const memory = (found, seen) => async (p, opts) => {
+  if (p !== "/api/memory/recall") throw new Error("no server for " + p);
+  seen.push(opts.body);
+  if (found instanceof Error) throw found;
+  return found;
+};
+
+test("14: before a message goes to the model, the app looks in the chat's saved memory and sends what it found with it", async () => {
+  const seen = [], sent = [], order = [];
+  const found = { text: "[From the app: found earlier in this chat for this message.]\nStep 1 (read_file):\nport = 8443", count: 1, steps: [1] };
+  const ask = memory(found, seen);
+  const p = makePage({ hooks: { access: true,
+    api: async (path, opts) => { order.push(path); return ask(path, opts); },
+    saveChat: async () => { order.push("save"); },
+    streamReply: async (chat, msg) => { sent.push(chat.messages.filter((m) => m !== msg).map(p.wire)); msg.content = "Port 8443."; return { used: 0 }; } } });
+  const chat = trimmedChat("Which port does the server use?");
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the reply");
+  assert.deepEqual(seen, [{ chat: "c1", text: "Which port does the server use?" }]);
+  assert.ok(order.indexOf("save") >= 0 && order.indexOf("save") < order.indexOf("/api/memory/recall"), "the chat is saved before the memory is asked");
+  assert.deepEqual(chat.messages[4].recalled, { text: found.text, count: 1 });
+  const wired = sent[0][4];
+  assert.ok(wired.content.startsWith(found.text + "\n[End of what the app found. The user's message:]\n"));
+  assert.ok(wired.content.endsWith("Which port does the server use?"));
+  assert.equal(sent[0][0].content, "Read the server settings", "other messages go as they are");
+  // a second reply to the same message (Try again: the answer is taken off first) asks nothing again and
+  // sends the same text
+  chat.messages.pop();
+  p.startReply(chat);
+  await until(() => !p.state.gen, "the second reply");
+  assert.equal(seen.length, 1);
+  assert.equal(sent[1][4].content, wired.content);
+});
+
+test("14: a chat the model still sees whole asks the memory nothing; nor does a cloud model's chat", async () => {
+  const seen = [];
+  const p = makePage({ hooks: { access: true, api: memory({ text: "x", count: 1 }, seen) } });
+  const whole = trimmedChat("Which port?");
+  delete whole.messages[2].trimmed;
+  p.state.chat = whole;
+  p.startReply(whole);
+  await until(() => !p.state.gen, "the reply");
+  assert.equal(seen.length, 0);
+  assert.equal(whole.messages[4].recalled, undefined);
+
+  const pc = makePage({ hooks: { access: true, api: memory({ text: "x", count: 1 }, seen) } });
+  pc.state.models = [{ name: "m", ctx: 65536, cloud: true }];
+  const chat = trimmedChat("Which port?");
+  pc.state.chat = chat;
+  pc.startReply(chat);
+  await until(() => !pc.state.gen, "the cloud reply");
+  assert.equal(seen.length, 0);
+});
+
+test("14: when the memory finds nothing or cannot be asked, the message goes as it is", async () => {
+  for (const found of [{ text: "", count: 0 }, new Error("down")]) {
+    const seen = [];
+    const p = makePage({ hooks: { access: true, api: memory(found, seen) } });
+    const chat = trimmedChat("Which port does the server use?");
+    p.state.chat = chat;
+    p.startReply(chat);
+    await until(() => !p.state.gen, "the reply");
+    assert.equal(seen.length, 1);
+    assert.equal(chat.messages[4].recalled, undefined);
+    assert.equal(p.wire(chat.messages[4]).content, "Which port does the server use?");
+    assert.equal(contents(chat).at(-1), "An answer.");
+  }
+});
+
+test("14: the note to carry on is not looked up, and a message is asked about once", async () => {
+  const seen = [];
+  const p = makePage({ hooks: { access: true, api: memory({ text: "", count: 0 }, seen) } });
+  const chat = trimmedChat("[carry on]");
+  chat.messages[4].resume = true;
+  p.state.chat = chat;
+  assert.equal(await p.remember(chat), false);
+  chat.messages[4] = user("Which port does the server use?");
+  assert.equal(await p.remember(chat), false);  // asked, nothing found
+  assert.equal(await p.remember(chat), false);
+  assert.equal(seen.length, 1);
+});
+
+test("14: the model's notes go with the summary once the step that wrote them is in the summarised part", () => {
+  const p = makePage();
+  const notes = (list) => Object.assign(result("keep_notes", "These notes stay"), { notes: list, label: "Notes: " + list.length + " kept" });
+  const chat = { id: "c1", summary: { text: "They set up a server.", upto: 4 }, messages: [
+    user("Set up the server"), callMsg("keep_notes", { notes: ["port 8443"] }), notes(["port 8443"]), bot("Done."),
+    user("Now the backup"), bot("Working on it.")] };
+  const early = p.earlierPart(chat, 4);
+  assert.deepEqual(early.notes, ["port 8443"]);
+  assert.equal(early.text, "They set up a server.");
+  assert.equal(early.outline[2].label, "Notes: 1 kept", "the outline says what each earlier step was");
+  assert.equal(early.outline[2].tool_name, "keep_notes");
+  // newer notes after the summary: the notes written before it are still sent, so the instructions (and the
+  // engine's saved place) do not change when the model writes new ones
+  chat.messages.push(callMsg("keep_notes", { notes: ["port 8443", "backup to D:"] }), notes(["port 8443", "backup to D:"]));
+  assert.deepEqual(p.earlierPart(chat, 4).notes, ["port 8443"]);
+  assert.deepEqual(p.newestNotes(chat), { at: 7, notes: ["port 8443", "backup to D:"] });
+});
+
+test("14: Try again saves the shortened chat before the new reply starts (the recall tool reads the saved chat)", async () => {
+  const order = [];
+  const p = makePage({ hooks: { access: true,
+    saveChat: async (chat) => { order.push("save " + chat.messages.length); },
+    streamReply: async (chat, msg) => { order.push("stream"); msg.content = "Again."; return { used: 0 }; } } });
+  const chat = { id: "c1", title: "t", model: "m", messages: [user("Question"), bot("Old answer")] };
+  p.state.chat = chat;
+  await p.regenerate();
+  await until(() => !p.state.gen, "the new reply");
+  assert.deepEqual(order.slice(0, 2), ["save 1", "stream"]);
+});
+
+test("14: a memory text found for a message the engine already counted is added to the chat's count", async () => {
+  const found = { text: "[From the app: found.]\nport = 8443", count: 1 };
+  const p = makePage({ hooks: { api: memory(found, []) } });
+  const chat = trimmedChat("Which port?");
+  chat.used = 1000; chat.counted = chat.messages.length;   // the engine's count covers the message
+  assert.equal(await p.remember(chat), true);
+  assert.equal(chat.used, 1000 + Budget.textTokens(found.text) + 20);
+  const fresh = trimmedChat("Which port?");                  // a message past the count: messageTokens adds it
+  fresh.used = 1000; fresh.counted = 4;
+  await p.remember(fresh);
+  assert.equal(fresh.used, 1000);
+});
+
+test("14: Stop ends the memory question at once (the signal reaches the request)", async () => {
+  const ctrl = new AbortController();
+  let signal = null;
+  const p = makePage({ hooks: { api: (path, opts) => new Promise((_, no) => {
+    signal = opts.signal;
+    opts.signal.addEventListener("abort", () => no(aborted()));
+  }) } });
+  const chat = trimmedChat("Which port?");
+  const run = p.remember(chat, ctrl.signal);
+  await until(() => signal, "the question");
+  assert.equal(signal, ctrl.signal);
+  ctrl.abort();
+  assert.equal(await quickly(run, "remember after Stop"), false);
+  assert.equal(chat.messages[4].recalled, undefined);
+});
+
+test("14: a cloud model gets no recalled text; the stored message keeps it", () => {
+  const p = makePage();
+  const m = user("Which port?", { recalled: { text: "found: port 8443", count: 1 } });
+  assert.ok(p.wireAll([m], false)[0].content.startsWith("found: port 8443"));
+  assert.equal(p.wireAll([m], true)[0].content, "Which port?");
+  assert.deepEqual(m.recalled, { text: "found: port 8443", count: 1 });
 });
 
 (async () => {

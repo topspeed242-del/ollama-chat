@@ -25,3 +25,6 @@ tests/_tmp_*/
 # Design tool caches and review snapshots (hold local paths)
 .impeccable/critique/
 .impeccable/hook.cache.json
+
+# Spec 039: numbers of what long chats hold, for the search in a chat (worked out again when missing)
+/memory/

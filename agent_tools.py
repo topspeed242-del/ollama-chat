@@ -425,7 +425,10 @@ def _size(n: int) -> str:
 
 
 def _when(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    # With the weekday and the time (spec 038, 13 Dec 2026): asked when a file was last changed, the Everyday model
+    # had only the date, and the Big thinker read "2026-11-20 14:05:00" from a command and called it a Saturday
+    # (it was a Friday). A model copies a weekday that is given; it gets one wrong that it has to work out.
+    return datetime.fromtimestamp(ts).strftime("%a %Y-%m-%d %H:%M")
 
 
 def _hidden(entry: os.DirEntry) -> bool:
@@ -2859,6 +2862,66 @@ def update_plan(args: dict) -> dict:
                        + (f", now: {doing}." if doing else ".") + " Call update_plan again when a step is finished."}
 
 
+# Spec 039: the chat's own memory. A long chat loses old results from the model's memory (spec 021) and later
+# its older part becomes a summary (spec 012); the chat file keeps everything. `recall` reads it back, and
+# `keep_notes` is a short list the model writes for itself that never leaves its memory.
+def _memory():
+    import chat_memory  # imported when first used (it imports this module)
+    return chat_memory
+
+
+NOTES_TOOL = _tool(
+    "keep_notes", "Keep short notes for yourself that stay in your memory for the whole chat, also after the app "
+    "takes old results out or summarises older messages. In a long task, note what you will need later: what the "
+    "user wants, decisions, and the names, paths, addresses and numbers you found, and what is left to do. Send "
+    "the whole list every time; a note you leave out is dropped.",
+    {"notes": {"type": "array", "items": {"type": "string"},
+               "description": "All your notes, at most 10, one fact each, written so you understand them later"}},
+    ["notes"])
+
+NOTES_MAX, NOTE_CHARS, NOTES_CHARS = 10, 300, 1500
+
+
+def clean_notes(raw) -> list[str]:
+    """The notes as they are kept: at most NOTES_MAX, each one line of NOTE_CHARS, NOTES_CHARS in all."""
+    if isinstance(raw, str):  # some models send one text with a note a line
+        raw = raw.split("\n")
+    notes: list[str] = []
+    size = 0
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict):
+            item = item.get("note") or item.get("text") or ""
+        text = " ".join(str(item).split()).lstrip("-*• ")[:NOTE_CHARS]
+        if not text or text in notes or size + len(text) > NOTES_CHARS:
+            continue
+        notes.append(text)
+        size += len(text)
+        if len(notes) >= NOTES_MAX:
+            break
+    return notes
+
+
+def keep_notes(args: dict) -> dict:
+    if not isinstance(args.get("notes"), (list, str)):
+        raise ToolError("Give your notes as a list of short texts.", "No notes were given")
+    notes = clean_notes(args["notes"])
+    if not notes:
+        return {"ok": True, "notes": [], "label": "Notes cleared",
+                "content": "You keep no notes in this chat now."}
+    return {"ok": True, "notes": notes, "label": f"Notes: {len(notes)} kept",
+            "content": "These notes stay in your memory for the whole chat:\n" + "\n".join("- " + n for n in notes)
+                       + "\nCall keep_notes again with the whole list when something changes."}
+
+
+def notes_note(notes) -> str:
+    """The model's notes for its instructions, once the step that wrote them is in the summarised part."""
+    notes = clean_notes(notes)
+    if not notes:
+        return ""
+    return ("\n\nYour notes in this chat (you wrote them with keep_notes; they are still true unless a later "
+            "message says otherwise):\n" + "\n".join("- " + n for n in notes))
+
+
 # ---------------------------------------------------------------- web steps in a chat that read the owner's files
 
 _web_asks: dict[str, dict] = {}  # spec 010: one card per web step, answered once, within APPROVAL_SECONDS
@@ -2933,7 +2996,11 @@ def tool_definitions(settings: dict, messages=None, remote: bool = False, cloud:
         if not remote:
             offered.append(_learned().SAVE_TOOL)  # spec 034: a rule for every chat, on its card (at the PC)
     # with tools to choose from, it may also work out sums (spec 033), ask the owner, and show its plan (spec 023)
-    return offered + [CALC_TOOL, ASK_TOOL, PLAN_TOOL] if offered else []
+    if not offered:
+        return []
+    # spec 039: a model on this PC can look in the chat's saved memory and keep notes. They come last, so the
+    # list up to here is the same as before for the engine.
+    return offered + [CALC_TOOL, ASK_TOOL, PLAN_TOOL] + ([] if cloud else [_memory().RECALL_TOOL, NOTES_TOOL])
 
 
 def system_prompt(settings: dict, messages=None, cloud: bool = False) -> str:
@@ -3219,6 +3286,16 @@ def run_tool(name, args, messages, remote: bool = False, cloud: bool = False, ch
             return {"ok": False, "label": "Could not work that out",
                     "content": "That could not be worked out: a number in it is too large or not a number. "
                                "Check the expression, or work with smaller numbers."}
+    if name in ("recall", "keep_notes"):  # spec 039
+        if cloud:
+            return {"ok": False, "label": "Refused: this is for models on this PC",
+                    "content": "Refused: the chat's saved memory is only for a model that runs on the user's PC."}
+        try:
+            if name == "keep_notes":
+                return keep_notes(args if isinstance(args, dict) else {})
+            return _memory().recall(args if isinstance(args, dict) else {}, chat)
+        except ToolError as exc:
+            return {"ok": False, "content": str(exc), "label": exc.label}
     if name in ("save_lesson", "find_examples"):  # spec 034
         if cloud:
             return {"ok": False, "label": "Refused: this is for models on this PC",
