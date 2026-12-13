@@ -148,6 +148,9 @@ test("what fills the memory: the app's parts, the summary and the messages", () 
   assert.deepEqual(B.memoryParts(chat, 8322, parts), [
     ["Instructions", 2000], ["Skills list", 1500], ["Saved rules", 300], ["Step list and earlier parts", 700],
     ["Tool list", 3782], ["Messages", 1724]]);  // a part of 0 is left out
+  // spec 041 (FR-10): a continued chat's handoff is a line of its own, after the instructions
+  const withHandoff = B.memoryParts(chat, 8322, Object.assign({}, parts, { handoff: 950 }));
+  assert.deepEqual(withHandoff.slice(0, 2), [["Instructions", 2000], ["Handoff from the earlier chat", 950]]);
   // not told the parts yet (a page opened before the newest answer): the app's part in one line
   assert.deepEqual(B.memoryParts(chat, 8322), [["The app's instructions and tools", 8322], ["Messages", 1724]]);
   // a summary: its own line, and only the messages after it

@@ -1004,7 +1004,8 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
             # keep_notes tool, and its notes would go to Ollama's servers).
             notes = "" if cloud else agent_tools.notes_note(earlier["notes"] or before["notes"])
             recall = any(t["function"]["name"] == "recall" for t in tools)
-            payload["messages"] = [{"role": "system", "content": prompt + handoff_note(before, recall)
+            handoff = handoff_note(before, recall)
+            payload["messages"] = [{"role": "system", "content": prompt + handoff
                                     + summary_note(earlier["text"]) + notes + memory}] + messages
             if parts is not None:
                 grown = agent_tools.prompt_part_sizes(settings, history, cloud)
@@ -1012,6 +1013,8 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
                 parts.update({"instructions": max(0, len(prompt) - grown["skills"] - grown["rules"]) // 4,
                               "skills": grown["skills"] // 4, "rules": grown["rules"] // 4,
                               "notes": len(notes) // 4, "memory": len(memory) // 4, "tools": tools_chars // 4})
+                if handoff:
+                    parts["handoff"] = len(handoff) // 4  # spec 041 (FR-10): a line of its own in the panel
             if data["tools"] in ("finish", "final"):
                 # Measured (3 Dec 2026): with only the system line, mimo-v2.6 still called a tool on the last round
                 # and never answered; this closing line, as the user's words, made it answer 4 times out of 4.

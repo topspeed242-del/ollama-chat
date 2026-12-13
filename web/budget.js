@@ -240,7 +240,8 @@
 
   // What fills the model's room, for the memory panel: [label, tokens] rows. `parts`: the app's own part, part by
   // part, as the server last said (X-Fixed-Parts); without it, the app's part is one line. A part of 0 is left out.
-  const PART_NAMES = [["instructions", "Instructions"], ["skills", "Skills list"], ["rules", "Saved rules"],
+  const PART_NAMES = [["instructions", "Instructions"], ["handoff", "Handoff from the earlier chat"],  // spec 041
+    ["skills", "Skills list"], ["rules", "Saved rules"],
     ["notes", "Model's notes"], ["memory", "Step list and earlier parts"], ["tools", "Tool list"]];
   function memoryParts(chat, base, parts) {
     const rows = [];

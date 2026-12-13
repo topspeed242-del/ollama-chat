@@ -209,6 +209,18 @@ class ReplyTests(Base):
         with self.assertRaises(server.Refused):  # and without its text, the outline still counts
             server.chat_payload(self.ask(model=CLOUD, handoff={"outline": server.handoff_outline(OLD)}))
 
+    def test_the_memory_panel_shows_the_handoff_on_its_own(self):
+        parts = {}
+        payload = server.chat_payload(self.ask(), parts=parts)  # FR-10: its own line in the breakdown
+        recall = any(x["function"]["name"] == "recall" for x in payload["tools"])
+        note = server.handoff_note(server.handoff_part(self.ask()["handoff"]), recall)
+        self.assertIn(note, payload["messages"][0]["content"])
+        self.assertEqual(parts["handoff"], len(note) // 4)
+        self.assertLessEqual(abs(sum(parts.values()) - (server.fixed_tokens(payload) - 40)), 8)
+        parts = {}
+        server.chat_payload(self.ask(handoff=None), parts=parts)
+        self.assertNotIn("handoff", parts)
+
     def test_the_notes_come_from_the_handoff_until_there_are_newer(self):
         system = server.chat_payload(self.ask())["messages"][0]["content"]
         self.assertIn("Hotel is booked", system)
