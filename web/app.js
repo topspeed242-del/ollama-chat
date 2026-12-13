@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "40.4";
+  const PAGE_VERSION = "41";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -2932,6 +2932,91 @@
     }
   }
   const sideChat = () => forkChat(null, "side");
+
+  // ---- spec 041: continue in a new chat, with a handoff
+  // A model on this PC writes a handoff of this chat (goal, decisions, what is done, where it stopped, the next
+  // step) and a new chat starts from it. It goes on by itself when this chat stopped in the middle of a task.
+  // The old chat is not changed. Cancel stops the writing; nothing is made then.
+  const CARRY_ON_NOTE = "[This chat continues an earlier one. Carry on with the task from the handoff: do not repeat "
+    + "steps that are already done.]";
+  let handing = null;  // the chat whose handoff is being written, and how to stop it
+  const GO_ON = { label: "Continue in a new chat", run: () => continueChat() };
+  async function continueChat() {
+    const chat = state.chat;
+    if (!chat || !chat.messages.length) { toast("Nothing to hand over yet."); return; }
+    if (state.busy) { toast("Wait until the answer is finished, or press Stop first."); return; }
+    if (handing) { toast("A handoff is already being written."); return; }
+    const ctrl = new AbortController();
+    handing = { id: chat.id, ctrl };
+    showNotice("Writing the handoff for a new chat. It takes a minute or so.", { label: "Cancel", run: () => ctrl.abort() });
+    let made;
+    try {
+      await saveChat(chat);  // the server writes the handoff from the saved chat
+      made = await api("/api/continue", { method: "POST", body: { chat: chat.id }, signal: ctrl.signal });
+    } catch (e) {
+      if (state.chat === chat) hideNotice();
+      if (e.name !== "AbortError") toast("This chat could not be continued: " + e.message);
+      return;
+    } finally {
+      handing = null;
+    }
+    await loadChats();
+    if (state.chat !== chat) {  // the owner went to another chat meanwhile: the app does not switch by itself
+      toast("The continued chat is ready.", { label: "Open", run: () => openChat(made.chat.id) });
+      return;
+    }
+    const draft = els.input.value;
+    await openChat(made.chat.id);
+    if (draft) { els.input.value = draft; autoGrow(); updateSend(); }
+    if (made.carry_on) carryOn(state.chat);
+  }
+  // The new chat goes on with the task, from the handoff (the hidden note of spec 025, in other words).
+  function carryOn(chat) {
+    if (!chat || state.busy || state.chat !== chat) return;
+    if (!modelInfo(chat.model)) chat.model = currentModel();
+    chat.messages.push({ role: "user", mid: true, resume: true, at: Date.now(), content: CARRY_ON_NOTE });
+    saveChat(chat);
+    startReply(chat);
+  }
+  // At the top of a continued chat: what was carried over, folded once the chat has messages of its own.
+  function handoffCard(chat) {
+    const parent = parentOf(chat), h = chat.handoff;
+    const card = el("details", "handoff-card");
+    if (!chat.messages.length) card.open = true;
+    const sum = el("summary");
+    sum.append(icon("branch", 15), el("span", null, "Carried over from \u201c" + (h.title || (parent && parent.title) || "an earlier chat") + "\u201d"));
+    const body = el("div", "handoff-body");
+    body.append(el("p", "handoff-text", h.text));
+    if (Array.isArray(h.plan) && h.plan.length) body.append(planList(h.plan, false));
+    const acts = el("div", "handoff-acts");
+    if (parent) {
+      const back = el("button", "cp-link", "Open the original");
+      back.type = "button";
+      back.addEventListener("click", () => openChat(parent.id));
+      acts.append(back);
+    } else {
+      acts.append(el("span", "handoff-gone", "The original chat was deleted."));
+    }
+    const go = el("button", "ghost strong", "Carry on");
+    go.type = "button";
+    go.title = "The assistant goes on with the task from this handoff";
+    go.addEventListener("click", () => carryOn(chat));
+    acts.append(go);
+    body.append(acts);
+    card.append(sum, body);
+    return card;
+  }
+  // At the end of a chat that was continued: where it goes on.
+  function continuedLine(c) {
+    const line = el("div", "fork-line continued-line");
+    line.title = c.title;
+    line.append(icon("branch", 15), el("span", null, "Continued in a new chat \u00b7 " + whenShort(c.updated)));
+    const open = el("button", "cp-link", "Open");
+    open.type = "button";
+    open.addEventListener("click", () => openChat(c.id));
+    line.append(open);
+    return line;
+  }
   const parentOf = (chat) => chat && chat.parent && state.chats.find((c) => c.id === chat.parent);
   function forkBanner(chat) {
     const parent = parentOf(chat);
@@ -3394,6 +3479,13 @@
         }
         mem.append(line, rows,
           el("p", "cp-sub", "In tokens. At 70%, older step results and the older part of the chat are made smaller."));
+        if (pct >= 70) {  // spec 041
+          const go = el("button", "btn cp-continue");
+          go.type = "button";
+          go.append(icon("branch", 15), el("span", null, "Continue in a new chat"));
+          go.addEventListener("click", continueChat);
+          mem.append(el("p", "cp-sub", "A new chat that starts from a handoff of this one has room again."), go);
+        }
       }
       const last = chat.messages.slice().reverse().find((m) => m.role === "assistant" && m.content && m.model);
       if (last) mem.append(el("p", "cp-sub", "Newest answer: " + answerMeta(last) + "."));
@@ -3408,7 +3500,7 @@
         return x;
       };
       acts.append(b("pencil", "Rename", startRename), b("pin", chat.pinned ? "Pinned" : "Pin", () => togglePin(chat.id), !!chat.pinned),
-        b("download", "Save", exportChat));
+        b("download", "Save", exportChat), b("branch", "Continue in new chat", continueChat));  // spec 041
       parts.push(acts);
     }
     ui.panelBody.replaceChildren(...parts);
@@ -3493,6 +3585,7 @@
       !remote && { label: "Give this chat a folder", icon: "folder", run: pickChatFolder },
       { label: ui.panel.hidden ? "Show the This chat panel" : "Hide the This chat panel", icon: "panelR", keys: ["Ctrl", "Shift", "L"], run: togglePanel },
       has && { label: "Start a side chat", icon: "side", hint: "A question on the side; this chat stays as it is", run: sideChat },
+      has && { label: "Continue in a new chat", icon: "branch", hint: "A fresh chat that starts from a handoff of this one", run: continueChat },
       { label: "Show background tasks", icon: "spark", hint: "What the app and this PC are running", run: showBackground },
       !isNarrow() && { label: docRoot.dataset.side === "hidden" ? "Show the chat list" : "Hide the chat list", icon: "panel",
         keys: ["Ctrl", "Shift", "S"], run: toggleSide },
@@ -4546,9 +4639,10 @@
     renderTop();    // spec 022
     renderPanel();
     els.messages.replaceChildren();
-    if (chat && chat.parent) els.messages.append(forkBanner(chat));  // spec 028
+    if (chat && chat.kind === "continued" && chat.handoff) els.messages.append(handoffCard(chat));  // spec 041
+    else if (chat && chat.parent) els.messages.append(forkBanner(chat));  // spec 028
     if (!chat || !chat.messages.length) {
-      els.messages.append(welcome());
+      if (!(chat && chat.handoff)) els.messages.append(welcome());
       return pending;
     }
     const n = chat.messages.length;
@@ -4597,6 +4691,9 @@
         !!opts.error, resumable));
     }
     if (!state.busy && chat.stuck && chat.stuck.n === n && stuckOptions(chat).length) els.messages.append(stuckCard(chat));
+    for (const c of state.chats.filter((x) => x.parent === chat.id && x.kind === "continued")) {
+      els.messages.append(continuedLine(c));  // spec 041
+    }
     foldSteps();
     renderPlan();
     els.thread.scrollTop = opts.keepScroll && !stick ? top : els.thread.scrollHeight;
@@ -5160,14 +5257,15 @@
     if (full && Budget.estimate(chat, fixedCost(chat)) < full) wakeModel(false, true);
     if (cut && answered) {
       showNotice(smaller ? "The answer stopped early because this chat's memory was full. Room has been made now: ask the model to continue."
-        : "The answer stopped early because this chat's memory is full. Start a new chat to go on.");
+        : "The answer stopped early because this chat's memory is full. Continue in a new chat to go on.", smaller ? undefined : GO_ON);
     } else if (cut) {  // the room ran out while the model was still thinking, twice: there is no answer to continue
       showNotice(smaller ? "This chat's memory was full before the model could answer. Room has been made now: press Try again."
-        : "This chat's memory is full, so the model could not answer. Start a new chat to go on.");
+        : "This chat's memory is full, so the model could not answer. Continue in a new chat to go on.", smaller ? undefined : GO_ON);
     } else if (!smaller && !cloud && !(failed && failed.alone) && Budget.estimate(chat, fixedCost(chat)) > room * 0.8) {
       // (not when the last message alone is larger than the room: the error line says that, and there is no
       // older part to summarise)
-      showNotice("This chat is long, and its older part could not be summarised. For a new topic, start a new chat.");
+      showNotice("This chat is long, and its older part could not be summarised. Continue in a new chat that starts "
+        + "from a handoff of this one.", GO_ON);
     }
   }
 

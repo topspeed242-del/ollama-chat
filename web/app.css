@@ -680,6 +680,18 @@ input, textarea { caret-color: var(--accent); }
 .cp-branch span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cp-branch:hover span { text-decoration: underline; }
 .chat-open > svg { flex: none; margin-inline-end: 6px; color: var(--muted); }
+/* spec 041: a chat continued from another one */
+.handoff-card { margin: 0 0 14px; border: 1px solid var(--line); border-radius: 10px; font-size: var(--fs-sm); color: var(--muted); }
+.handoff-card > summary { display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; list-style: none; }
+.handoff-card > summary::-webkit-details-marker { display: none; }
+.handoff-card > summary span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.handoff-card > summary:hover span { text-decoration: underline; }
+.handoff-body { padding: 0 12px 10px; }
+.handoff-text { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); line-height: 1.5; }
+.handoff-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.handoff-gone { flex: 1; }
+.continued-line { margin: 14px 0 0; }
+.cp-continue { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; }
 /* spec 027: Background */
 .cp-h4 { margin: 12px 0 4px; font-size: var(--fs-xs); font-weight: 600; color: var(--muted); }
 .cp-bg .cp-h4:first-of-type { margin-top: 4px; }

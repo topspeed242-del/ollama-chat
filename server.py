@@ -54,7 +54,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "40.4"
+APP_VERSION = "41"
 APP_DATE = "13 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")

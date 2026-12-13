@@ -71,8 +71,8 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
-  "summaryDivider", "replyBody", "handoffPart", "newestPlan"];
-const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered"];
+  "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn"];
+const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -92,7 +92,8 @@ const PRELUDE = `
   const saveChat = (chat) => hooks.saveChat(chat);
   const toast = (text, action) => hooks.toast(text, action);
   const renderThread = (opts) => hooks.renderThread(opts || {});
-  const showNotice = (text) => hooks.notice(text);
+  const showNotice = (text, action) => hooks.notice(text, action);
+  let handing = null;  // as in web/app.js (spec 041)
   const accessNote = (text, bad) => hooks.note(text, bad);
   const stuckOptions = (chat) => hooks.stuckOptions(chat);
   const isAuto = () => hooks.auto;
@@ -136,15 +137,16 @@ class FakeNode {
 }
 
 function makePage(o = {}) {
-  const page = { toasts: [], notices: [], notes: [], renders: [], saves: [], paths: [], streamed: 0 };
+  const page = { toasts: [], toastActions: [], notices: [], noticeActions: [], notes: [], renders: [], saves: [], paths: [],
+    streamed: 0 };
   const hooks = {
     auto: false, access: false,
     api: async (p) => { throw new Error("this test has no server for " + p); },
     streamReply: async (chat, msg) => { msg.content = "An answer."; return { used: 0 }; },
     runTool: async () => ({ ok: true, content: "done", label: "Done" }),
     saveChat: async (chat) => { page.saves.push({ chat, n: chat.messages.length, stuck: chat.stuck }); },
-    toast: (text) => { page.toasts.push(text); },
-    notice: (text) => { page.notices.push(text); },
+    toast: (text, action) => { page.toasts.push(text); if (action) page.toastActions.push(action); },
+    notice: (text, action) => { page.notices.push(text); if (action) page.noticeActions.push(action); },
     note: (text, bad) => { page.notes.push({ text, bad: !!bad }); },
     renderThread: (opts) => { page.renders.push(opts); return []; },
     stuckOptions: () => [],
@@ -962,6 +964,108 @@ test("041: links and plan reach back", () => {
   assert.deepEqual(p.newestPlan(chat), HANDOFF.plan);
   assert.equal(p.newestPlan(continued([user("something new")])), null);
   assert.equal(p.newestPlan({ messages: [] }), null);
+});
+
+// The server for Continue in a new chat: /api/continue as the test says, and the new chat when it is opened.
+function continuing(answer) {
+  const calls = [];
+  const api = (p, opts) => {
+    if (p === "/api/continue") { calls.push(opts); return answer(opts); }
+    if (p === "/api/chats/c2") return Promise.resolve(continued());
+    return Promise.reject(new Error("no server for " + p));
+  };
+  return { calls, api };
+}
+const oldChat = () => ({ id: "c1", title: "Plan a trip", model: "m", messages: [user("Plan my trip"), bot("The hotel is booked.")] });
+
+test("041: not during a reply", async () => {
+  const p = makePage({ hooks: { api: continuing(async () => ({ chat: continued(), carry_on: false })).api } });
+  p.state.chat = oldChat();
+  p.state.busy = true;
+  await p.continueChat();
+  assert.ok(p.toasts.some((t) => /Stop/.test(t)), p.toasts.join(" | "));
+  assert.ok(!p.paths.includes("/api/continue"));
+});
+
+test("041: an empty chat has nothing to hand over", async () => {
+  const p = makePage({ hooks: { api: continuing(async () => ({ chat: continued(), carry_on: false })).api } });
+  p.state.chat = { id: "c1", title: "New chat", model: "m", messages: [] };
+  await p.continueChat();
+  p.state.chat = null;
+  await p.continueChat();
+  assert.deepEqual(p.toasts, ["Nothing to hand over yet.", "Nothing to hand over yet."]);
+  assert.ok(!p.paths.includes("/api/continue"));
+});
+
+test("041: continued and carrying on", async () => {
+  const server = continuing(async () => ({ chat: continued(), carry_on: true }));
+  const p = makePage({ hooks: { api: server.api } });
+  const old = oldChat();
+  p.state.chat = old;
+  p.els.input.value = "and book the train";
+  await p.continueChat();
+  assert.equal(p.saves[0].chat, old);                       // saved before the server reads it
+  assert.deepEqual(server.calls[0].body, { chat: "c1" });
+  assert.ok(p.notices.some((t) => /handoff/i.test(t)), p.notices.join(" | "));
+  assert.equal(p.state.chat.id, "c2");
+  assert.equal(p.els.input.value, "and book the train");    // moved, not sent
+  await until(() => p.streamed === 1 && !p.state.busy && !p.state.gen, "the reply that carries on");
+  const [note, answer] = p.state.chat.messages;
+  assert.equal(note.content, p.CARRY_ON_NOTE);
+  assert.ok(note.resume && note.mid, "the note is the hidden one");
+  assert.equal(answer.content, "An answer.");
+  assert.equal(old.messages.length, 2);                     // the old chat is as it was
+});
+
+test("041: waits when the old chat was finished", async () => {
+  const p = makePage({ hooks: { api: continuing(async () => ({ chat: continued(), carry_on: false })).api } });
+  p.state.chat = oldChat();
+  await p.continueChat();
+  await tick();
+  assert.equal(p.state.chat.id, "c2");
+  assert.equal(p.streamed, 0);
+  assert.deepEqual(p.state.chat.messages, []);
+});
+
+test("041: cancel and failure change nothing", async () => {
+  const held = deferred();
+  const server = continuing((opts) => {
+    opts.signal.addEventListener("abort", () => held.reject(aborted()));
+    return held.promise;
+  });
+  const p = makePage({ hooks: { api: server.api } });
+  const old = oldChat();
+  p.state.chat = old;
+  const run = p.continueChat();
+  await until(() => server.calls.length === 1, "the handoff request");
+  assert.equal(p.noticeActions.at(-1).label, "Cancel");
+  p.noticeActions.at(-1).run();
+  await quickly(run, "Cancel");
+  assert.equal(p.state.chat, old);
+  assert.deepEqual(p.toasts, []);
+  assert.ok(!p.paths.includes("/api/chats/c2"));
+  const q = makePage({ hooks: { api: continuing(async () => { throw new Error("The handoff could not be made."); }).api } });
+  q.state.chat = old;
+  await q.continueChat();
+  assert.equal(q.state.chat, old);
+  assert.ok(q.toasts.some((t) => t.includes("The handoff could not be made.")), q.toasts.join(" | "));
+});
+
+test("041: ready while the owner is elsewhere", async () => {
+  const held = deferred();
+  const p = makePage({ hooks: { api: continuing(() => held.promise).api } });
+  p.state.chat = oldChat();
+  const run = p.continueChat();
+  await until(() => p.paths.includes("/api/continue"), "the handoff request");
+  const other = { id: "c9", title: "Other", model: "m", messages: [user("hi"), bot("hello")] };
+  p.state.chat = other;
+  held.resolve({ chat: continued(), carry_on: true });
+  await run;
+  assert.equal(p.state.chat, other);
+  assert.equal(p.streamed, 0);
+  assert.ok(p.toasts.includes("The continued chat is ready."), p.toasts.join(" | "));
+  await p.toastActions.at(-1).run();
+  assert.equal(p.state.chat.id, "c2");
 });
 
 (async () => {
