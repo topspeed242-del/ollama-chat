@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "41";
+  const PAGE_VERSION = "41.1";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -4579,14 +4579,22 @@
     const row = el("div", "retry-row" + (isError ? " error" : ""));
     if (isError) row.setAttribute("role", "alert");
     row.append(el("span", null, text));
+    const full = text === TOO_FULL;
+    if (full) {  // spec 041: the way on from a chat too full to answer
+      const go = el("button", "ghost strong", "Continue in a new chat");
+      go.type = "button";
+      go.title = "A new chat that starts from a handoff of this one, with room again";
+      go.addEventListener("click", continueChat);
+      row.append(go);
+    }
     if (resumable) {  // spec 025: go on from where it stopped, keeping the steps already taken
-      const go = el("button", "ghost strong", "Continue");
+      const go = el("button", full ? "ghost" : "ghost strong", "Continue");
       go.type = "button";
       go.title = "Go on from where it stopped. The steps already taken are kept.";
       go.addEventListener("click", resume);
       row.append(go);
     }
-    const btn = el("button", resumable ? "ghost" : "ghost strong", resumable ? "Start over" : "Try again");
+    const btn = el("button", resumable || full ? "ghost" : "ghost strong", resumable ? "Start over" : "Try again");
     btn.type = "button";
     btn.title = "Answer your last message again from the start";
     btn.addEventListener("click", regenerate);
@@ -4832,6 +4840,10 @@
     return part;
   }
 
+  // Spec 041: the chat itself is too full to answer; its error line offers Continue in a new chat.
+  const TOO_FULL = "This chat no longer fits in this model's memory, even after room was made. Continue in a new "
+    + "chat, or pick a model with more room.";
+
   function friendlyError(e) {
     if (e.status === 502 || e.message === "ollama_unreachable") {
       return "Ollama is not running. It is being started now. Try again in a few seconds.";
@@ -4840,7 +4852,7 @@
     if (e.code === "too_long") {
       return e.alone
         ? "Your last message is larger than this model's whole memory. Send it in smaller parts, or pick a model with more room."
-        : "This chat no longer fits in this model's memory, even after room was made. Start a new chat, or pick a model with more room.";
+        : TOO_FULL;
     }
     if (e.status === 409) return e.message;  // the app kept this chat on this PC, and says why
     return "The model could not answer: " + e.message;

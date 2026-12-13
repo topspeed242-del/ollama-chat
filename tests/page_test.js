@@ -71,8 +71,8 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "queueMessage", "joinQueued", "sendQueued", "putBack", "dropQueued", "cancelQueued", "send", "regenerate", "resume",
   "fixedCost", "roomFor", "summaryStart", "alone", "friendlyError", "outline", "wire", "wakeModel", "stuckAsk",
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
-  "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn"];
-const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline"];
+  "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow"];
+const CONSTS = ["linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -1115,6 +1115,22 @@ test("041 review: a handoff that is ready while the owner goes on in the old cha
     assert.equal(p.streamed, 0, meanwhile);
     assert.ok(p.toasts.includes("The continued chat is ready."), meanwhile + ": " + p.toasts.join(" | "));
   }
+});
+
+test("041: a chat too full to answer offers Continue in a new chat on its error line", async () => {
+  const p = makePage({ hooks: { api: continuing(async () => ({ chat: continued(), carry_on: false })).api } });
+  const text = p.friendlyError({ code: "too_long" });
+  assert.equal(text, p.TOO_FULL);
+  assert.match(text, /Continue in a new chat/);
+  p.state.chat = oldChat();
+  const buttons = p.retryRow(text, true, false).children.filter((c) => c.tag === "button");
+  assert.deepEqual(buttons.map((b) => b.textContent), ["Continue in a new chat", "Try again"]);
+  assert.equal(buttons[0].className, "ghost strong");
+  await buttons[0].click();
+  assert.ok(p.paths.includes("/api/continue"));
+  // any other error keeps its row as it was
+  const other = p.retryRow(p.friendlyError({ code: "too_long", alone: true }), true, false).children.filter((c) => c.tag === "button");
+  assert.deepEqual(other.map((b) => [b.textContent, b.className]), [["Try again", "ghost strong"]]);
 });
 
 (async () => {
