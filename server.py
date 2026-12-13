@@ -1798,6 +1798,11 @@ def handoff_outline(chat: dict) -> list[dict]:
     h = chat.get("handoff") if isinstance(chat.get("handoff"), dict) else {}
     entries = [e for e in (h.get("outline") if isinstance(h.get("outline"), list) else []) if isinstance(e, dict)]
     entries += [e for e in (_outline_entry(m) for m in chat.get("messages") or [] if isinstance(m, dict)) if e]
+    return _outline_once(entries)
+
+
+def _outline_once(entries: list[dict]) -> list[dict]:
+    """Each outline entry once; above HANDOFF_OUTLINE, those that make a chat private and the newest others."""
     out, seen = [], set()
     for e in entries:
         key = json.dumps(e, sort_keys=True)
@@ -1848,13 +1853,8 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
         return {"error": "Cancelled."}
     text = note["text"]
     title = source.get("title") or "New chat"
-    notes = next((m["notes"] for m in reversed(messages) if m.get("role") == "tool"
-                  and m.get("tool_name") == "keep_notes" and isinstance(m.get("notes"), list)), h.get("notes") or [])
-    # The chats before this one, the newest first: recall still finds the others when one of them is deleted.
-    line = [source["id"]]
-    for cid in h.get("line") or ([h["from"]] if isinstance(h.get("from"), str) else []):
-        if isinstance(cid, str) and cid not in line:
-            line.append(cid)
+    notes = _notes_of(source)
+    line = _chain(source)
     handoff = {"text": text, "from": source["id"], "title": title[:200], "at": int(time.time() * 1000),
                "outline": handoff_outline(source), "line": line[:chat_memory.LINE_MOST]}
     if notes:
@@ -1872,6 +1872,84 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
     if source.get("pins"):
         chat["pins"] = list(source["pins"])  # spec 042 FR-3
     return {"chat": chat, "carry_on": carries_on(source)}
+
+
+def _notes_of(chat: dict) -> list:
+    """The newest notes of a chat (spec 027), or those its handoff brought."""
+    h = chat.get("handoff") if isinstance(chat.get("handoff"), dict) else {}
+    return next((m["notes"] for m in reversed(chat.get("messages") or []) if m.get("role") == "tool"
+                 and m.get("tool_name") == "keep_notes" and isinstance(m.get("notes"), list)), h.get("notes") or [])
+
+
+def _chain(chat: dict) -> list[str]:
+    """A chat and the chats before it, the newest first: recall still finds the others when one of them is
+    deleted (spec 041)."""
+    h = chat.get("handoff") if isinstance(chat.get("handoff"), dict) else {}
+    line = [chat["id"]]
+    for cid in h.get("line") or ([h["from"]] if isinstance(h.get("from"), str) else []):
+        if isinstance(cid, str) and cid not in line:
+            line.append(cid)
+    return line
+
+
+MERGE_PART = 4000   # spec 042 FR-7: each chat's part of a merged chat's note
+MERGE_TITLE = 100   # a chat's title in its "From" line
+
+
+def _cut_at_line(text: str, most: int) -> str:
+    if len(text) <= most:
+        return text
+    cut = text[:most]
+    end = cut.rfind("\n")
+    return (cut[:end] if end > most // 2 else cut).rstrip()
+
+
+def merge_chats(a: dict, b: dict, new_id: str, gone=None) -> dict:
+    """Spec 042 FR-7: a new chat that goes on from two chats. Its note is both notes (each kept as its chat's
+    ready note), each under its chat's title; recall searches both lines; it is private, used the web or
+    allowed links if either chat did; pins and notes of both, no plan. {"chat"} or {"error"}. Nothing is saved
+    here, and neither chat is changed (but for its ready note)."""
+    if a["id"] == b["id"]:
+        return {"error": "Pick another chat to continue with."}
+    if not a.get("messages") or not b.get("messages"):
+        return {"error": "This chat has nothing to hand over yet."}
+    parts = []
+    for chat in (a, b):
+        note = write_note(chat, gone)
+        if "error" in note:
+            return note
+        if gone is not None and gone():
+            return {"error": "Cancelled."}
+        parts.append(_cut_at_line(note["text"], MERGE_PART))
+    title_a, title_b = (a.get("title") or "New chat"), (b.get("title") or "New chat")
+    text = (f"From \u201c{title_a[:MERGE_TITLE]}\u201d:\n{parts[0]}\n\n"
+            f"From \u201c{title_b[:MERGE_TITLE]}\u201d:\n{parts[1]}")
+    la, lb = _chain(a), _chain(b)
+    line = []
+    for cid in la[:max(chat_memory.LINE_MOST - len(lb), chat_memory.LINE_MOST // 2)] + lb:
+        if cid not in line:
+            line.append(cid)  # both chats always; the chats before them as far as there is room
+    notes = []
+    for n in _notes_of(a) + _notes_of(b):
+        if n not in notes:
+            notes.append(n)
+    handoff = {"text": text, "from": a["id"], "title": title_a[:200], "with": {"id": b["id"], "title": title_b[:200]},
+               "at": int(time.time() * 1000), "outline": _outline_once(handoff_outline(a) + handoff_outline(b)),
+               "line": line[:chat_memory.LINE_MOST]}
+    if notes:
+        handoff["notes"] = notes
+    left = chat_memory.left_out(text, chat_memory.fact_lines(a) + chat_memory.fact_lines(b))
+    if left:
+        handoff["left_out"] = left
+    bare = lambda t: t[len(CONTINUED):] if t.startswith(CONTINUED) else t  # noqa: E731
+    now = int(time.time() * 1000)
+    chat = {"id": new_id, "title": (CONTINUED + bare(title_a) + " + " + bare(title_b))[:180],
+            "model": a.get("model", ""), "created": now, "updated": now, "messages": [], "kind": "continued",
+            "parent": a["id"], "handoff": handoff}
+    pins = clean_pins((a.get("pins") or []) + (b.get("pins") or []))
+    if pins:
+        chat["pins"] = pins
+    return {"chat": chat}
 
 
 def _clean_plan(raw) -> list[dict]:
@@ -2828,6 +2906,28 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             agent_tools.copy_chat_folders(cid, new_id)
             self.send_json(200, {"chat": STORE.get(new_id), "carry_on": out["carry_on"]})
+            return True
+        if path == "/api/merge":
+            # spec 042 FR-7: continue with another chat. Progress and Cancel as /api/continue.
+            body = self.read_dict()
+            cid, wid = str(body.get("chat") or ""), str(body.get("with") or "")
+            a = STORE.get(cid) if CHAT_ID.match(cid) else None
+            b = STORE.get(wid) if CHAT_ID.match(wid) else None
+            if a is None or b is None:
+                self.send_json(404, {"error": "chat not found"})
+                return True
+            gone = (lambda: page_gone(self.connection)) if hasattr(self, "connection") else None
+            new_id = secrets.token_hex(8)
+            with replying():
+                out = merge_chats(a, b, new_id, gone)
+            if "error" not in out and gone is not None and gone():
+                out = {"error": "Cancelled."}
+            if "error" in out or not STORE.put(new_id, out["chat"]):
+                self.send_json(400, {"error": out.get("error") or "The new chat could not be saved."})
+                return True
+            agent_tools.copy_chat_folders(cid, new_id)
+            agent_tools.copy_chat_folders(wid, new_id, add=True)
+            self.send_json(200, {"chat": STORE.get(new_id)})
             return True
         if path == "/api/night/undo":
             body = self.read_dict()

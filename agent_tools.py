@@ -253,14 +253,16 @@ def grant_project(folder: str, kind: str) -> None:
         save_settings(settings)
 
 
-def copy_chat_folders(source: str, target: str) -> None:
+def copy_chat_folders(source: str, target: str, add: bool = False) -> None:
     """Spec 028: a fork or side chat gets the folders its chat already has (given there by the owner in the
-    Windows folder window); nothing new is allowed by this."""
+    Windows folder window); nothing new is allowed by this. `add` (spec 042, a merged chat): added to the
+    folders the target has already."""
     with _lock:
         settings = load_settings()
         dirs = list(settings["chat_folders"].get(source) or [])
         if dirs:
-            settings["chat_folders"][target] = dirs[:MAX_FOLDERS]
+            have = list(settings["chat_folders"].get(target) or []) if add else []
+            settings["chat_folders"][target] = (have + [d for d in dirs if d not in have])[:MAX_FOLDERS]
             save_settings(settings)
 
 

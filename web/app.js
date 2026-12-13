@@ -2974,6 +2974,77 @@
     if (draft) { els.input.value = draft; autoGrow(); updateSend(); }
     if (made.carry_on) carryOn(state.chat);
   }
+  // ---- spec 042 FR-7: continue with another chat. A new chat starts from the handoffs of both.
+  function mergeChoices(currentId, query) {
+    const q = String(query || "").trim().toLowerCase();
+    return state.chats.filter((c) => c.id !== currentId && (!q || String(c.title || "").toLowerCase().includes(q)))
+      .sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  }
+  function drawMerge() {
+    const chat = state.chat;
+    const rows = mergeChoices(chat && chat.id, $("mergeInput").value).slice(0, 50).map((c) => {
+      const row = el("button", "cmd-item");
+      row.type = "button";
+      const name = el("span", null, c.title || "New chat");
+      name.dir = "auto";
+      row.append(icon("chat", 15), name);
+      row.addEventListener("click", () => { $("mergeDialog").close(); mergeWith(c.id); });
+      return row;
+    });
+    $("mergeList").replaceChildren(...(rows.length ? rows : [el("p", "cmd-group", "No other chat matches.")]));
+  }
+  function openMerge() {
+    const chat = state.chat;
+    if (!chat || !chat.messages.length) { toast("Nothing to hand over yet."); return; }
+    $("mergeInput").value = "";
+    drawMerge();
+    $("mergeDialog").showModal();
+    $("mergeInput").focus();
+  }
+  function wireMerge() {
+    const input = $("mergeInput");
+    input.addEventListener("input", drawMerge);
+    input.addEventListener("keydown", (e) => {
+      const first = $("mergeList").querySelector(".cmd-item");
+      if (e.key === "Enter" && first) { e.preventDefault(); first.click(); }
+      else if (e.key === "ArrowDown" && first) { e.preventDefault(); first.focus(); }
+    });
+    $("mergeList").addEventListener("keydown", (e) => {
+      const rows = [...$("mergeList").querySelectorAll(".cmd-item")], at = rows.indexOf(document.activeElement);
+      if (e.key === "ArrowDown" && at >= 0 && at < rows.length - 1) { e.preventDefault(); rows[at + 1].focus(); }
+      else if (e.key === "ArrowUp" && at >= 0) { e.preventDefault(); (at ? rows[at - 1] : input).focus(); }
+    });
+    $("mergeDialog").addEventListener("click", (e) => { if (e.target === $("mergeDialog")) $("mergeDialog").close(); });
+  }
+  async function mergeWith(otherId) {
+    const chat = state.chat;
+    if (!chat || !chat.messages.length) { toast("Nothing to hand over yet."); return; }
+    if (state.busy) { toast("Wait until the answer is finished, or press Stop first."); return; }
+    if (handing || briefing) { toast("A handoff is already being written."); return; }
+    const ctrl = new AbortController();
+    const n = chat.messages.length;
+    handing = { id: chat.id, ctrl };
+    showNotice("Writing the handoffs of both chats for a new chat. It takes a minute or two.", { label: "Cancel", run: () => ctrl.abort() });
+    let made;
+    try {
+      await saveChat(chat);  // the server writes the handoff from the saved chat
+      made = await api("/api/merge", { method: "POST", body: { chat: chat.id, with: otherId }, signal: ctrl.signal });
+    } catch (e) {
+      if (state.chat === chat) hideNotice();
+      if (e.name !== "AbortError") toast("These chats could not be continued: " + e.message);
+      return;
+    } finally {
+      handing = null;
+    }
+    await loadChats();
+    if (state.chat !== chat || state.busy || chat.messages.length !== n) {
+      toast("The new chat is ready.", { label: "Open", run: () => openChat(made.chat.id) });
+      return;
+    }
+    const draft = els.input.value;
+    await openChat(made.chat.id);
+    if (draft) { els.input.value = draft; autoGrow(); updateSend(); }
+  }
   // The new chat goes on with the task, from the handoff (the hidden note of spec 025, in other words).
   function carryOn(chat) {
     if (!chat || state.busy || state.chat !== chat) return;
@@ -3111,10 +3182,13 @@
   // At the top of a continued chat: what was carried over, folded once the chat has messages of its own.
   function handoffCard(chat) {
     const parent = parentOf(chat), h = chat.handoff;
+    const other = h.with && state.chats.find((c) => c.id === h.with.id);  // spec 042 FR-7: a merged chat
     const card = el("details", "handoff-card");
     if (!chat.messages.length) card.open = true;
     const sum = el("summary");
-    sum.append(icon("branch", 15), el("span", null, "Carried over from \u201c" + (h.title || (parent && parent.title) || "an earlier chat") + "\u201d"));
+    const from = "\u201c" + (h.title || (parent && parent.title) || "an earlier chat") + "\u201d";
+    sum.append(icon("branch", 15), el("span", null, "Carried over from " + from
+      + (h.with ? " and \u201c" + (h.with.title || (other && other.title) || "another chat") + "\u201d" : "")));
     const body = el("div", "handoff-body");
     const text = el("p", "handoff-text", h.text);
     body.append(text);
@@ -3123,12 +3197,20 @@
     if (Array.isArray(h.plan) && h.plan.length) body.append(planList(h.plan, false));
     const acts = el("div", "handoff-acts");
     if (parent) {
-      const back = el("button", "cp-link", "Open the original");
+      const back = el("button", "cp-link", h.with ? "Open " + from : "Open the original");
       back.type = "button";
       back.addEventListener("click", () => openChat(parent.id));
       acts.append(back);
     } else {
       acts.append(el("span", "handoff-gone", "The original chat was deleted."));
+    }
+    if (h.with && other) {
+      const second = el("button", "cp-link", "Open \u201c" + (other.title || "the other chat") + "\u201d");
+      second.type = "button";
+      second.addEventListener("click", () => openChat(other.id));
+      acts.append(second);
+    } else if (h.with) {
+      acts.append(el("span", "handoff-gone", "The other chat was deleted."));
     }
     const go = el("button", "ghost strong", "Carry on");
     go.type = "button";
@@ -3731,7 +3813,7 @@
       };
       acts.append(b("pencil", "Rename", startRename), b("pin", chat.pinned ? "Pinned" : "Pin", () => togglePin(chat.id), !!chat.pinned),
         b("download", "Save", exportChat), b("branch", "Continue in new chat", continueChat),  // spec 041
-        b("copy", "Copy as brief", copyBrief));  // spec 042
+        b("side", "Continue with another chat\u2026", openMerge), b("copy", "Copy as brief", copyBrief));  // spec 042
       parts.push(acts);
     }
     ui.panelBody.replaceChildren(...parts);
@@ -3850,6 +3932,7 @@
       { label: ui.panel.hidden ? "Show the This chat panel" : "Hide the This chat panel", icon: "panelR", keys: ["Ctrl", "Shift", "L"], run: togglePanel },
       has && { label: "Start a side chat", icon: "side", hint: "A question on the side; this chat stays as it is", run: sideChat },
       has && { label: "Continue in a new chat", icon: "branch", hint: "A fresh chat that starts from a handoff of this one", run: continueChat },
+      has && { label: "Continue with another chat\u2026", icon: "side", hint: "A new chat from the handoffs of this chat and another", run: openMerge },
       has && { label: "Copy as brief", icon: "copy", hint: "The handoff, plan, pins and notes as Markdown", run: copyBrief },  // spec 042
       { label: "Show background tasks", icon: "spark", hint: "What the app and this PC are running", run: showBackground },
       !isNarrow() && { label: docRoot.dataset.side === "hidden" ? "Show the chat list" : "Hide the chat list", icon: "panel",
@@ -6498,6 +6581,7 @@
   wire022();
   wireKeep();  // spec 042
   wireAppSettings();  // spec 042
+  wireMerge();  // spec 042
   renderThread();
   renderChatList();
   updateSend();

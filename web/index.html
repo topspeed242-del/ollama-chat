@@ -252,6 +252,18 @@
   <div class="cmd-list" id="cmdList" role="listbox" aria-label="Results"></div>
 </dialog>
 
+<!-- spec 042: continue with another chat (merge two) -->
+<dialog class="dialog cmd" id="mergeDialog" aria-label="Continue with another chat">
+  <div class="cmd-field">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"/></svg>
+    <input id="mergeInput" type="text" dir="auto" placeholder="Continue with which chat?" autocomplete="off" spellcheck="false"
+           aria-controls="mergeList">
+    <kbd>Esc</kbd>
+  </div>
+  <p class="merge-lead">A new chat starts from the handoffs of both chats. Both stay as they are.</p>
+  <div class="cmd-list" id="mergeList" aria-label="Other chats"></div>
+</dialog>
+
 <!-- spec 020: the sections on the left, the open one on the right; app.js draws both -->
 <dialog class="dialog" id="accessDialog" aria-labelledby="accessTitle">
   <div class="access-rail">

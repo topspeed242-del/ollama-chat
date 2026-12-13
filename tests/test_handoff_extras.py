@@ -17,7 +17,8 @@ import chat_memory as cm  # noqa: E402
 import server  # noqa: E402
 import tidy  # noqa: E402
 from test_cloud import CLOUD, Base, FakeRequest, said  # noqa: E402
-from test_continue import OLD, model_answers  # noqa: E402
+from test_continue import NOTES, OLD, READ, model_answers  # noqa: E402
+from test_chat_memory import Base as MemoryBase, bot, step, user  # noqa: E402
 
 # A made-up chat: the summarised part names a port (in a step's result) and a folder (in the owner's message),
 # the part after it a timeout. One line is said twice.
@@ -601,6 +602,97 @@ class NightTests(NoteBase):
         self.assertEqual(unloads, ["gemma"])
         self.assertTrue(any("summary" in line for line in done), done)
         self.assertTrue(any("ready note" in line for line in done), done)
+
+
+MAIL = {"id": "bbbb0001", "title": "Mail", "model": "qwen", "messages": [
+    said("Set up the mail please"), {"role": "assistant", "content": "On it."},
+    dict(NOTES, notes=["Train at 9", "Hotel is booked for two nights"]),
+    {"role": "assistant", "content": "Mail works now."}], "pins": ["Seat 12A"]}
+
+
+class MergeTests(NoteBase):
+    def merged(self, a, b, text="NOTE"):
+        with mock.patch.object(server, "ollama", model_answers(text)):
+            return server.merge_chats(self.keep(a), self.keep(b), "cccc3333")
+
+    def test_a_merged_chat_has_both_notes_pins_and_notes_and_no_plan(self):
+        out = self.merged(dict(OLD, pins=["listen_port = 7443", "Seat 12A"]), MAIL)
+        chat, h = out["chat"], out["chat"]["handoff"]
+        self.assertEqual(h["text"], "From \u201cPlan a trip\u201d:\nNOTE\n\nFrom \u201cMail\u201d:\nNOTE")
+        self.assertEqual((h["from"], h["title"], h["with"]), (OLD["id"], "Plan a trip", {"id": MAIL["id"], "title": "Mail"}))
+        self.assertEqual(h["line"], [OLD["id"], MAIL["id"]])
+        self.assertEqual(h["notes"], ["Hotel is booked for two nights", "Train at 9"])
+        self.assertNotIn("plan", h)
+        self.assertEqual(chat["pins"], ["listen_port = 7443", "Seat 12A"])
+        self.assertEqual((chat["title"], chat["kind"], chat["parent"]), ("Continued: Plan a trip + Mail", "continued", OLD["id"]))
+        self.assertEqual(chat["messages"], [])
+        self.assertEqual(server.STORE.ready_of(OLD["id"])["text"], "NOTE")  # each note is its chat's ready note
+        self.assertEqual(server.STORE.ready_of(MAIL["id"])["text"], "NOTE")
+        self.assertEqual(server.clean_handoff(h), h)
+
+    def test_the_title_is_cut_and_each_note_kept_to_its_part(self):
+        long = "\n".join("line %d %s" % (i, "w" * 60) for i in range(90))
+        out = self.merged(dict(OLD, title="Continued: " + "x" * 300), MAIL, text=long)
+        chat = out["chat"]
+        self.assertEqual(len(chat["title"]), 180)
+        self.assertTrue(chat["title"].startswith("Continued: xxx"))
+        parts = chat["handoff"]["text"].split("\n\nFrom \u201c")
+        self.assertEqual(len(parts), 2)
+        self.assertLessEqual(len(parts[0].split(":\n", 1)[1]), server.MERGE_PART)
+        self.assertTrue(parts[0].endswith(("w" * 60)))  # cut at a line end
+        self.assertLessEqual(len(chat["handoff"]["text"]), server.HANDOFF_MOST)
+
+    def test_a_merged_chat_is_private_when_either_is(self):
+        clean = dict(copy.deepcopy(MAIL), id="bbbb0002", title="Clean")
+        private = dict(copy.deepcopy(MAIL), messages=MAIL["messages"] + [READ])
+        out = self.merged(clean, private)
+        self.assertTrue(t.chat_kind(out["chat"]["handoff"]["outline"])[0])
+        ask = {"model": CLOUD, "messages": [said("go on")], "tools": True, "handoff": out["chat"]["handoff"]}
+        with self.assertRaises(server.Refused):
+            server.chat_payload(ask)
+        out = self.merged(clean, dict(copy.deepcopy(MAIL), id="bbbb0003"))
+        self.assertFalse(t.chat_kind(out["chat"]["handoff"]["outline"])[0])
+
+    def test_both_from_one_chat_keep_it_once(self):
+        root = {"text": "R", "from": "ffff0001", "title": "Root", "outline": [server._outline_entry(READ)], "line": ["ffff0001"]}
+        a = dict(copy.deepcopy(MAIL), id="bbbb0004", title="A", handoff=root, kind="continued", parent="ffff0001")
+        b = dict(copy.deepcopy(MAIL), id="bbbb0005", title="B", handoff=root, kind="continued", parent="ffff0001")
+        h = self.merged(a, b)["chat"]["handoff"]
+        self.assertEqual(h["line"], ["bbbb0004", "ffff0001", "bbbb0005"])
+        self.assertEqual(h["outline"].count(server._outline_entry(READ)), 1)
+
+    def test_merging_a_chat_with_itself_is_refused(self):
+        a, b = self.keep(OLD), self.keep(MAIL)
+        self.assertEqual(FakeRequest("/api/merge", {"chat": a["id"], "with": a["id"]}).go()[0], 400)
+        self.assertEqual(FakeRequest("/api/merge", {"chat": a["id"], "with": "ffff0000"}).go()[0], 404)
+        self.assertEqual(FakeRequest("/api/merge", {"chat": "ffff0000", "with": a["id"]}).go()[0], 404)
+        settings = t.load_settings()
+        settings["chat_folders"] = {a["id"]: [self.docs], b["id"]: [self.work]}
+        t.save_settings(settings)
+        with mock.patch.object(server, "ollama", model_answers("NOTE")), mock.patch.object(cm, "start_index"):
+            code, out = FakeRequest("/api/merge", {"chat": a["id"], "with": b["id"]}).go()
+        self.assertEqual(code, 200)
+        new = out["chat"]
+        self.assertEqual(server.STORE.get(new["id"])["handoff"]["with"]["id"], b["id"])
+        self.assertEqual(t.load_settings()["chat_folders"][new["id"]], [self.docs, self.work])  # folders of both
+
+
+class MergeRecallTests(MemoryBase):
+    def test_recall_in_a_merged_chat_finds_a_line_of_each(self):
+        a = {"id": "srv00001", "title": "Server setup", "model": "m", "messages": [
+            user("Check the server config please"), bot("", [("read_file", {"path": "C:/srv/server.ini"})]),
+            step("read_file", "[main]\nlisten_port = 8443\n" + "x = 1\n" * 40, "Read server.ini"), bot("Port 8443.")]}
+        b = {"id": "mail0001", "title": "Mail setup", "model": "m", "messages": [
+            user("Check the mail config please"), bot("", [("read_file", {"path": "C:/srv/mail.ini"})]),
+            step("read_file", "[smtp]\nsmtp_port = 2525\n" + "y = 2\n" * 40, "Read mail.ini"), bot("Port 2525.")]}
+        with mock.patch.object(cm, "start_index"):
+            server.STORE.put(a["id"], a)
+            server.STORE.put(b["id"], b)
+            with mock.patch.object(server, "ollama", model_answers("NOTE")):
+                out = server.merge_chats(server.STORE.get(a["id"]), server.STORE.get(b["id"]), "both0001")
+            self.assertTrue(server.STORE.put("both0001", out["chat"]))
+        self.assertIn("listen_port = 8443", cm.recall({"query": "listen_port"}, "both0001")["content"])
+        self.assertIn("smtp_port = 2525", cm.recall({"query": "smtp_port"}, "both0001")["content"])
 
 
 if __name__ == "__main__":

@@ -73,7 +73,7 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
   "pinText", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
-  "takeSaved", "nightLine"];
+  "takeSaved", "nightLine", "mergeChoices", "mergeWith"];
 // (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
 const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
 const found = [], PARTS = [];
@@ -1290,6 +1290,34 @@ test("042: Tidied up last night with Undo", async () => {
 test("042: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
+});
+
+test("042: the picker lists the other chats newest first and searches", () => {
+  const p = makePage();
+  p.state.chats = [{ id: "a", title: "Old trip", updated: 1 }, { id: "b", title: "Mail setup", updated: 3 },
+    { id: "c", title: "This one", updated: 5 }, { id: "d", title: "Trip budget", updated: 4 }];
+  assert.deepEqual(p.mergeChoices("c", "").map((x) => x.id), ["d", "b", "a"]);
+  assert.deepEqual(p.mergeChoices("c", "trip").map((x) => x.id), ["d", "a"]);
+});
+
+test("042: merging opens the new chat", async () => {
+  const asked = [];
+  const opened = [];
+  const made = { id: "n1", title: "Continued: A + B", model: "m", messages: [], kind: "continued", parent: "a",
+    handoff: { text: "From \u201cA\u201d:\nN", from: "a", title: "A", with: { id: "b", title: "B" }, outline: [] } };
+  const p = makePage({ hooks: { api: async (path, opts) => {
+    asked.push([path, opts.body]);
+    return path === "/api/chats/n1" ? made : { chat: made };
+  } } });
+  p.state.chat = { id: "a", model: "m", title: "A", messages: [user("hi"), bot("hello")] };
+  p.state.chats = [{ id: "a", title: "A", updated: 2 }, { id: "b", title: "B", updated: 1 }];
+  await p.mergeWith("b");
+  assert.deepEqual(asked.find(([path]) => path === "/api/merge"), ["/api/merge", { chat: "a", with: "b" }]);
+  assert.equal(p.state.chat.id, "n1");
+  assert.ok(p.notices.some((t) => /both chats/.test(t)), p.notices.join(" | "));
+  p.state.chat = { id: "a", model: "m", title: "A", messages: [] };
+  await p.mergeWith("b");
+  assert.equal(p.toasts.at(-1), "Nothing to hand over yet.");
 });
 
 (async () => {

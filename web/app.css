@@ -868,3 +868,7 @@ input, textarea { caret-color: var(--accent); }
 /* spec 042 FR-6: Tidied up last night */
 .cp-night { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .cp-night .cp-sub { margin: 0; }
+/* spec 042 FR-7: continue with another chat */
+.merge-lead { margin: 0; padding: 8px 18px 0; font-size: var(--fs-xs); color: var(--muted); }
+#mergeList .cmd-item { width: 100%; border: 0; background: none; color: inherit; font: inherit; text-align: start; }
+#mergeList .cmd-item:hover, #mergeList .cmd-item:focus-visible { background: var(--tint); outline: 0; }
