@@ -113,8 +113,8 @@ class NoteBase(Base):
             self.assertTrue(server.STORE.put(chat["id"], copy.deepcopy(chat)))
         return server.STORE.get(chat["id"])
 
-    def ready(self, chat, upto, text="READY NOTE"):
-        r = {"text": text, "upto": upto, "at": 1, "model": "gemma", "mark": mark(chat, upto)}
+    def ready(self, chat, upto, text="READY NOTE", **more):
+        r = dict({"text": text, "upto": upto, "at": 1, "model": "gemma", "mark": mark(chat, upto)}, **more)
         self.assertTrue(server.STORE.set_owned(chat["id"], ready=r))
         return server.STORE.get(chat["id"])
 
@@ -758,6 +758,54 @@ class MergeTests(NoteBase):
         new = out["chat"]
         self.assertEqual(server.STORE.get(new["id"])["handoff"]["with"]["id"], b["id"])
         self.assertEqual(t.load_settings()["chat_folders"][new["id"]], [self.docs, self.work])  # folders of both
+
+
+class WhoWroteTests(NoteBase):
+    """Spec 042 FR-9 (42.1): which model wrote a note, and how long it took."""
+    def test_a_written_note_keeps_its_model_and_seconds(self):
+        chat = self.keep(OLD)
+        with mock.patch.object(server, "ollama", model_answers("NOTE")), \
+                mock.patch.object(server, "note_clock", side_effect=[100.0, 125.4]):
+            out = server.continue_chat(chat, "bbbb2222")
+        ready = server.STORE.ready_of(OLD["id"])
+        self.assertEqual((ready["model"], ready["secs"]), ("qwen", 25))
+        h = out["chat"]["handoff"]
+        self.assertEqual((h["model"], h["secs"]), ("qwen", 25))
+        self.assertEqual(server.clean_handoff(h), h)
+
+    def test_a_fresh_ready_note_brings_its_model_and_seconds(self):
+        chat = self.ready(self.keep(OLD), len(OLD["messages"]), secs=18)
+        with mock.patch.object(server, "ollama", model_answers("NEW")):
+            h = server.continue_chat(chat, "bbbb2222")["chat"]["handoff"]
+        self.assertEqual((h["model"], h["secs"]), ("gemma", 18))
+        chat = self.ready(self.keep(OLD), len(OLD["messages"]))  # a note from 42, without a time
+        with mock.patch.object(server, "ollama", model_answers("NEW")):
+            h = server.continue_chat(chat, "bbbb2222")["chat"]["handoff"]
+        self.assertEqual(h["model"], "gemma")
+        self.assertNotIn("secs", h)
+
+    def test_seconds_that_are_not_a_time_are_dropped(self):
+        msgs = OLD["messages"]
+        r = {"text": "N", "upto": len(msgs), "at": 1, "model": "gemma", "mark": mark(OLD, len(msgs))}
+        for bad in ("25", -3, True, None, float("nan"), float("inf")):
+            self.assertNotIn("secs", server.clean_ready(dict(r, secs=bad), msgs), bad)
+        self.assertEqual(server.clean_ready(dict(r, secs=25.6), msgs)["secs"], 26)
+        self.assertEqual(server.clean_ready(dict(r, secs=10 ** 9), msgs)["secs"], server.NOTE_SECS_MOST)
+        clean = server.clean_handoff({"text": "N", "from": OLD["id"], "model": "m" * 300, "secs": "x"})
+        self.assertEqual(len(clean["model"]), 200)
+        self.assertNotIn("secs", clean)
+        self.assertNotIn("model", server.clean_handoff({"text": "N", "from": OLD["id"]}))
+
+    def test_a_merged_chat_names_both_models_and_adds_the_times(self):
+        a = self.ready(self.keep(OLD), len(OLD["messages"]), secs=10)
+        b = self.ready(self.keep(MAIL), len(MAIL["messages"]), secs=15, model="qwen")
+        with mock.patch.object(server, "ollama", model_answers("X")):
+            h = server.merge_chats(a, b, "cccc3333")["chat"]["handoff"]
+        self.assertEqual((h["model"], h["secs"]), ("gemma + qwen", 25))
+        b = self.ready(self.keep(MAIL), len(MAIL["messages"]), secs=15)
+        with mock.patch.object(server, "ollama", model_answers("X")):
+            h = server.merge_chats(a, b, "cccc3333")["chat"]["handoff"]
+        self.assertEqual((h["model"], h["secs"]), ("gemma", 25))
 
 
 class MergeRecallTests(MemoryBase):

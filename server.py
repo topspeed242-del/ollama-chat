@@ -25,6 +25,7 @@ import http.client
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import secrets
@@ -56,7 +57,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "42"
+APP_VERSION = "42.1"
 APP_DATE = "14 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -1682,8 +1683,23 @@ def clean_ready(r, messages: list) -> dict | None:
             or not _whole(r.get("upto")) or not isinstance(r.get("mark"), str)
             or not r["mark"] or r["mark"] != ready_mark(messages, r["upto"])):
         return None
-    return {"text": r["text"].strip()[:HANDOFF_CHARS], "upto": r["upto"], "at": _number(r.get("at"), 0),
-            "model": str(r.get("model") or "")[:200], "mark": r["mark"]}
+    out = {"text": r["text"].strip()[:HANDOFF_CHARS], "upto": r["upto"], "at": _number(r.get("at"), 0),
+           "model": str(r.get("model") or "")[:200], "mark": r["mark"]}
+    secs = note_secs(r.get("secs"))
+    if secs is not None:
+        out["secs"] = secs  # FR-9 (42.1)
+    return out
+
+
+NOTE_SECS_MOST = 24 * 3600
+note_clock = time.monotonic  # FR-9: what a note's time is counted with (a test sets its own)
+
+
+def note_secs(value) -> int | None:
+    """Spec 042 FR-9 (42.1): how long a note took, in whole seconds; None when `value` is not such a time."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        return None
+    return min(round(value), NOTE_SECS_MOST)
 
 
 _note_guard = threading.Lock()
@@ -1722,10 +1738,12 @@ def write_note(source: dict, gone=None, quiet: bool = False) -> dict:
         facts = chat_memory.handoff_facts(source, TALK_PART, HANDOFF_FACTS, start=facts_from)
         if facts:  # FR-12: no extra request, so a very long chat takes about as long as a short one
             lines = [FACTS_HEAD] + facts + [FACTS_END] + lines
+        began = note_clock()
         note = _summarise(lines, note_model(source.get("model") or ""), before, HANDOFF_PROMPT, gone, "handoff",
                           HANDOFF_TOKENS, 2 * HANDOFF_CHARS, quiet=quiet)
         if "error" in note:
             return note
+        secs = note_secs(note_clock() - began)  # FR-9: loading the model included
         text = note["summary"]
         if len(text) > HANDOFF_CHARS:  # a note that ran long ends at the end of a line
             cut = text[:HANDOFF_CHARS]
@@ -1733,6 +1751,8 @@ def write_note(source: dict, gone=None, quiet: bool = False) -> dict:
             text = cut[:end].rstrip() if end > HANDOFF_CHARS // 2 else cut
         out = {"text": text, "upto": len(messages), "at": int(time.time() * 1000), "model": note["model"],
                "mark": ready_mark(messages, len(messages))}
+        if secs is not None:
+            out["secs"] = secs
         if source.get("id"):
             # A whole note is kept as the ready note even when its caller went away meanwhile (a request came,
             # or Cancel): a Continue waiting for it uses it (final review of spec 042). A note cut off between
@@ -1881,6 +1901,7 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
                "outline": handoff_outline(source), "line": line[:chat_memory.LINE_MOST]}
     if notes:
         handoff["notes"] = list(notes)
+    handoff.update(_written_by([note]))  # FR-9 (42.1)
     plan = _open_plan(messages)
     if plan:
         handoff["plan"] = [dict(step) for step in plan]
@@ -1896,6 +1917,20 @@ def continue_chat(source: dict, new_id: str, gone=None) -> dict:
         if source.get("pins_private"):
             chat["pins_private"] = True
     return {"chat": chat, "carry_on": carries_on(source)}
+
+
+def _written_by(notes: list) -> dict:
+    """Spec 042 FR-9 (42.1): the model(s) that wrote the notes of a handoff, and how long that took in all.
+    A time only when every note has one."""
+    models = []
+    for n in notes:
+        if n.get("model") and n["model"] not in models:
+            models.append(n["model"])
+    out = {"model": " + ".join(models)[:200]} if models else {}
+    times = [n.get("secs") for n in notes]
+    if all(isinstance(x, int) for x in times):
+        out["secs"] = note_secs(sum(times))
+    return out
 
 
 def _notes_of(chat: dict) -> list:
@@ -1937,7 +1972,7 @@ def merge_chats(a: dict, b: dict, new_id: str, gone=None) -> dict:
         return {"error": "Pick another chat to continue with."}
     if not a.get("messages") or not b.get("messages"):
         return {"error": "This chat has nothing to hand over yet."}
-    parts = []
+    parts, written = [], []
     for chat in (a, b):
         note = write_note(chat, gone)
         if "error" in note:
@@ -1945,6 +1980,7 @@ def merge_chats(a: dict, b: dict, new_id: str, gone=None) -> dict:
         if gone is not None and gone():
             return {"error": "Cancelled."}
         parts.append(_cut_at_line(note["text"], MERGE_PART))
+        written.append(note)
     title_a, title_b = (a.get("title") or "New chat"), (b.get("title") or "New chat")
     text = (f"From \u201c{title_a[:MERGE_TITLE]}\u201d:\n{parts[0]}\n\n"
             f"From \u201c{title_b[:MERGE_TITLE]}\u201d:\n{parts[1]}")
@@ -1962,6 +1998,7 @@ def merge_chats(a: dict, b: dict, new_id: str, gone=None) -> dict:
                "line": line[:chat_memory.LINE_MOST]}
     if notes:
         handoff["notes"] = notes
+    handoff.update(_written_by(written))  # FR-9 (42.1)
     fa, fb = chat_memory.fact_lines(a), chat_memory.fact_lines(b)
     both = [x for pair in itertools.zip_longest(fa, fb) for x in pair if x is not None]  # each chat in turn
     left = chat_memory.left_out(text, both)
@@ -2023,6 +2060,11 @@ def clean_handoff(h) -> dict | None:
     plan = _clean_plan(h.get("plan"))
     if plan:
         out["plan"] = plan
+    if isinstance(h.get("model"), str) and h["model"].strip():
+        out["model"] = h["model"].strip()[:200]  # FR-9 (42.1): who wrote the note
+    secs = note_secs(h.get("secs"))
+    if secs is not None:
+        out["secs"] = secs
     return out
 
 

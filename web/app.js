@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "42";
+  const PAGE_VERSION = "42.1";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -3130,7 +3130,19 @@
   // in the background, so the panel asks for the chat's one now and then.
   function readyLine(chat) {
     if (!chat || !chat.ready || chat.ready.upto !== chat.messages.length) return null;
-    return el("p", "cp-sub", "Handoff ready: Continue in a new chat and Copy as brief need no wait.");
+    const line = el("p", "cp-sub", "Handoff ready: Continue in a new chat and Copy as brief need no wait.");
+    const by = noteBy(chat.ready);  // FR-9 (42.1)
+    if (!by) return line;
+    const box = el("div", "cp-ready");
+    box.append(line, el("p", "cp-sub", by));
+    return box;
+  }
+  // ---- spec 042 FR-9 (42.1): which model wrote a note and how long it took, e.g. "Note by qwen4-slim-160 \u00b7 25 s".
+  function noteBy(n) {
+    if (!n || typeof n.model !== "string" || !n.model.trim()) return "";
+    const name = "Note by " + n.model.trim().replace(/:latest\b/g, "");
+    if (!Number.isFinite(n.secs) || n.secs < 0) return name;
+    return name + " \u00b7 " + (n.secs < 60 ? n.secs + " s" : Math.round(n.secs / 60) + " min");
   }
   const readyAsked = new Map();
   const sameSummary = (a, b) => !!(a && b && a.text === b.text && a.upto === b.upto);
@@ -3192,6 +3204,8 @@
     const body = el("div", "handoff-body");
     const text = el("p", "handoff-text", h.text);
     body.append(text);
+    const by = noteBy(h);  // FR-9 (42.1)
+    if (by) body.append(el("p", "handoff-by", by));
     const left = leftOutList(chat, (now) => { text.textContent = now.text; });  // spec 042 FR-1
     if (left) body.append(left);
     if (Array.isArray(h.plan) && h.plan.length) body.append(planList(h.plan, false));

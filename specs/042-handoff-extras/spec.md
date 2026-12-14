@@ -125,6 +125,15 @@ and a new chat starts from both notes. Recall searches both chats.
   - Pins and notes of both; no plan. Title "Continued: A + B", cut to 180 characters. The handoff card links to
     both chats.
 - **FR-8 Version.** The app's version is 42 (spec 038).
+- **FR-9 Who wrote the note** (42.1, added 14 Dec 2026 at the owner's request, an (ootb) idea):
+  - A ready note keeps the model that wrote it (as now) and how long that took, in whole seconds (`secs`: from
+    the first request to the last piece, loading the model included). A topped-up note counts the top-up only.
+  - A continued chat's handoff keeps both (`model`, `secs`). A merged chat: both models joined with " + " when
+    they differ, and the two times added.
+  - The This chat panel shows "Note by <model> · <time>" under "Handoff ready"; the handoff card of a
+    continued chat shows it under the note. ":latest" is left out of the name. Under a minute: "25 s";
+    else whole minutes, "2 min". No model: no line. No time: the model only.
+  - Version 42.1.
 
 ## Edge cases
 

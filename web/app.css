@@ -688,6 +688,7 @@ input, textarea { caret-color: var(--accent); }
 .handoff-card > summary:hover span { text-decoration: underline; }
 .handoff-body { padding: 0 12px 10px; }
 .handoff-text { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); line-height: 1.5; }
+.handoff-by { margin: -4px 0 10px; font-size: var(--fs-xs); color: var(--muted); }
 .handoff-acts { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .handoff-gone { flex: 1; }
 .continued-line { margin: 14px 0 0; }

@@ -73,9 +73,9 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
   "pinText", "selectionMoved", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
-  "takeSaved", "nightLine", "mergeChoices", "mergeWith"];
+  "takeSaved", "nightLine", "mergeChoices", "mergeWith", "noteBy", "handoffCard", "planList"];
 // (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
-const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL"];
+const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL", "parentOf"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -1248,6 +1248,34 @@ test("042: Handoff ready shows only for a note that covers the newest message", 
   assert.equal(p.readyLine(chat), null);
   chat.ready.upto = 2;
   assert.match(texts(p.readyLine(chat)).join(" "), /^Handoff ready/);
+});
+
+test("42.1: the note line names the model and the time", () => {
+  const p = makePage();
+  assert.equal(p.noteBy({ model: "qwen4-slim-160:latest", secs: 25 }), "Note by qwen4-slim-160 \u00b7 25 s");
+  assert.equal(p.noteBy({ model: "gemma", secs: 59 }), "Note by gemma \u00b7 59 s");
+  assert.equal(p.noteBy({ model: "gemma", secs: 60 }), "Note by gemma \u00b7 1 min");
+  assert.equal(p.noteBy({ model: "gemma4:12b-it-qat", secs: 130 }), "Note by gemma4:12b-it-qat \u00b7 2 min");
+  assert.equal(p.noteBy({ model: "qwen4-slim-160:latest + gemma:latest", secs: 40 }),
+    "Note by qwen4-slim-160 + gemma \u00b7 40 s");
+  assert.equal(p.noteBy({ model: "gemma" }), "Note by gemma");  // a note from 42 has no time
+  assert.equal(p.noteBy({ secs: 5 }), "");
+  assert.equal(p.noteBy(null), "");
+});
+
+test("42.1: Handoff ready and the handoff card say which model wrote the note", () => {
+  const p = makePage();
+  const chat = { id: "c1", model: "m", messages: [user("hi"), bot("hello")],
+    ready: { text: "N", upto: 2, model: "qwen4-slim-160:latest", secs: 25 } };
+  assert.ok(texts(p.readyLine(chat)).includes("Note by qwen4-slim-160 \u00b7 25 s"));
+  delete chat.ready.model;
+  assert.ok(!texts(p.readyLine(chat)).some((t) => t.startsWith("Note by")));
+  const next = { id: "c2", kind: "continued", parent: "c1", messages: [],
+    handoff: { text: "NOTE", from: "c1", model: "gemma:latest", secs: 8 } };
+  p.state.chats = [chat, next];
+  assert.ok(texts(p.handoffCard(next)).includes("Note by gemma \u00b7 8 s"));
+  delete next.handoff.model;
+  assert.ok(!texts(p.handoffCard(next)).some((t) => t.startsWith("Note by")));
 });
 
 test("042: the note model list holds only models on this PC", () => {
