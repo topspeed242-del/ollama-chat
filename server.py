@@ -48,6 +48,7 @@ import chat_memory
 import pictures
 import tidy
 import doc_search
+import engine
 import free_pool
 import learned
 import helpers
@@ -102,6 +103,9 @@ def configure(port: int, data_dir: str) -> None:
     pictures.configure(DATA_DIR, lambda m: free_other_models(m), lambda: seer_model(),
                        lambda m: {"options": model_options(m), "keep_alive": keep_for(m)},  # spec 036
                        lambda m: not is_cloud(m) and "vision" in capabilities(m, m))  # never a cloud model
+    # spec 043: a picture for a mode of Basalt is read by Basalt
+    pictures.ROUTE = lambda m: (lambda payload, timeout: model_call(payload, timeout, kind="picture")) \
+        if engine.is_mode(m) else None
 
 
 configure(PORT, APP_DIR)
@@ -132,6 +136,66 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DETACHED = 0x00000008 | 0x00000200 if os.name == "nt" else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 
 
+# ---------------------------------------------------------------- the two engines (spec 043)
+#
+# The app has two engines. Ollama runs the owner's models as before. Basalt runs one model, Qwen4, which the app
+# offers as three modes with model names of their own (engine.py). Every request is routed by its model's name:
+# a mode name goes to Basalt, any other name to Ollama. The "engine" setting decides which names the page is
+# offered (status) and what a name of the other engine becomes (resolve_model).
+
+BASALT = engine.Basalt()
+MODE_CAPS = ["completion", "vision", "thinking", "tools"]
+
+
+def engine_kind(settings: dict | None = None) -> str:
+    """The engine in use: "basalt" or "ollama"."""
+    return (settings or agent_tools.load_settings())["engine"]
+
+
+def basalt() -> "engine.Basalt":
+    """Basalt with the owner's settings of this moment (its folder, model file and port)."""
+    BASALT.configure(agent_tools.load_settings()["basalt"], DATA_DIR)
+    BASALT.before_start = _free_ollama_models  # its model needs the card that Ollama's models hold
+    return BASALT
+
+
+def roles_now(settings: dict | None = None) -> dict:
+    """Which model plays which part with the engine in use: Basalt's three modes (and the owner's cloud
+    model), or the owner's models in Ollama."""
+    settings = settings or agent_tools.load_settings()
+    roles = settings["model_roles"]
+    if engine_kind(settings) != "basalt":
+        return roles
+    out = {role: engine.mode_name(role) for role in model_roles.ROLES}
+    if roles.get(model_roles.CLOUD):
+        out[model_roles.CLOUD] = roles[model_roles.CLOUD]
+    return out
+
+
+def resolve_model(name: str, settings: dict | None = None) -> str:
+    """The model that answers for `name` with the engine in use. A chat keeps the name of the model it was
+    written with, and a page opened before the engine was switched still sends it: a name of the other engine
+    becomes the model with the same part here (the Ollama Coder's chat goes on in Basalt's Coder mode)."""
+    settings = settings or agent_tools.load_settings()
+    roles = settings["model_roles"]
+    if engine_kind(settings) == "basalt":
+        if engine.is_mode(name) or model_roles.is_cloud_name(name) or (name and name == roles.get(model_roles.CLOUD)):
+            return name
+        role = model_roles.role_of(name, roles)
+        return engine.mode_name(role if role in model_roles.ROLES else "everyday")
+    role = engine.mode_of(name)
+    return (roles.get(role) or roles.get("everyday") or name) if role else name
+
+
+def model_call(payload: dict, timeout: float = 600, stop=None, kind: str = "chat") -> dict:
+    """One request to a model on this PC that is answered whole, in the shape of Ollama's reply, by the
+    engine that has the model. `stop()`: the caller gives up (Basalt only). `kind`: what the request is for,
+    for the log of freezes."""
+    if engine.is_mode(payload.get("model")):
+        return basalt().chat(payload, timeout, stop, kind)
+    return ollama("api/chat", payload, timeout=timeout)
+
+
 # ---------------------------------------------------------------- Ollama
 
 def ollama(path: str, payload: dict | None = None, timeout: float = 5.0) -> dict:
@@ -148,6 +212,8 @@ _start_tried: float | None = None
 
 
 def capabilities(name: str, key: str) -> list[str]:
+    if engine.is_mode(name):
+        return MODE_CAPS  # spec 043: Basalt's one model sees, thinks and uses tools in every mode
     if key not in _caps:
         try:
             shown = ollama("api/show", {"model": name})
@@ -164,6 +230,8 @@ def capabilities(name: str, key: str) -> list[str]:
 def think_levels(name: str) -> tuple[list[str], str]:
     """Spec 029: the thinking levels a model on this PC offers ("low" to "max" for Qwen4) and its default one;
     ([], "") for a model that only thinks or does not. Known once its capabilities were asked for."""
+    if engine.is_mode(name):
+        return engine.LEVELS, engine.THINK[engine.mode_of(name)][1]
     if name not in _levels:
         capabilities(name, name)
     return _levels.get(name, ([], ""))
@@ -390,6 +458,8 @@ _sizes: dict[str, int] = {}  # model name -> bytes on disk, learned from Ollama'
 
 
 def installed_chat_models() -> list[str]:
+    if engine_kind() == "basalt":
+        return [engine.mode_name(role) for role in model_roles.ROLES]  # spec 043: the one model's modes
     if not _sizes:
         status()
     return [name for name in _sizes if not is_cloud(name)]
@@ -411,8 +481,14 @@ class Refused(Exception):
 
 def is_cloud(name: str) -> bool:
     """True unless Ollama lists this model as installed on this PC: then its chat is answered somewhere else."""
+    if engine.is_mode(name):
+        return False  # spec 043: a mode of the model Basalt runs on this PC
     if model_roles.is_cloud_name(name):
         return True
+    settings = agent_tools.load_settings()
+    if engine_kind(settings) == "basalt":
+        # Ollama's list is not read while Basalt answers: the cloud model is the one the owner set as such
+        return bool(name) and name == settings["model_roles"].get(model_roles.CLOUD)
     if not _sizes:
         status()
     return bool(_sizes) and _sizes.get(name, 0) < MIN_LOCAL_BYTES
@@ -491,22 +567,27 @@ def cloud_refusal(model: str, settings: dict, messages) -> str:
 
 def keep_for(model: str) -> str:
     """How long Ollama keeps `model` loaded after a request, as Ollama writes it ("30m"). Spec 029."""
+    if engine.is_mode(model):
+        return f"{engine.KEEP_MINUTES}m"  # Basalt is stopped by the app itself after that long (BASALT.tick)
     return f"{model_roles.keep_minutes(_sizes.get(model))}m"
 
 
 def unload_all() -> list[str]:
     """Spec 029, "Unload now": every chat model leaves the graphics card and memory. Returns their names."""
     stop_warm()
+    gone = [engine.TITLE] if BASALT.stop("the owner pressed Unload") else []  # spec 043
     try:
         running = [m.get("name") or m.get("model") for m in ollama("api/ps", timeout=3).get("models", [])]
     except (OSError, ValueError):
-        return []
-    free_other_models("")  # "" is no model's name: all of them go (the small search model stays)
-    return [n for n in running if n]
+        return gone
+    _free_ollama_models("")  # "" is no model's name: all of them go (the small search model stays)
+    return gone + [n for n in running if n]
 
 
 def room_for(model: str) -> int:
     """The room (context length) a request to this model on this PC gets. The page reads it from status()."""
+    if engine.is_mode(model):
+        return engine.ROOM
     return model_roles.context_for(_sizes.get(model), model)
 
 
@@ -525,6 +606,8 @@ def model_options(model: str, **more) -> dict:
 def seer_model() -> str:
     """Spec 026: the model on this PC that looks at pictures for a model that cannot: the Everyday model if it
     can see, otherwise the smallest installed one that can. '' if none can."""
+    if engine_kind() == "basalt":
+        return engine.mode_name("everyday")  # spec 043 FR-9: the one model reads pictures itself
     try:
         installed = [(m.get("name") or m.get("model"), m.get("size") or 0, m.get("digest") or "")
                      for m in ollama("api/tags").get("models", [])]
@@ -575,7 +658,18 @@ def describe_pictures(payload: dict, new: bool = True) -> bool:
 
 
 def free_other_models(model: str) -> None:
-    """Keep one chat model in memory: unload the others, so this one gets the whole graphics card."""
+    """Keep one chat model in memory: unload the others, so this one gets the whole graphics card. Spec 043:
+    the two engines never hold the card together. A model of Ollama's is about to be asked: Basalt is stopped.
+    A mode of Basalt's: Ollama's models go when Basalt starts (BASALT.before_start), so nothing is asked of
+    Ollama while Basalt already runs."""
+    if engine.is_mode(model):
+        return
+    BASALT.stop("a model in Ollama was asked")
+    _free_ollama_models(model)
+
+
+def _free_ollama_models(model: str = "") -> None:
+    """Unload Ollama's chat models other than `model` ('' = all of them)."""
     try:
         running = ollama("api/ps", timeout=3).get("models", [])
     except (OSError, ValueError):
@@ -637,6 +731,15 @@ def warm_payload(data, blank: bool = False, remote: bool = False) -> dict | None
 def _warm_call(payload: dict, stop: threading.Event) -> bool:
     """Send the wake-up to Ollama and wait for it; given up as soon as `stop` is set (closing the connection
     makes Ollama stop reading). True if Ollama answered it."""
+    if engine.is_mode(payload["model"]):
+        # spec 043: with Basalt the wake-up also starts the engine (about 15 seconds) before the chat is read
+        try:
+            model_call(payload, 600, stop.is_set, kind="wake-up")
+            return True
+        except OSError as exc:
+            if not isinstance(exc, engine.Stopped):
+                log.info("could not wake %s: %s", payload["model"], exc)
+            return False
     conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=600)
     try:
         conn.request("POST", "/api/chat", json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json"})
@@ -917,6 +1020,8 @@ def background_tick() -> None:
 
 
 def _ollama_chat(body: dict) -> dict:
+    if engine.is_mode(body.get("model")):
+        return model_call(body, 300, kind="helper")  # spec 043
     conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=300)
     try:
         conn.request("POST", "/api/chat", json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
@@ -940,6 +1045,7 @@ def helper_call(payload: dict) -> dict:
 
 
 helpers.CALL = helper_call
+helpers.ROLES = roles_now  # spec 043: "thinker" is the Thinker of the engine in use
 helpers.ROOM = room_for  # the helper's talk stays inside the model's room
 
 
@@ -1002,6 +1108,8 @@ def warm(data, remote: bool = False) -> dict:
     not written yet. That wakes the model too, unless a game or video holds the graphics card (card_busy): then
     the wake-up waits for the owner's first words."""
     model = data.get("model") if isinstance(data, dict) else None
+    if isinstance(model, str) and model:
+        model = resolve_model(model)  # spec 043: the model of the engine in use (chat_payload does the same)
     if not isinstance(model, str) or not model or is_cloud(model):
         return {"started": False, "why": "not a model on this PC"}
     payload = warm_payload(data, remote=remote)
@@ -1175,7 +1283,7 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
         if wire is None:
             return None
         messages.append(wire)
-    model = data["model"]
+    model = resolve_model(data["model"])  # spec 043: a name of the other engine becomes this engine's
     # Spec 012: a long chat's older part arrives as a summary plus an outline of its steps. Every privacy
     # decision below looks at the outline too, so a chat that read files before the summary still did.
     earlier = earlier_part(data.get("summary"))
@@ -1524,8 +1632,9 @@ def _summarise(lines: list[str], model: str, before: str, prompt: str, gone=None
     is then read in two halves. `gone()`: the page went away (Cancel), checked before each piece. `quiet`
     (spec 042, a ready note by day): no other model is unloaded and no wake-up is stopped for it.
     {"summary", "model", "asked"} or {"error"}."""
+    model = resolve_model(model) if model else model  # spec 043
     if not model or is_cloud(model) or model not in installed_chat_models():
-        model = agent_tools.load_settings()["model_roles"].get("everyday", "")  # the cloud gets nothing here
+        model = roles_now().get("everyday", "")  # the cloud gets nothing here
     if not quiet:
         stop_warm(unless=model)
         free_other_models(model)
@@ -1551,10 +1660,13 @@ def _summarise(lines: list[str], model: str, before: str, prompt: str, gone=None
             payload["think"] = False
         asked += 1
         try:
-            reply = ollama("api/chat", payload, timeout=600)
+            reply = model_call(payload, 600, gone, kind=what)
         except Exception as exc:  # noqa: BLE001 - the page shows the old note instead
-            if (isinstance(exc, urllib.error.HTTPError) and exc.code == 400 and too_long(_refusal(exc)) is not None
-                    and len(piece) > 2000 and asked < SUMMARY_ROUNDS):
+            if isinstance(exc, engine.Stopped):
+                return {"error": "Cancelled."}
+            full = isinstance(exc, engine.TooLong) or (  # spec 043: Basalt's refusal, or Ollama's
+                isinstance(exc, urllib.error.HTTPError) and exc.code == 400 and too_long(_refusal(exc)) is not None)
+            if full and len(piece) > 2000 and asked < SUMMARY_ROUNDS:
                 half = len(piece) // 2  # it did not fit after all: the same text in two halves
                 todo[:0] = [piece[:half], piece[half:]]
                 continue
@@ -1623,6 +1735,10 @@ def note_model(chat_model: str) -> str:
     """Spec 042 FR-4: the model that writes notes, briefs, merged notes and night summaries: the one set in
     Settings when it is on this PC, else the chat's own model when it is, else the everyday model. Never a cloud
     model."""
+    if engine_kind() == "basalt":
+        # spec 043: the one model writes the notes, in the chat's own mode (the mode only names the note)
+        mode = resolve_model(chat_model or "")
+        return mode if engine.is_mode(mode) else engine.mode_name("everyday")
     roles = agent_tools.load_settings()["model_roles"]
     local = installed_chat_models()
     for name in (roles.get("notes") or "", chat_model or ""):
@@ -2742,7 +2858,17 @@ class Handler(BaseHTTPRequestHandler):
                 # spec 042 FR-4: notes are written on this PC, by a model that is here
                 self.send_json(400, {"error": "That model is not on this PC."})
                 return True
+            was = engine_kind()
             result = agent_tools.update_settings(change)
+            if result["engine"] != was:
+                # spec 043 FR-12: the other engine answers from the next message on. What was known about the
+                # old one's models is forgotten, and Basalt gives the card back when Ollama takes over.
+                log.info("the engine is now %s", result["engine"])
+                for known in (_sizes, _caps, _levels):
+                    known.clear()
+                stop_warm()
+                if result["engine"] != "basalt":
+                    BASALT.stop("the engine was switched to Ollama")
             touched = isinstance(change, dict) and (
                 "remove_doc_folder" in change or "documents" in (change.get("access") or {}))
             if touched and result["access"]["documents"]:
@@ -2942,7 +3068,7 @@ class Handler(BaseHTTPRequestHandler):
             # Auto: which model should answer this message.
             body = self.read_dict()
             settings = agent_tools.load_settings()
-            roles = settings["model_roles"]
+            roles = roles_now(settings)  # spec 043: the modes of Basalt, or the owner's models in Ollama
             # Cloud only if it is on, this PC is signed in, and nothing in the chat has to stay here.
             # `messages` is the chat's outline (roles, tool names, attachments), enough for that rule.
             cloud = cloud_state(settings)
@@ -3092,6 +3218,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "bad request"})
             return
         fixed = fixed_tokens(payload, earlier_part(data.get("summary"))["text"])
+        if engine.is_mode(payload["model"]):
+            self.chat_basalt(payload, fixed, parts)  # spec 043
+            return
         cloud = is_cloud(payload["model"])
         if cloud:
             # The model on this PC stays loaded: the cloud needs no room on the graphics card.
@@ -3148,6 +3277,55 @@ class Handler(BaseHTTPRequestHandler):
                 # The page stopped the reply (or Ollama dropped it). Leaving this
                 # block closes the call to Ollama, which stops the generation.
                 pass
+
+
+    def chat_basalt(self, payload: dict, fixed: int, parts: dict) -> None:
+        """Spec 043: one chat request answered by Basalt. The page gets the lines it gets from Ollama, written
+        by engine.Stream, and two more: {"restart": true} when the engine failed and was started again (what
+        came before it is void), and {"error", "code"} when that did not help."""
+        model = payload["model"]
+        stop_warm(unless=model)
+        connection = getattr(self, "connection", None)
+        lines = basalt().stream(payload, "chat", (lambda: page_gone(connection)) if connection is not None else None)
+        try:
+            try:
+                first = next(lines, None)
+            except engine.TooLong as exc:
+                # The chat is larger than the room: the page makes room and asks once more, as with Ollama.
+                log.info("a chat did not fit %s's room: %s", model, str(exc)[:120])
+                self.send_json(413, {"error": "This chat no longer fits in the model's memory.", "code": "too_long",
+                                     "tokens": exc.tokens, "room": exc.room, "fixed": fixed})
+                return
+            except engine.LowMemory as exc:
+                # FR-7: the owner is told what holds the memory, and may start the model all the same
+                most = sorted(((background.pc() or {}).get("programs") or []), key=lambda p: p.get("mem") or 0,
+                              reverse=True)[:3]
+                self.send_json(503, {"error": str(exc), "code": "low_memory", "free_gb": exc.free_gb,
+                                     "programs": [{"name": p.get("name"), "mem": p.get("mem")} for p in most]})
+                return
+            except engine.Stopped:
+                return  # the page went away while the model was starting
+            except engine.EngineError as exc:
+                log.warning("Basalt could not answer: %s", exc)
+                self.send_json(502, {"error": str(exc), "code": "engine_down"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Fixed-Tokens", str(fixed))  # the app's own part of this request (fixed_tokens)
+            if parts:
+                self.send_header("X-Fixed-Parts", json.dumps(parts, separators=(",", ":")))
+            self.end_headers()
+            try:
+                while first is not None:
+                    self.wfile.write(json.dumps(first, ensure_ascii=False).encode("utf-8") + b"\n")
+                    self.wfile.flush()
+                    first = next(lines, None)
+            except (OSError, engine.Stopped):
+                pass  # the page stopped the reply: closing the lines below ends the engine's work on it
+        finally:
+            lines.close()
 
 
 class Server(ThreadingHTTPServer):
@@ -3242,6 +3420,7 @@ def main() -> int:
         pass
     finally:
         server.server_close()
+        BASALT.stop("the app is closing")  # spec 043 FR-5: the card and the memory are free again
     return 0
 
 

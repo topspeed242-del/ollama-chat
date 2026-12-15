@@ -5,6 +5,8 @@ No test reaches a real engine: the stand-in is tests/fake_engine.py, on a port t
 
 Run from the app folder:  python -m unittest discover -s tests
 """
+import email.message
+import io
 import json
 import logging
 import os
@@ -14,13 +16,18 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import offline  # noqa: E402,F401  spec 029: no test reaches a real engine
 
+import agent_tools  # noqa: E402
 import engine  # noqa: E402
 import fake_engine as fake  # noqa: E402
+import helpers  # noqa: E402
+import pictures  # noqa: E402
+import server  # noqa: E402
 
 logging.getLogger("ollama-chat").addHandler(logging.NullHandler())  # the freezes played here are meant
 GB = 1024 ** 3
@@ -566,6 +573,308 @@ class FreezeTests(EngineBase):
         self.assertEqual(rest[-1]["code"], "engine_stopped")
         self.assertNotIn({"restart": True}, rest)
         self.assertEqual(self.host.started, 1)
+
+
+# ---------------------------------------------------------------- the server routes each name to its engine
+
+ROLES = {"everyday": "gemma:12b", "coder": "slim:latest", "thinker": "bonsai:27b", "cloud": "kimi:cloud",
+         "notes": "slim:latest"}
+APP_PORT = 8796
+
+
+class Page(server.Handler):
+    """A request made on this PC, without a network connection. Keeps what the handler sent back."""
+
+    def __init__(self, path, body=None, command="POST"):  # noqa: D107 - no socket
+        self.command, self.path, self.body, self.answer = command, path, body, None
+        self.headers = email.message.Message()
+        self.headers["Host"] = f"127.0.0.1:{APP_PORT}"
+        self.headers["Origin"] = f"http://127.0.0.1:{APP_PORT}"
+        self.status, self.sent, self.wfile = 0, {}, io.BytesIO()
+
+    def send_json(self, code, obj):
+        self.answer = (code, obj)
+
+    def read_json(self):
+        return self.body
+
+    def send_response(self, code, message=None):
+        self.status = code
+
+    def send_header(self, name, value):
+        self.sent[name] = value
+
+    def end_headers(self):
+        pass
+
+    def go(self):
+        self.handle_request(True)
+        return self.answer
+
+    def lines(self) -> list[dict]:
+        return [json.loads(x) for x in self.wfile.getvalue().decode("utf-8").splitlines() if x.strip()]
+
+
+class ServerBase(EngineBase):
+    """The app with its settings in a folder of the test, Basalt played by the fake, and an Ollama that fails
+    the test when a chat is sent to it."""
+    ENGINE = "basalt"
+
+    def setUp(self):
+        super().setUp()
+        server.configure(APP_PORT, self.root)
+        self.settings(engine=self.ENGINE)
+        self.kept = server.BASALT
+        server.BASALT = self.b
+        for known in (server._sizes, server._caps, server._levels):
+            known.clear()
+        self.asked = []  # what was asked of Ollama
+
+        def ollama(path, payload=None, timeout=5.0):
+            self.asked.append((path, payload))
+            if path == "api/ps":
+                return {"models": []}
+            if path == "api/tags":
+                return {"models": [{"name": n, "size": 8 * GB, "digest": n} for n in ROLES.values() if "cloud" not in n]}
+            if path == "api/show":
+                return {"capabilities": ["completion"]}
+            raise AssertionError(f"Ollama was asked for {path}")
+        patch = mock.patch.object(server, "ollama", ollama)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        server.stop_warm()
+        server.BASALT = self.kept
+        super().tearDown()
+        server.configure(8770, server.APP_DIR)
+
+    def settings(self, **more):
+        data = {"model_roles": dict(ROLES), "cloud_on": False,
+                "basalt": {"folder": self.folder, "model": self.model, "port": self.port}}
+        data.update(more)
+        with open(os.path.join(self.root, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def sent(self, i: int = -1) -> dict:
+        return self.host.log["requests"][i]
+
+
+class RoutingTests(ServerBase):
+    def test_settings_default_to_ollama(self):
+        os.remove(os.path.join(self.root, "settings.json"))
+        s = agent_tools.load_settings()
+        self.assertEqual(s["engine"], "ollama")
+        self.assertEqual(s["basalt"], {"folder": "", "model": "", "port": 8091, "dlls": "", "options": {},
+                                       "engine_options": {}})
+        self.assertEqual(server.engine_kind(), "ollama")
+
+    def test_the_page_never_gets_the_engines_folders(self):
+        self.assertEqual(agent_tools.public_settings()["engine"], "basalt")
+        self.assertNotIn("basalt", agent_tools.public_settings())
+
+    def test_roles_with_basalt_are_the_three_modes(self):
+        self.assertEqual(server.roles_now(), {"everyday": "qwen4:everyday", "coder": "qwen4:coder",
+                                              "thinker": "qwen4:thinker", "cloud": "kimi:cloud"})
+        self.assertEqual(server.installed_chat_models(), ["qwen4:everyday", "qwen4:coder", "qwen4:thinker"])
+        self.settings(engine="ollama")
+        self.assertEqual(server.roles_now(), ROLES)
+
+    def test_a_stale_name_is_mapped_not_cloud(self):
+        ask = {"model": "slim:latest", "messages": [{"role": "user", "content": "hi"}]}
+        payload = server.chat_payload(ask)
+        self.assertEqual(payload["model"], "qwen4:coder")
+        self.assertEqual(payload["options"]["num_ctx"], 128000)  # a model on this PC: it has a room
+        self.assertFalse(server.is_cloud("qwen4:coder"))
+        self.assertEqual(server.resolve_model("bonsai:27b"), "qwen4:thinker")
+        self.assertEqual(server.resolve_model("something:else"), "qwen4:everyday")
+        self.assertEqual(server.resolve_model("kimi:cloud"), "kimi:cloud")
+        self.settings(engine="ollama")
+        self.assertEqual(server.resolve_model("qwen4:thinker"), "bonsai:27b")
+        self.assertEqual(server.resolve_model("gemma:12b"), "gemma:12b")
+        self.assertEqual(server.resolve_model("something:else"), "something:else")
+
+    def chat(self, **more) -> Page:
+        page = Page("/api/chat", dict({"model": "qwen4:coder", "messages": [{"role": "user", "content": "hi"}]}, **more))
+        page.go()
+        return page
+
+    def test_a_chat_is_streamed_from_basalt(self):
+        self.host.script.append(fake.say("Fourteen.", thinking="Let me see.", prompt=900, reply=30))
+        page = self.chat()
+        self.assertIsNone(page.answer)
+        self.assertEqual(page.status, 200)
+        self.assertIn("ndjson", page.sent["Content-Type"])
+        self.assertGreater(int(page.sent["X-Fixed-Tokens"]), 0)
+        lines = page.lines()
+        self.assertEqual(text_of(lines), "Fourteen.")
+        self.assertEqual("".join(p["message"].get("thinking", "") for p in lines), "Let me see.")
+        self.assertEqual((lines[-1]["prompt_eval_count"], lines[-1]["eval_count"]), (900, 30))
+        self.assertEqual(self.sent()["messages"][0]["role"], "system")  # the app's instructions went along
+        self.assertNotIn(("api/chat", mock.ANY), self.asked)
+
+    def test_a_freeze_reaches_the_page_as_a_restart_line(self):
+        self.host.script += [fake.freeze(first="half "), fake.say("whole")]
+        lines = self.chat().lines()
+        self.assertIn({"restart": True}, lines)
+        self.assertEqual(text_of(lines[lines.index({"restart": True}):]), "whole")
+
+    def test_too_long_is_a_413_with_numbers(self):
+        self.host.script.append(fake.refuse(140211, 131072))
+        code, told = self.chat().answer
+        self.assertEqual(code, 413)
+        self.assertEqual((told["code"], told["tokens"], told["room"]), ("too_long", 140211, 131072))
+        self.assertGreater(told["fixed"], 0)
+
+    def test_low_memory_is_a_503_with_programs(self):
+        self.b.free_memory = lambda: 3 * GB
+        with mock.patch.object(server.background, "pc", return_value={
+                "programs": [{"name": "Game", "mem": 9 * GB}, {"name": "Browser", "mem": 4 * GB},
+                             {"name": "Small", "mem": 1 * GB}, {"name": "Tiny", "mem": 1000}]}):
+            code, told = self.chat().answer
+        self.assertEqual(code, 503)
+        self.assertEqual(told["code"], "low_memory")
+        self.assertEqual(told["free_gb"], 3.0)
+        self.assertEqual([p["name"] for p in told["programs"]], ["Game", "Browser", "Small"])
+        self.assertEqual(self.host.started, 0)
+
+    def test_basalt_not_set_up_is_a_502_that_says_why(self):
+        self.settings(engine="basalt", basalt={"folder": "", "model": self.model, "port": self.port})
+        code, told = self.chat().answer
+        self.assertEqual((code, told["code"]), (502, "engine_down"))
+        self.assertIn("folder", told["error"])
+
+    def test_the_thinking_switch_and_level_reach_the_engine(self):
+        self.chat(think=False)
+        self.assertEqual(self.sent()["reasoning_effort"], "none")
+        self.chat(think=True)
+        self.assertEqual(self.sent()["reasoning_effort"], "high")
+        self.chat(think=True, effort="low")
+        self.assertEqual(self.sent()["reasoning_effort"], "low")
+        self.chat(model="qwen4:thinker", think=True)
+        self.assertEqual(self.sent()["reasoning_effort"], "max")
+        self.chat(model="qwen4:everyday", think=False)
+        self.assertEqual(self.sent()["reasoning_effort"], "none")
+        self.assertEqual(server.think_levels("qwen4:everyday"), (["low", "high", "max"], "low"))
+
+    def test_a_picture_goes_to_the_model_itself(self):
+        with mock.patch.object(pictures, "describe", side_effect=AssertionError("no picture reader with Basalt")):
+            self.chat(model="qwen4:everyday", messages=[{"role": "user", "content": "What is it?", "images": [PNG]}])
+        content = self.sent()["messages"][-1]["content"]
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertEqual(server.seer_model(), "qwen4:everyday")
+
+    def test_the_picture_tool_asks_basalt(self):
+        self.host.script.append(fake.say("A teal square."))
+        with mock.patch.object(pictures, "_post", side_effect=AssertionError("Ollama was asked")):
+            text = pictures.describe([PNG + "AA"], server.seer_model())
+        self.assertEqual(text, "A teal square.")
+        self.assertEqual(self.sent()["reasoning_effort"], "none")
+
+    def test_a_summary_is_written_by_basalt(self):
+        self.host.script.append(fake.say("Goal: tea."))
+        out = server.compact({"model": "slim:latest", "messages": [{"role": "user", "content": "I like smoked tea."},
+                                                                  {"role": "assistant", "content": "Noted."}]})
+        self.assertEqual(out["summary"], "Goal: tea.")
+        self.assertEqual(out["model"], "qwen4:coder")
+        self.assertEqual(self.sent()["reasoning_effort"], "none")
+        self.assertEqual(self.sent()["temperature"], 0.2)
+        self.assertGreater(self.sent()["max_tokens"], 0)
+
+    def test_a_summary_too_long_is_halved(self):
+        self.host.script += [fake.refuse(140000, 131072), fake.say("first half"), fake.say("both halves")]
+        long_talk = [{"role": "user", "content": "word " * 1500}, {"role": "assistant", "content": "ok"}]
+        out = server.compact({"model": "qwen4:coder", "messages": long_talk})
+        self.assertEqual(out["summary"], "both halves")
+        self.assertEqual(len(self.host.log["requests"]), 3)
+
+    def test_notes_are_written_by_the_chats_own_mode(self):
+        self.assertEqual(server.note_model("qwen4:thinker"), "qwen4:thinker")
+        self.assertEqual(server.note_model("slim:latest"), "qwen4:coder")
+        self.assertEqual(server.note_model("kimi:cloud"), "qwen4:everyday")
+        self.assertEqual(server.note_model(""), "qwen4:everyday")
+
+    def test_a_helper_round_goes_to_basalt(self):
+        self.host.script.append(fake.say("", calls=[("read_file", {"path": "a.txt"})]))
+        message = server.helper_call({"model": "qwen4:coder", "stream": False, "think": False,
+                                      "messages": [{"role": "user", "content": "look"}],
+                                      "tools": [{"type": "function", "function": {"name": "read_file"}}]})
+        self.assertEqual(message["tool_calls"], [{"function": {"name": "read_file", "arguments": {"path": "a.txt"}}}])
+        self.assertEqual(self.sent()["tools"][0]["function"]["name"], "read_file")
+        model, label, think = helpers.pick({"helper": "thinker"}, "qwen4:coder", agent_tools.load_settings())
+        self.assertEqual((model, label, think), ("qwen4:thinker", "Big thinker", True))
+        self.assertEqual(helpers.pick({}, "qwen4:coder", agent_tools.load_settings())[:2], ("qwen4:coder", "Coder"))
+
+    def test_the_wake_up_starts_the_engine(self):
+        out = server.warm({"model": "slim:latest", "messages": [{"role": "user", "content": "hi"},
+                                                               {"role": "assistant", "content": "hello"}]})
+        self.assertEqual(out, {"started": True})
+        until = time.monotonic() + 5
+        while server.warming() and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertEqual(server.warming(), "")
+        self.assertTrue(self.b.ready())
+        self.assertEqual(self.sent()["max_tokens"], 1)
+        self.assertEqual(self.sent()["model"], "qwen4")
+
+    def test_unload_stops_basalt(self):
+        self.b.ensure()
+        self.assertEqual(server.unload_all(), ["Qwen4"])
+        self.assertFalse(self.b.ready())
+        self.assertEqual(server.unload_all(), [])
+
+    def test_an_ollama_request_stops_basalt_first(self):
+        self.b.ensure()
+        server.free_other_models("gemma:12b")
+        self.assertFalse(self.b.ready())
+        self.assertEqual(self.host.engines, {})
+
+    def test_ollamas_models_leave_the_card_before_basalt_starts(self):
+        gone = []
+        with mock.patch.object(server, "_free_ollama_models", lambda keep="": gone.append(keep)):
+            self.chat()
+        self.assertEqual(gone, [""])
+
+    def test_the_engine_switch_is_saved_at_the_pc_only(self):
+        self.b.ensure()
+        code, told = Page("/api/settings", {"engine": "ollama"}, "PUT").go()
+        self.assertEqual((code, told["engine"]), (200, "ollama"))
+        self.assertEqual(agent_tools.load_settings()["engine"], "ollama")
+        self.assertFalse(self.b.ready())  # the card is free for Ollama's models
+        Page("/api/settings", {"engine": "strata"}, "PUT").go()
+        self.assertEqual(agent_tools.load_settings()["engine"], "ollama")
+        self.assertEqual(agent_tools.update_settings({"engine": "basalt"})["engine"], "basalt")
+        with open(os.path.join(self.root, "settings.json"), encoding="utf-8") as f:
+            kept = json.load(f)
+        self.assertEqual(kept["basalt"]["folder"], self.folder)  # saving a switch keeps the engine's folders
+        self.assertEqual(kept["model_roles"], ROLES)
+
+    def test_route_picks_modes(self):
+        def route(text, current="qwen4:everyday"):
+            return Page("/api/route", {"text": text, "current": current, "messages": []}).go()[1]
+        self.assertEqual(route("fix this python function")["model"], "qwen4:coder")
+        self.assertEqual(route("think hard about the trade-offs")["model"], "qwen4:thinker")
+        self.assertEqual(route("good morning")["model"], "qwen4:everyday")
+        self.assertEqual(route("good morning")["label"], "Everyday")
+
+
+class OllamaStaysTests(ServerBase):
+    ENGINE = "ollama"
+
+    def test_with_ollama_a_chat_goes_to_ollama_as_before(self):
+        self.assertEqual(server.engine_kind(), "ollama")
+        server._sizes.update({n: 8 * GB for n in ROLES.values() if "cloud" not in n})
+        payload = server.chat_payload({"model": "gemma:12b", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(payload["model"], "gemma:12b")
+        self.assertEqual(payload["keep_alive"], "5m")
+        self.assertEqual(server.note_model("gemma:12b"), "slim:latest")
+        self.assertEqual(server.seer_model(), "")  # none of the stand-in's models can see
+        self.assertEqual(self.host.started, 0)
+
+    def test_a_mode_name_left_in_a_chat_goes_to_the_same_role(self):
+        server._sizes.update({n: 8 * GB for n in ROLES.values() if "cloud" not in n})
+        payload = server.chat_payload({"model": "qwen4:coder", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(payload["model"], "slim:latest")
 
 
 if __name__ == "__main__":

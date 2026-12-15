@@ -101,6 +101,9 @@ def cached(images: list[str], ask: str = "") -> str | None:
         return _cache.get(fingerprint(images, ask))
 
 
+ROUTE = None  # set by the server (spec 043): model -> a function (payload, timeout) that asks it, or None for Ollama
+
+
 def _post(path: str, payload: dict, timeout: float) -> dict:
     req = urllib.request.Request(f"{OLLAMA}/{path}", data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json"})
@@ -121,13 +124,15 @@ def describe(images: list[str], seer: str, ask: str = ASK) -> str:
         free_others(seer)
     busy = seer
     usual = request_for(seer) if request_for else None
+    other = ROUTE(seer) if ROUTE else None  # spec 043: a model of the app's other engine is asked there
     try:
-        res = _post("api/chat", {
+        payload = {
             "model": seer, "stream": False, "think": False,
             "keep_alive": usual["keep_alive"] if usual else 0,
             "options": dict(usual["options"], temperature=0.2) if usual else {"num_ctx": 8192, "temperature": 0.2},
             "messages": [{"role": "user", "content": ask, "images": images}],
-        }, timeout=600)
+        }
+        res = other(payload, 600) if other else _post("api/chat", payload, timeout=600)
     except Exception as exc:  # noqa: BLE001 - said to the model and the owner in words
         log.warning("picture reader %s failed: %s", seer, exc)
         raise PictureError(f"The picture reader ({seer}) did not answer: {exc}") from None

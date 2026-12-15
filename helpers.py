@@ -41,6 +41,7 @@ FINISH = "You have used all your steps. Write your report now with what you have
 # fits too. Past FULL of the room the older results are shortened, and if it still does not fit, the helper
 # writes its report now.
 ROOM = None
+ROLES = None  # set by the server (spec 043): settings -> the roles as the engine in use fills them
 CHARS_PER_TOKEN = 2.5
 FULL = 0.75
 SHORT_STEP = 1500
@@ -91,7 +92,7 @@ def instructions(names: list[str]) -> str:
 
 def pick(args: dict, lead: str, settings: dict) -> tuple[str, str, bool]:
     """(model, its name for the owner, think) for the helper: the lead itself unless a role is asked for."""
-    roles = settings.get("model_roles") or {}
+    roles = ROLES(settings) if ROLES else settings.get("model_roles") or {}
     if not lead or model_roles.is_cloud_name(lead):
         raise t.ToolError("Helpers run only on this PC; a cloud model cannot use them.",
                           "Refused: helpers are for models on this PC")

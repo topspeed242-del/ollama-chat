@@ -157,7 +157,21 @@ def load_settings() -> dict:
                      for k, v in list(allowed.items())[:MAX_FOLDERS] if isinstance(k, str) and k}
     chat_allow = [c for c in data["chat_allow"] if isinstance(c, str) and CHAT_ID.match(c)][-MAX_CHAT_ALLOW:] \
         if isinstance(data.get("chat_allow"), list) else []
+    basalt = data.get("basalt") if isinstance(data.get("basalt"), dict) else {}
     return {
+        # spec 043: which engine answers the chats on this PC, "ollama" (the models as before) or "basalt" (one
+        # model for every mode), and where Basalt is: its folder, its model file, the folder of the DLLs it
+        # needs, its port, and extra lines for its config file. Only the switch is the page's to change; the
+        # rest is written here at the PC.
+        "engine": "basalt" if data.get("engine") == "basalt" else "ollama",
+        "basalt": {
+            "folder": basalt["folder"] if isinstance(basalt.get("folder"), str) else "",
+            "model": basalt["model"] if isinstance(basalt.get("model"), str) else "",
+            "port": basalt["port"] if isinstance(basalt.get("port"), int) and 1024 <= basalt["port"] <= 65000 else 8091,
+            "dlls": basalt["dlls"] if isinstance(basalt.get("dlls"), str) else "",
+            "options": basalt["options"] if isinstance(basalt.get("options"), dict) else {},
+            "engine_options": basalt["engine_options"] if isinstance(basalt.get("engine_options"), dict) else {},
+        },
         # spec 018: chats whose mode is "Allow in this chat": their commands, downloads and web steps run
         # without a card at the PC. Set by the mode menu next to the message box, at the PC only.
         "chat_allow": chat_allow,
@@ -284,6 +298,7 @@ def public_settings(remote: bool = False) -> dict:
     settings["skill_list"] = skill_book.for_page(settings)  # every skill on this PC, with on or off
     settings["pool"] = _pool().public()  # spec 032: which free services have a key (never the key), where it is on
     settings["note_model"] = settings["model_roles"].get("notes", "")  # spec 042 FR-4 ("" = the chat's own model)
+    settings.pop("basalt", None)  # spec 043: folders of this PC; the page needs only which engine is in use
     return settings
 
 
@@ -322,6 +337,8 @@ def update_settings(change) -> dict:
         for key in ("keep_private", "cloud_on", "night_tidy"):
             if isinstance(change.get(key), bool):
                 settings[key] = change[key]
+        if change.get("engine") in ("ollama", "basalt"):  # spec 043 FR-12: the Engine switch in Settings
+            settings["engine"] = change["engine"]
         pick = change.get("note_model")  # spec 042 FR-4: checked by the server (a model on this PC), "" = none
         if isinstance(pick, str):
             if pick:
