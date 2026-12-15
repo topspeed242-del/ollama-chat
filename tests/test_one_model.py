@@ -12,6 +12,7 @@ import logging
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import offline  # noqa: E402,F401  spec 029: no test reaches a real engine
 
 import agent_tools  # noqa: E402
+import chat_memory  # noqa: E402
 import engine  # noqa: E402
 import fake_engine as fake  # noqa: E402
 import helpers  # noqa: E402
@@ -260,6 +262,7 @@ class EngineBase(unittest.TestCase):
         self.root = os.path.join(HERE, "_tmp_" + secrets.token_hex(4))
         self.folder = os.path.join(self.root, "basalt")
         os.makedirs(os.path.join(self.folder, "bin"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         open(os.path.join(self.folder, "bin", engine.EXE), "w").close()
         self.model = os.path.join(self.root, "model.basalt")
         open(self.model, "w").close()
@@ -279,7 +282,6 @@ class EngineBase(unittest.TestCase):
     def tearDown(self):
         self.b.stop("the test is over")
         self.host.stop_all()
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def config(self) -> dict:
         with open(os.path.join(self.root, "basalt.json"), encoding="utf-8") as f:
@@ -481,6 +483,14 @@ class CallTests(EngineBase):
         self.assertLess(time.monotonic() - began, 1.0)
         self.assertEqual(self.host.started, 1)
 
+    def test_a_call_that_takes_too_long_is_an_error_not_a_cancel(self):
+        self.b.FREEZE = 10
+        self.host.script.append(fake.silent(3, "late"))
+        with self.assertRaises(engine.EngineError) as caught:
+            self.b.chat(ASK, timeout=0.3)
+        self.assertNotIsInstance(caught.exception, engine.Stopped)
+        self.assertIn("longer than", str(caught.exception))
+
     def test_stop_ends_a_call(self):
         self.host.script.append(fake.say("a long answer that is given up", pieces=30, gap=0.05))
         began = time.monotonic()
@@ -628,20 +638,28 @@ class ServerBase(EngineBase):
         server.BASALT = self.b
         for known in (server._sizes, server._caps, server._levels):
             known.clear()
+        server._ollama_looked = 0.0
         self.asked = []  # what was asked of Ollama
 
         def ollama(path, payload=None, timeout=5.0):
             self.asked.append((path, payload))
             if path == "api/ps":
                 return {"models": []}
+            if path == "api/version":
+                return {"version": "0.40.22"}
             if path == "api/tags":
-                return {"models": [{"name": n, "size": 8 * GB, "digest": n} for n in ROLES.values() if "cloud" not in n]}
+                return {"models": [{"name": n, "size": 8 * GB, "digest": n}
+                                   for n in dict.fromkeys(ROLES.values()) if "cloud" not in n]}
             if path == "api/show":
                 return {"capabilities": ["completion"]}
             raise AssertionError(f"Ollama was asked for {path}")
         patch = mock.patch.object(server, "ollama", ollama)
         patch.start()
         self.addCleanup(patch.stop)
+        for real in ("start_ollama", "restart_ollama"):  # the owner's Ollama is not a test's to start or stop
+            patch = mock.patch.object(server, real, side_effect=AssertionError(f"a test reached {real}()"))
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def tearDown(self):
         server.stop_warm()
@@ -875,6 +893,336 @@ class OllamaStaysTests(ServerBase):
         server._sizes.update({n: 8 * GB for n in ROLES.values() if "cloud" not in n})
         payload = server.chat_payload({"model": "qwen4:coder", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(payload["model"], "slim:latest")
+
+
+class OfflineTests(unittest.TestCase):
+    """On 15 Dec 2026 a test of this file reached the app's real "restart Ollama" step (the route it asked did
+    not yet know Basalt) and the owner's Ollama was stopped and started four times. No test may stop or start a
+    real program: offline.py refuses it."""
+
+    def test_no_test_can_stop_a_program_by_name(self):
+        with self.assertRaises(offline.ProgramBlocked):
+            subprocess.run(["taskkill", "/IM", "no-such-program-of-a-test.exe", "/F"], capture_output=True)
+        with self.assertRaises(offline.ProgramBlocked):
+            subprocess.run("taskkill /im no-such-program-of-a-test.exe /f", capture_output=True)
+
+    @unittest.skipUnless(os.name == "nt", "taskkill is a Windows program")
+    def test_a_test_can_still_stop_the_process_it_started(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], capture_output=True, timeout=20)
+            self.assertIsNotNone(child.wait(10))
+        finally:
+            child.kill()
+
+    def test_no_test_can_start_a_real_engine(self):
+        for program in (r"C:\somewhere\ollama app.exe", "ollama", os.path.join("x", "bin", engine.EXE)):
+            with self.assertRaises(offline.ProgramBlocked, msg=program):
+                subprocess.Popen([program, "serve"])
+
+    def test_other_programs_still_run(self):
+        out = subprocess.run([sys.executable, "-c", "print(6 * 7)"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), "42")
+
+    def test_a_blocked_program_is_not_mistaken_for_a_missing_one(self):
+        self.assertFalse(issubclass(offline.ProgramBlocked, OSError))  # code that expects OSError would hide it
+
+
+# ---------------------------------------------------------------- status, the card rules, background work
+
+MODES = ["qwen4:everyday", "qwen4:coder", "qwen4:thinker"]
+TALK = {"id": "aaaa0043", "title": "The tea shop", "model": "qwen4:coder", "messages": [
+    {"role": "user", "content": "I like smoked tea."},
+    {"role": "assistant", "content": "Noted: smoked tea."},
+    {"role": "user", "content": "And oolong."},
+    {"role": "assistant", "content": "Oolong too."},
+    {"role": "user", "content": "What did I say first?"},
+    {"role": "assistant", "content": "Smoked tea."}],
+    "summary": {"text": "Goal: remember the teas.", "upto": 4}}
+
+
+def until(test, seconds: float = 5.0) -> bool:
+    end = time.monotonic() + seconds
+    while not test() and time.monotonic() < end:
+        time.sleep(0.02)
+    return bool(test())
+
+
+class StatusTests(ServerBase):
+    def test_status_with_basalt_lists_three_modes(self):
+        s = server.status()
+        self.assertEqual((s["kind"], s["engine_name"], s["engine"]), ("basalt", "Basalt", "up"))
+        self.assertEqual([m["name"] for m in s["models"]], MODES)
+        coder = s["models"][1]
+        self.assertEqual((coder["title"], coder["role"], coder["label"]), ("Qwen4 · Coder", "coder", "Coder"))
+        self.assertEqual((coder["vision"], coder["thinking"], coder["think"]), (True, True, True))
+        self.assertEqual((coder["levels"], coder["level"]), (["low", "high", "max"], "high"))
+        self.assertEqual((coder["ctx"], coder["keep"]), (128000, 30))
+        self.assertFalse(s["models"][0]["think"])  # Everyday answers without thinking unless asked
+        self.assertEqual(s["models"][2]["level"], "max")
+        self.assertEqual((s["default"], s["auto"], s["loaded"]), ("qwen4:everyday", True, {}))
+        self.assertEqual((s["engine_state"], s["engine_note"]), ("stopped", ""))
+        self.assertEqual((s["app"], s["card"], s["too_big"], s["waking"]), (server.APP_VERSION, "", [], ""))
+        self.assertFalse([path for path, _ in self.asked if path in ("api/tags", "api/ps")])
+        self.assertEqual(self.host.started, 0)  # looking at the status starts nothing
+
+    def test_the_saved_default_keeps_its_part(self):
+        self.settings(engine="basalt", default_model="slim:latest")
+        self.assertEqual(server.status()["default"], "qwen4:coder")
+        self.settings(engine="basalt", default_model="qwen4:thinker")
+        self.assertEqual(server.status()["default"], "qwen4:thinker")
+
+    def test_status_while_starting_and_when_ready(self):
+        self.host.engine["slow_start"] = 0.4
+        thread = threading.Thread(target=self.b.ensure)
+        thread.start()
+        self.assertTrue(until(lambda: self.b.state()["state"] == "starting"))
+        s = server.status()
+        self.assertEqual((s["engine"], s["engine_state"], s["loaded"]), ("up", "starting", {}))
+        thread.join(5)
+        s = server.status()
+        self.assertEqual((s["engine_state"], s["engine_percent"]), ("ready", 100))
+        self.assertEqual(s["loaded"], {name: 128000 for name in MODES})
+        self.assertEqual(s["on_card"], {name: 100 for name in MODES})
+        self.assertEqual(server.loaded_models(), MODES)
+
+    def test_status_when_basalt_is_not_set_up(self):
+        os.remove(self.model)
+        s = server.status()
+        self.assertEqual(s["engine"], "down")
+        self.assertIn("model file", s["engine_note"])
+        self.assertEqual(s["kind"], "basalt")
+        self.assertEqual(server.loaded_models(), [])
+
+    def test_aliases_both_ways(self):
+        self.assertEqual(server.status()["aliases"], {"gemma:12b": "qwen4:everyday", "slim:latest": "qwen4:coder",
+                                                      "bonsai:27b": "qwen4:thinker"})
+        self.settings(engine="ollama")
+        with mock.patch.object(server, "card_state", return_value=""), \
+                mock.patch.object(server, "card_bytes", return_value=0):
+            s = server.status()
+        self.assertEqual(s["aliases"], {"qwen4:everyday": "gemma:12b", "qwen4:coder": "slim:latest",
+                                        "qwen4:thinker": "bonsai:27b"})
+
+    def test_status_with_ollama_is_as_before_plus_kind(self):
+        self.settings(engine="ollama")
+        with mock.patch.object(server, "card_state", return_value=""), \
+                mock.patch.object(server, "card_bytes", return_value=0):
+            s = server.status()
+        self.assertEqual((s["kind"], s["engine_name"], s["engine"]), ("ollama", "Ollama", "up"))
+        self.assertEqual([m["name"] for m in s["models"]], ["gemma:12b", "slim:latest", "bonsai:27b"])
+        self.assertNotIn("engine_state", s)
+        self.assertNotIn("title", s["models"][0])
+        self.assertEqual(self.host.started, 0)
+
+    def test_ollama_down_is_said_with_its_kind(self):
+        self.settings(engine="ollama")
+
+        def down(path, payload=None, timeout=5.0):
+            raise OSError("refused")
+        with mock.patch.object(server, "ollama", down), mock.patch.object(server, "start_ollama", return_value=False):
+            s = server.status()
+        self.assertEqual((s["engine"], s["kind"], s["engine_name"], s["models"]), ("down", "ollama", "Ollama", []))
+
+    def test_ollama_is_still_started_for_search(self):
+        # FR-14: search and recall keep Ollama; with Basalt the status still starts it when it does not run
+        def down(path, payload=None, timeout=5.0):
+            raise OSError("refused")
+        with mock.patch.object(server, "ollama", down), \
+                mock.patch.object(server, "start_ollama", return_value=True) as start:
+            s = server.status()
+        self.assertEqual(s["engine"], "up")
+        start.assert_called_once()
+
+    def test_the_cloud_model_is_listed_last(self):
+        cloud = {"model": "kimi:cloud", "signed_in": True, "signin_url": "", "caps": ["completion", "tools"],
+                 "think": None, "ctx": 200000}
+        with mock.patch.object(server, "cloud_state", return_value=cloud):
+            s = server.status()
+        self.assertEqual([m["name"] for m in s["models"]], MODES + ["kimi:cloud"])
+        self.assertEqual((s["models"][-1]["cloud"], s["models"][-1]["ready"], s["models"][-1]["ctx"]), (True, True, 200000))
+        self.assertEqual(s["default"], "qwen4:everyday")
+
+    def test_basalt_is_named_and_counts_as_the_model(self):
+        out = server.background.shape({
+            "programs": [{"name": "basalt", "cpu": 1, "mem": 5 * GB, "card": 9 * GB, "count": 2},
+                         {"name": "game", "cpu": 30, "mem": 2 * GB, "card": 3 * GB, "count": 1}],
+            "mem_total": 32 * GB, "mem_free": 8 * GB, "cpu": 40, "card_used": 12 * GB, "card_total": 12 * GB})
+        self.assertEqual(out["card_engine"], 9 * GB)
+        self.assertEqual([p["name"] for p in out["programs"] if p["model"]], ["Basalt (model engine)"])
+        self.assertEqual(out["card_users"], [{"name": "game", "card": 3 * GB}])
+
+    def test_background_says_the_model_is_loaded(self):
+        machine = {"ok": True, "card_used": 12 * GB, "card_engine": 8 * GB, "card_total": 12 * GB,
+                   "mem_total": 32 * GB, "mem_free": 8 * GB, "cpu_others": 0}
+
+        def slow():
+            with mock.patch.object(server.background, "pc", return_value=dict(machine)), \
+                    mock.patch.object(server.doc_search, "status", return_value={}):
+                code, told = Page("/api/background", command="GET").go()
+            self.assertEqual(code, 200)
+            return told["pc"]["slow"]
+        self.assertEqual(slow(), [])  # no model is loaded: nothing can slow it
+        self.b.ensure()
+        self.assertEqual(len(slow()), 1)
+        self.assertIn("4.0 GB of the graphics card", slow()[0])
+        self.assertFalse([path for path, _ in self.asked if path == "api/ps"])
+
+
+class GuardTests(ServerBase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, server, "_replying", 0)
+        server._guard_seen = 0
+        self.b.ensure()
+
+    def unused(self, seconds: float) -> None:
+        self.b.clock = lambda: time.monotonic() + seconds
+
+    def test_a_game_on_the_card_stops_the_engine_after_two_readings(self):
+        self.unused(61)
+        self.assertFalse(server.engine_guard(lambda: True))
+        self.assertTrue(self.b.ready())
+        self.assertTrue(server.engine_guard(lambda: True))
+        self.assertFalse(self.b.ready())
+        self.assertEqual(self.host.engines, {})
+
+    def test_one_reading_is_not_enough(self):
+        self.unused(61)
+        for wanted in (True, False, True, False):
+            self.assertFalse(server.engine_guard(lambda: wanted))
+        self.assertTrue(self.b.ready())
+
+    def test_not_while_a_reply_runs(self):
+        self.unused(61)
+        with server.replying():
+            server.engine_guard(lambda: True)
+            server.engine_guard(lambda: True)
+        self.assertTrue(self.b.ready())
+
+    def test_not_in_the_first_minute_after_a_request(self):
+        self.unused(30)
+        wanted = mock.Mock(return_value=True)
+        server.engine_guard(wanted)
+        server.engine_guard(wanted)
+        self.assertTrue(self.b.ready())
+        wanted.assert_not_called()  # the card is not even read
+
+    def test_not_while_the_engine_works_on_a_request(self):
+        self.unused(61)
+        self.host.script.append(fake.silent(0.6, "done"))
+        self.b.FREEZE = 5
+        lines = self.b.stream(ASK)
+        thread = threading.Thread(target=lambda: list(lines))
+        thread.start()
+        self.assertTrue(until(self.b.working))
+        server.engine_guard(lambda: True)
+        server.engine_guard(lambda: True)
+        self.assertTrue(self.b.ready())
+        thread.join(5)
+
+    def test_the_card_is_wanted_when_it_is_in_use_and_a_program_holds_much_of_it(self):
+        def wanted(use, others):
+            with mock.patch.object(server.tidy, "card_use", return_value=use), \
+                    mock.patch.object(server.tidy, "card_others", return_value=others) as read:
+                return server.card_wanted(), read.called
+        self.assertEqual(wanted(60, 4 * GB), (True, True))     # a game
+        self.assertEqual(wanted(60, 1 * GB), (False, True))    # a video in the browser
+        self.assertEqual(wanted(3, 6 * GB), (False, False))    # a paused game: the programs are not even read
+        self.assertEqual(wanted(None, 6 * GB), (False, False))
+        self.assertEqual(wanted(60, None), (False, True))
+
+    def test_unused_for_30_minutes_it_is_stopped(self):
+        self.unused(1801)
+        self.assertFalse(server.engine_guard(lambda: False))
+        self.assertFalse(self.b.ready())
+
+    def test_the_card_is_not_busy_while_the_engine_holds_it(self):
+        with mock.patch.object(server.background, "_card", return_value=(11 * GB, 12 * GB)):
+            self.assertFalse(server.card_busy())
+            self.b.stop("a game")
+            self.assertTrue(server.card_busy())
+        with mock.patch.object(server.background, "_card", return_value=(1 * GB, 12 * GB)):
+            self.assertFalse(server.card_busy())
+        self.assertEqual(server.in_use_elsewhere("qwen4:coder"), "")
+        self.assertFalse([path for path, _ in self.asked if path == "api/ps"])
+
+    def test_a_soft_wake_up_waits_while_the_card_is_busy_and_the_engine_is_stopped(self):
+        self.b.stop("a game")
+        ask = {"model": "qwen4:coder", "messages": [], "soft": True}
+        with mock.patch.object(server.background, "_card", return_value=(9 * GB, 12 * GB)):
+            self.assertEqual(server.warm(dict(ask)), {"started": False, "why": "card busy"})
+            self.assertEqual(self.host.started, 1)
+            self.assertEqual(server.warm(dict(ask, soft=False)), {"started": True})  # the owner's words start it
+        self.assertTrue(until(lambda: server.warming() == ""))
+        self.assertTrue(self.b.ready())
+        self.assertEqual(self.host.started, 2)
+
+    def chats(self, chat=TALK):
+        os.makedirs(server.CHATS_DIR, exist_ok=True)
+        server.STORE.index = None
+        self.addCleanup(setattr, server.STORE, "index", None)
+        with mock.patch.object(chat_memory, "start_index"):
+            self.assertTrue(server.STORE.put(chat["id"], json.loads(json.dumps(chat))))
+
+    def test_ready_notes_by_day_need_a_loaded_engine(self):
+        self.chats()
+        with mock.patch.object(server, "idle_seconds", return_value=120.0):
+            self.b.stop("unused")
+            self.assertEqual(server.ready_tick(), "")
+            self.assertEqual(self.host.started, 1)  # never started for a note by day
+            self.b.ensure()
+            self.host.script.append(fake.say("READY NOTE"))
+            self.assertEqual(server.ready_tick(), TALK["id"])
+        ready = server.STORE.ready_of(TALK["id"])
+        self.assertEqual((ready["text"], ready["model"]), ("READY NOTE", "qwen4:coder"))
+        self.assertEqual(self.sent()["reasoning_effort"], "none")
+
+    def test_the_night_stops_the_engine_it_started(self):
+        self.chats()
+        self.b.stop("unused")
+        self.host.script += [fake.say("READY NOTE"), fake.say("Goal: remember the teas.")]
+        with mock.patch.object(chat_memory, "index", return_value=0):
+            done = server.night_work(lambda: False)
+        self.assertIn(f"wrote a ready note for {TALK['id']}", done)
+        self.assertEqual(done[-1], "stopped the model")
+        self.assertFalse(self.b.ready())
+        self.assertEqual(self.host.started, 2)
+        self.assertFalse([path for path, _ in self.asked if path == "api/generate"])
+
+    def test_the_night_leaves_a_loaded_engine_loaded(self):
+        self.chats()
+        self.host.script += [fake.say("READY NOTE"), fake.say("Goal: remember the teas.")]
+        with mock.patch.object(chat_memory, "index", return_value=0):
+            done = server.night_work(lambda: False)
+        self.assertNotIn("stopped the model", done)
+        self.assertTrue(self.b.ready())
+
+    def test_engine_start_route_forces_past_low_memory(self):
+        self.b.stop("unused")
+        self.b.free_memory = lambda: 3 * GB
+        with mock.patch.object(server.background, "pc", return_value={"programs": [{"name": "Game", "mem": 9 * GB}]}):
+            code, told = Page("/api/engine/start", {}).go()
+        self.assertEqual((code, told["code"], told["free_gb"]), (503, "low_memory", 3.0))
+        self.assertEqual(told["programs"], [{"name": "Game", "mem": 9 * GB}])
+        self.assertEqual(self.host.started, 1)
+        code, told = Page("/api/engine/start", {"force": True}).go()
+        self.assertEqual((code, told["ok"]), (200, True))
+        self.assertTrue(until(self.b.ready))
+        self.assertEqual(self.host.started, 2)
+
+    def test_engine_start_route_says_why_it_cannot(self):
+        self.b.stop("unused")
+        os.remove(self.model)
+        code, told = Page("/api/engine/start", {}).go()
+        self.assertEqual((code, told["code"]), (502, "engine_down"))
+        self.assertIn("model file", told["error"])
+
+    def test_engine_restart_route_starts_basalt_afresh(self):
+        code, told = Page("/api/engine/restart", {}).go()
+        self.assertEqual((code, told["ok"]), (200, True))
+        self.assertTrue(until(self.b.ready))
+        self.assertEqual(self.host.started, 2)
 
 
 if __name__ == "__main__":

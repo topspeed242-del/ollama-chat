@@ -77,12 +77,15 @@ QUIET = {"idle", "system", "registry", "memory compression", "secure system", "s
          "smartscreen", "securityhealthservice", "nissrv", "wmiprvse"}
 NAMES = {  # friendlier names where Windows has none, or a confusing one
     "llama-server": "Ollama (model engine)", "ollama": "Ollama", "ollama app": "Ollama",
+    "basalt": "Basalt (model engine)",  # spec 043
     "pythonw": "Python program", "python": "Python program", "claude": "Claude", "chrome": "Google Chrome",
     "msedge": "Microsoft Edge", "msedgewebview2": "Edge WebView (used by other apps)",
     "mumunxdevice": "MuMu Player (Android emulator)", "mumuplayer": "MuMu Player", "cefviewwing": "MuMu Player window",
     "xboxpcapp": "Xbox app", "steamwebhelper": "Steam", "explorer": "Windows Explorer", "taskmgr": "Task Manager",
     "sunshine": "Sunshine (game streaming)", "radeonsoftware": "AMD Radeon Software", "steam": "Steam",
 }
+
+MODEL_PROGRAMS = ("llama-server", "ollama", "basalt")  # the engines: what they hold of the card is the model's
 
 _lock = threading.Lock()
 _kept: dict = {"at": 0.0, "data": None}
@@ -126,7 +129,7 @@ def shape(raw: dict | None) -> dict:
         title = NAMES.get(key) or (p.get("title") if isinstance(p.get("title"), str) and p.get("title") else p["name"])
         programs.append({"name": str(title)[:80], "cpu": float(p.get("cpu") or 0), "mem": int(p.get("mem") or 0),
                          "card": int(p.get("card") or 0), "count": int(p.get("count") or 1),
-                         "model": key in ("llama-server", "ollama")})
+                         "model": key in MODEL_PROGRAMS})
     engine = [p for p in programs if p["model"]]
     # spec 029: the programs other than the model that use the graphics card most (the desktop itself included:
     # its memory is what the model cannot have)

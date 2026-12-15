@@ -387,6 +387,10 @@ class Basalt:
     def idle_seconds(self) -> float:
         return self.clock() - self._used
 
+    def working(self) -> bool:
+        """A request is being answered, or waits for its turn."""
+        return self._busy > 0
+
     def _alive(self) -> bool:
         if self._proc is not None:
             return self._proc.poll() is None
@@ -678,8 +682,16 @@ class Basalt:
         """One request answered whole, in the shape of Ollama's reply: {"message": {"content", "thinking",
         "tool_calls"}, "done", the counts}. Raises as stream() does, and EngineError for its error lines."""
         until = time.monotonic() + timeout
-        content, thinking, calls, last = [], [], [], {}
-        lines = self.stream(payload, kind, lambda: (stop is not None and stop()) or time.monotonic() > until)
+        content, thinking, calls, last, late = [], [], [], {}, []
+
+        def gone() -> bool:
+            if stop is not None and stop():
+                return True
+            if time.monotonic() > until:
+                late.append(True)
+            return bool(late)
+
+        lines = self.stream(payload, kind, gone)
         try:
             for line in lines:
                 if line.get("restart"):
@@ -693,6 +705,11 @@ class Basalt:
                 calls.extend(m.get("tool_calls") or [])
                 if line.get("done"):
                     last = line
+        except Stopped:
+            if not late:
+                raise
+            limit = f"{timeout / 60:g} minutes" if timeout >= 120 else f"{timeout:g} seconds"
+            raise EngineError(f"The model took longer than {limit}.") from None
         finally:
             lines.close()
         message = {"role": "assistant", "content": "".join(content)}

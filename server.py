@@ -383,17 +383,23 @@ def restart_ollama() -> dict:
 
 
 def status() -> dict:
+    settings = agent_tools.load_settings()
+    if engine_kind(settings) == "basalt":
+        return basalt_status(settings)
+    # spec 043: which engine this is, and what a chat's model of the other engine is called here
+    same = {"kind": "ollama", "engine_name": "Ollama",
+            "aliases": {engine.mode_name(role): settings["model_roles"][role] for role in model_roles.ROLES
+                        if settings["model_roles"].get(role)}}
     try:
         version = ollama("api/version", timeout=2.5).get("version", "")
     except (OSError, ValueError):
-        return {"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {}, "waking": warming(),
-                "app": APP_VERSION, "app_date": APP_DATE}
+        return dict({"engine": "starting" if start_ollama() else "down", "models": [], "loaded": {},
+                     "waking": warming(), "app": APP_VERSION, "app_date": APP_DATE}, **same)
     models: list[dict] = []
     loaded: dict[str, int] = {}
     on_card: dict[str, int] = {}  # each loaded chat model: how many percent of it sits on the graphics card
     too_big: list[str] = []       # those of them that need more memory than the card has
     card = card_bytes()
-    settings = agent_tools.load_settings()
     roles = settings["model_roles"]
     try:
         for m in ollama("api/tags").get("models", []):
@@ -449,9 +455,109 @@ def status() -> dict:
             # Its room: without one the page took 4,096 and summarised a cloud chat after nearly every reply.
             "ctx": cloud["ctx"],
         })
-    return {"engine": "up", "version": version, "models": models, "loaded": loaded, "default": default, "auto": auto,
-            "card": card_state(), "on_card": on_card, "too_big": too_big, "waking": warming(),
-            "app": APP_VERSION, "app_date": APP_DATE}
+    return dict({"engine": "up", "version": version, "models": models, "loaded": loaded, "default": default,
+                 "auto": auto, "card": card_state(), "on_card": on_card, "too_big": too_big, "waking": warming(),
+                 "app": APP_VERSION, "app_date": APP_DATE}, **same)
+
+
+_ollama_looked = 0.0  # when Ollama was last looked for while Basalt answers the chats
+
+
+def keep_ollama_up() -> None:
+    """Spec 043 FR-14: document search, recall and the cloud model still go to Ollama while Basalt answers the
+    chats. Once a minute it is looked for, and started when it does not run (as status() does with Ollama)."""
+    global _ollama_looked
+    if time.monotonic() - _ollama_looked < 60:
+        return
+    _ollama_looked = time.monotonic()
+    try:
+        ollama("api/version", timeout=1.5)
+    except (OSError, ValueError):
+        start_ollama()
+
+
+def basalt_status(settings: dict) -> dict:
+    """status() with Basalt: its one model as three modes. The engine is the app's own child, so its state is
+    the app's own knowledge and nothing is asked of it. Looking at the status starts nothing."""
+    b = basalt()
+    problem = b.problem()
+    ready = not problem and b.ready()
+    state = b.state()
+    roles = settings["model_roles"]
+    try:
+        gb = round(os.path.getsize(settings["basalt"]["model"]) / 1e9, 1)
+    except OSError:
+        gb = 0
+    models = [{
+        "name": engine.mode_name(role), "title": engine.title(engine.mode_name(role)),
+        "vision": True, "thinking": True,
+        "think": engine.THINK[role][0],  # whether this mode thinks unless the owner says otherwise
+        "size": "", "gb": gb, "role": role,
+        "label": model_roles.LABELS.get(role, ""), "hint": model_roles.HINTS.get(role, ""),
+        "ctx": engine.ROOM, "keep": engine.KEEP_MINUTES,
+        "levels": engine.LEVELS, "level": engine.THINK[role][1],
+    } for role in model_roles.ROLES]
+    names = [m["name"] for m in models]
+    # The model new chats start with: the saved one keeps its part (the Coder stays the Coder), else Everyday.
+    default = resolve_model(settings["default_model"], settings) if settings["default_model"] else ""
+    if default not in names:
+        default = engine.mode_name("everyday")
+    cloud = cloud_state(settings)
+    if cloud["model"]:
+        models.append({
+            "name": cloud["model"], "vision": "vision" in cloud["caps"], "thinking": "thinking" in cloud["caps"],
+            "size": "", "gb": 0, "role": model_roles.CLOUD, "label": model_roles.LABELS[model_roles.CLOUD],
+            "hint": model_roles.HINTS[model_roles.CLOUD], "cloud": True, "ready": cloud["signed_in"] is True,
+            "ctx": cloud["ctx"],
+        })
+    keep_ollama_up()
+    return {"engine": "down" if problem else "up", "version": "", "models": models,
+            "loaded": {name: engine.ROOM for name in names} if ready else {}, "default": default, "auto": True,
+            "card": "", "on_card": {name: 100 for name in names} if ready else {}, "too_big": [],
+            "waking": warming(), "app": APP_VERSION, "app_date": APP_DATE,
+            "kind": "basalt", "engine_name": "Basalt",
+            "aliases": {roles[role]: engine.mode_name(role) for role in model_roles.ROLES if roles.get(role)},
+            # stopped, starting (with percent) or ready; the note says why it is down or why a start failed
+            "engine_state": state["state"], "engine_percent": state["percent"],
+            "engine_note": problem or state["note"]}
+
+
+def low_memory(exc: "engine.LowMemory") -> dict:
+    """FR-7: what the owner is told when the model cannot start for lack of memory: how much is free and the
+    three programs that hold the most. The page offers "Start anyway"."""
+    most = sorted(((background.pc() or {}).get("programs") or []), key=lambda p: p.get("mem") or 0, reverse=True)[:3]
+    return {"error": str(exc), "code": "low_memory", "free_gb": exc.free_gb,
+            "programs": [{"name": p.get("name"), "mem": p.get("mem")} for p in most]}
+
+
+def start_engine(force: bool = False) -> tuple[int, dict]:
+    """Start Basalt at the owner's word (the page's "Start anyway", a restart), in the background. Answers when
+    the start is under way or has failed, so the page's next request finds the engine starting. `force`: start
+    although little memory is free. (status code, answer)."""
+    if engine_kind() != "basalt":
+        return 409, {"ok": False, "error": "The engine in use is Ollama."}
+    b = basalt()
+    failed: list[OSError] = []
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            b.ensure(force=force)
+        except OSError as exc:
+            failed.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name="engine-start", daemon=True).start()
+    until = time.monotonic() + 10
+    while not done.is_set() and b.state()["state"] == "stopped" and time.monotonic() < until:
+        time.sleep(0.02)
+    if failed and isinstance(failed[0], engine.LowMemory):
+        return 503, low_memory(failed[0])
+    if failed:
+        log.warning("Basalt could not be started: %s", failed[0])
+        return 502, {"ok": False, "error": str(failed[0]), "code": "engine_down"}
+    return 200, {"ok": True, "state": b.state()["state"]}
 
 
 _sizes: dict[str, int] = {}  # model name -> bytes on disk, learned from Ollama's list
@@ -820,7 +926,10 @@ def asking(command: str, path: str) -> bool:
 
 
 def loaded_models() -> list[str]:
-    """The chat models Ollama has loaded right now (not the small search model)."""
+    """The chat models Ollama has loaded right now (not the small search model). With Basalt: the three modes
+    of its model while it is loaded (the app's own knowledge, spec 043 FR-11)."""
+    if engine_kind() == "basalt":
+        return [engine.mode_name(role) for role in model_roles.ROLES] if BASALT.ready() else []
     try:
         running = ollama("api/ps", timeout=3).get("models", [])
     except (OSError, ValueError):
@@ -945,6 +1054,7 @@ def night_work(stop) -> list[str]:
     step; then the rest waits for the next night. At the end the models it asked are unloaded. Returns what it
     did, for the log."""
     done, used = [], set()
+    was_loaded = BASALT.ready()  # spec 043: a model the night loads, the night unloads
     chats = sorted((c for c in (STORE.get(m["id"]) for m in STORE.list()) if c),
                    key=lambda c: len(c["messages"]), reverse=True)
     for chat in chats:
@@ -968,12 +1078,14 @@ def night_work(stop) -> list[str]:
                 return done
             if night_summary(chat["id"], stop, used):
                 done.append(f"a new summary for {chat['id']}")
-    for name in sorted(x for x in used if x):
+    for name in sorted(x for x in used if x and not engine.is_mode(x)):
         try:
             ollama("api/generate", {"model": name, "keep_alive": 0}, timeout=30)
             done.append(f"unloaded {name}")
         except (OSError, ValueError) as exc:
             log.info("could not unload %s: %s", name, exc)
+    if any(engine.is_mode(x) for x in used) and not was_loaded and BASALT.stop("the night tidy-up is over"):
+        done.append("stopped the model")
     return done
 
 
@@ -1006,8 +1118,44 @@ def night_tick(now=None, quiet=None) -> bool:
     return True
 
 
+ENGINE_UNUSED = 60   # seconds without a request before the card guard may stop Basalt
+_guard_seen = 0      # readings in a row in which another program wanted the card
+
+
+def card_wanted() -> bool:
+    """Another program is using the graphics card (the model is idle, so the use is not its own) and holds more
+    of it than the desktop usually does: a game. A video in the browser holds less; a paused game does not use
+    the card. The programs are read only when the card is in use (that reading takes a second)."""
+    use = tidy.card_use()
+    if use is None or use < tidy.CARD_BUSY:
+        return False
+    others = tidy.card_others()
+    return others is not None and others > background.OTHERS_ON_CARD
+
+
+def engine_guard(wanted=None) -> bool:
+    """Spec 043 FR-5, every 15 seconds. Basalt holds most of the card while it is loaded. When another program
+    wants the card in two readings in a row, no reply runs and the model was not asked anything for
+    ENGINE_UNUSED seconds, the engine is stopped: the card and its memory are free. The owner's next message
+    starts it again. Also stops it after 30 minutes without a request. True when the guard stopped it."""
+    global _guard_seen
+    if not BASALT.ready() or _replying or BASALT.working() or BASALT.idle_seconds() < ENGINE_UNUSED:
+        _guard_seen = 0
+    elif (wanted or card_wanted)():
+        _guard_seen += 1
+        if _guard_seen >= 2:
+            _guard_seen = 0
+            return BASALT.stop("another program needs the graphics card")
+    else:
+        _guard_seen = 0
+    BASALT.tick(_replying > 0)
+    return False
+
+
 def background_tick() -> None:
-    """Spec 042: the background work, every 15 seconds: the night tidy-up when it is due, else a ready note."""
+    """Spec 042: the background work, every 15 seconds: the night tidy-up when it is due, else a ready note.
+    Spec 043: first the card guard and the 30 minutes of Basalt."""
+    engine_guard()
     if not night_tick():
         ready_tick()
 
@@ -1060,7 +1208,13 @@ def page_gone(sock) -> bool:
 
 def card_busy() -> bool:
     """Spec 036: no chat model is on the graphics card and other programs hold more of it than the desktop
-    usually does: a game or a video is running. A wake-up the owner did not ask for in words would push it aside."""
+    usually does: a game or a video is running. A wake-up the owner did not ask for in words would push it aside.
+    With Basalt (spec 043 FR-11) the app knows itself whether its model is on the card; Ollama is not asked."""
+    if engine_kind() == "basalt":
+        if BASALT.state()["state"] != "stopped":
+            return False  # the model is on the card already, or on its way there
+        used, total = background._card()
+        return bool(total) and used > background.OTHERS_ON_CARD
     try:
         if any(int(m.get("size_vram") or 0) > 0 for m in ollama("api/ps", timeout=3).get("models", [])):
             return False  # a model is on the card already
@@ -1077,7 +1231,10 @@ def in_use_elsewhere(model: str) -> str:
     """Spec 038: another chat model on the graphics card that was asked something in the last 10 minutes, or ''.
     Read from Ollama (its keep time ends `keep_for` after the last request), so it also counts work started by
     another page, the phone or a test copy of the app. Watched 12 Dec 2026: opening a page (a new chat, a test
-    copy) woke the Everyday model and pushed aside Qwen4, which was waiting for the owner's answer."""
+    copy) woke the Everyday model and pushed aside Qwen4, which was waiting for the owner's answer.
+    A mode of Basalt pushes nothing aside: every mode is the same loaded model (spec 043 FR-11)."""
+    if engine.is_mode(model):
+        return ""
     try:
         running = ollama("api/ps", timeout=3).get("models", [])
     except (OSError, ValueError, TypeError):
@@ -2798,12 +2955,16 @@ class Handler(BaseHTTPRequestHandler):
             # spec 027: what runs besides the reply on screen, in the app and on this PC
             docs = doc_search.status()
             machine = dict(background.pc())
-            try:
-                running = [m for m in ollama("api/ps", timeout=3).get("models", [])
-                           if "completion" in capabilities(m.get("name") or m.get("model") or "", m.get("digest") or "")]
-            except (OSError, ValueError):
-                running = []
-            partly = any((m.get("size_vram") or 0) < (m.get("size") or 0) for m in running)
+            if engine_kind() == "basalt":
+                running, partly = BASALT.ready(), False  # spec 043: the app's own knowledge of its engine
+            else:
+                try:
+                    running = [m for m in ollama("api/ps", timeout=3).get("models", [])
+                               if "completion" in capabilities(m.get("name") or m.get("model") or "",
+                                                               m.get("digest") or "")]
+                except (OSError, ValueError):
+                    running = []
+                partly = any((m.get("size_vram") or 0) < (m.get("size") or 0) for m in running)
             machine["slow"] = background.slow_reasons(machine, bool(running), partly)  # spec 029
             self.send_json(200, {"app": {"waking": warming(), "pictures": pictures.busy,
                                          "documents": {k: docs.get(k) for k in ("state", "file", "done", "total")}},
@@ -2931,9 +3092,21 @@ class Handler(BaseHTTPRequestHandler):
             result = warm(self.read_dict(), remote=self.remote)  # the phone's tools, as its real request
             self.send_json(400 if result.get("why") == "bad request" else 200, result)
             return True
+        if path == "/api/engine/start":
+            # spec 043 FR-7: start Basalt at the owner's word ("Start anyway" when memory is low). At the PC only.
+            if self.pc_only():
+                return True
+            code, told = start_engine(self.read_dict().get("force") is True)
+            self.send_json(code, told)
+            return True
         if path == "/api/engine/restart":
             # Ollama came up without the graphics card (card_state): stop it and start it again. At the PC only.
             if self.pc_only():
+                return True
+            if engine_kind() == "basalt":  # spec 043: Basalt is stopped and started
+                BASALT.stop("the owner asked for a restart")
+                code, told = start_engine()
+                self.send_json(code, told)
                 return True
             result = restart_ollama()
             self.send_json(200 if result.get("ok") else 409, result)
@@ -3298,10 +3471,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             except engine.LowMemory as exc:
                 # FR-7: the owner is told what holds the memory, and may start the model all the same
-                most = sorted(((background.pc() or {}).get("programs") or []), key=lambda p: p.get("mem") or 0,
-                              reverse=True)[:3]
-                self.send_json(503, {"error": str(exc), "code": "low_memory", "free_gb": exc.free_gb,
-                                     "programs": [{"name": p.get("name"), "mem": p.get("mem")} for p in most]})
+                self.send_json(503, low_memory(exc))
                 return
             except engine.Stopped:
                 return  # the page went away while the model was starting
