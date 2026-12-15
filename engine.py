@@ -481,15 +481,16 @@ class Basalt:
     def _wait_loaded(self, stop=None) -> None:
         until, mark = time.monotonic() + self.START_WAIT, self._stops
         while True:
-            if self._stops != mark:
-                raise Stopped("The model was unloaded while it was starting.")  # on purpose: nothing to report
             health = self._get(self._port, "/health") or {}
+            alive = self._alive()
+            if self._stops != mark:  # looked at after the engine: a stop on purpose is nothing to report
+                raise Stopped("The model was unloaded while it was starting.")
             if health.get("loaded"):
                 self._state, self._percent, self._used = "ready", 100, self.clock()
                 return
             if isinstance(health.get("percent"), (int, float)):
                 self._percent = int(health["percent"])
-            if not self._alive():
+            if not alive:
                 self._forget()
                 self._note = "Basalt stopped while it was starting. Its own words are in basalt.log."
                 raise EngineError(self._note)
