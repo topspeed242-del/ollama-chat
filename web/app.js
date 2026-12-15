@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "43";
+  const PAGE_VERSION = "43.1";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -492,6 +492,19 @@
     return box;
   }
 
+  // 43.1: reading has its own mark, three lines of text that light up one after another, so it does not look
+  // like thinking (the dots). The owner asked for the two to differ (15 Dec 2026).
+  function readingMark() {
+    const box = el("span", "lines");
+    box.append(el("i"), el("i"), el("i"));
+    return box;
+  }
+
+  // The moving mark beside a stage or a step, chosen by what its words say is going on.
+  function stageMark(text) {
+    return /^Reading\b/.test(text || "") ? readingMark() : dots();
+  }
+
   // The chat follows a reply as it is written only while the owner stays at the bottom. Scrolling up, even a little,
   // stops that; scrolling back down to the end starts it again (bug thinking-autoscroll: a 120 px "near the end"
   // test undid every small trackpad or wheel step).
@@ -516,7 +529,7 @@
     if (!show) { bar.hidden = true; return; }
     const secs = Math.round((Date.now() - busySince) / 1000);
     const what = state.phase === "waiting" ? "Waiting for you below" : (state.liveStage || "Working on it");
-    bar.replaceChildren(dots(), el("span", null, what + (secs >= 2 ? " · " + secs + " s" : "")), el("b", null, "Show"));
+    bar.replaceChildren(stageMark(what), el("span", null, what + (secs >= 2 ? " · " + secs + " s" : "")), el("b", null, "Show"));
     bar.hidden = false;
   }
   const scrollToEnd = () => { following = true; els.thread.scrollTop = els.thread.scrollHeight; lastTop = els.thread.scrollTop; };
@@ -3838,7 +3851,7 @@
         const list = el("ul", "cp-steps");
         for (const r of shown) {
           const li = el("li", r.kind);
-          if (r.kind === "run") li.append(dots());
+          if (r.kind === "run") li.append(stageMark(r.text));
           else if (r.kind === "wait" || r.kind === "next") li.append(el("i", "cp-ring"));
           else li.append(icon(r.kind === "failed" ? "close" : r.kind === "blocked" ? "shield" : "check", 14));
           const t = el("span", null, r.text);
@@ -4367,7 +4380,7 @@
         body.append(markdown(m.content));
       } else if (view.live && !m.thinking) {
         const wait = el("div", "waiting");
-        wait.append(dots(), el("span", null, (view.waitText || "Working on it") + clock));
+        wait.append(stageMark(view.waitText), el("span", null, (view.waitText || "Working on it") + clock));
         body.append(wait);
       }
       if (m.stopped && !view.live) body.append(el("div", "note", "Stopped before the end."));
@@ -4514,7 +4527,7 @@
         if (text) label.textContent = text + (shown && args.purpose ? ": " + String(args.purpose).replace(/\.$/, "") : "");
         const started = Date.now();
         const clock = el("span", "step-clock");
-        flag.replaceChildren(dots(), clock);
+        flag.replaceChildren(stageMark(label.textContent), clock);
         clearInterval(timer);
         timer = setInterval(() => {
           const seconds = Math.round((Date.now() - started) / 1000);

@@ -240,6 +240,12 @@ button { cursor: pointer; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: wave 1.1s ease-in-out infinite; }
 .dots i:nth-child(2) { animation-delay: .14s; }
 .dots i:nth-child(3) { animation-delay: .28s; }
+/* 43.1: reading has its own mark, three lines of text that light up one after another; the dots are for thinking
+   and the rest. The short last line starts where the text starts, in both writing directions. */
+.lines { display: inline-flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 3px; width: 16px; height: 12px; }
+.lines i { width: 100%; height: 2px; border-radius: 1px; background: currentColor; opacity: .3; animation: read 1.5s ease-in-out infinite; }
+.lines i:nth-child(2) { animation-delay: .25s; }
+.lines i:nth-child(3) { width: 60%; animation-delay: .5s; }
 
 /* fold-outs: one small chevron instead of the browser's black triangle */
 .thinking > summary, .summary-line > summary, .exact > summary {
@@ -355,7 +361,7 @@ button { cursor: pointer; }
   background: color-mix(in srgb, var(--accent) 10%, var(--surface)); color: inherit; font-size: var(--fs-sm); text-align: start;
 }
 .working-bar[hidden] { display: none; }
-.working-bar .dots { flex: none; color: var(--accent); }
+.working-bar .dots, .working-bar .lines { flex: none; color: var(--accent); }
 .working-bar span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .working-bar b { flex: none; color: var(--accent); font-weight: 600; }
 /* spec 023: the assistant's plan, pinned above the message box */
@@ -481,6 +487,8 @@ button { cursor: pointer; }
 
 /* the three dots rise one after another, like a wave, while it works */
 @keyframes wave { 0%, 60%, 100% { transform: translateY(0); opacity: .35; } 30% { transform: translateY(-4px); opacity: 1; } }
+/* 43.1: the three lines light up from the top one down, like a page being read */
+@keyframes read { 0%, 55%, 100% { opacity: .3; } 25% { opacity: 1; } }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 /* menus and the toast arrive with one short, soft motion; nothing else moves on its own */
 @keyframes pop-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } to { opacity: 1; transform: none; } }
@@ -523,10 +531,14 @@ button { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
   /* The owner's PC asks for fewer animations, and the owner still wants the loading dots to move (11 Dec 2026):
-     the only motion kept is this small wave, which shows the app is working. */
+     the only motion kept is this small wave, which shows the app is working, and since 43.1 the lines that
+     stand in for it while the app reads. */
   .dots i { animation: wave 1.1s ease-in-out infinite !important; }
   .dots i:nth-child(2) { animation-delay: .14s !important; }
   .dots i:nth-child(3) { animation-delay: .28s !important; }
+  .lines i { animation: read 1.5s ease-in-out infinite !important; }
+  .lines i:nth-child(2) { animation-delay: .25s !important; }
+  .lines i:nth-child(3) { animation-delay: .5s !important; }
 }
 
 /* ================================================================ spec 022: the whole app
@@ -641,6 +653,7 @@ input, textarea { caret-color: var(--accent); }
 .cp-steps .blocked svg { color: var(--muted); }
 .cp-steps .run .dots { flex: none; width: 16px; color: var(--accent); }
 .cp-steps .run .dots i { width: 4px; height: 4px; }
+.cp-steps .run .lines { flex: none; width: 12px; margin-inline: 2px; color: var(--accent); }
 .cp-steps .wait { background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .cp-steps .wait em { flex: none; font-style: normal; font-size: var(--fs-xs); font-weight: 600; color: color-mix(in srgb, var(--warn) 78%, var(--text)); }
 .cp-ring { flex: none; width: 14px; height: 14px; margin: 0 1px; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--warn); }

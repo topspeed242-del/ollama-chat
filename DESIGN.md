@@ -304,7 +304,7 @@ Quiet and firm: weight 600, small text, no decoration.
 - **Command box (Ctrl K):** a 600px dialog with one field and grouped results; the selected result is Sea Glass with a teal icon.
 
 ### This chat panel (signature)
-The inspector beside the conversation. Shelf ground, 320px, sections 22px apart under 12px Pencil labels. "Working now" lists each step as it runs: a teal check when done, three small teal dots while running, a red mark when it failed, and the one step waiting for the owner in an amber tint with "Waiting for you" in amber-ink. Below: the chat's folders, "Used so far" as figure rows divided by hairlines, the memory bar (teal, amber near full), and Rename / Pin / Save as three equal veil buttons.
+The inspector beside the conversation. Shelf ground, 320px, sections 22px apart under 12px Pencil labels. "Working now" lists each step as it runs: a teal check when done, three small teal dots while running (three short teal lines that light up in turn while it reads, so reading does not look like thinking), a red mark when it failed, and the one step waiting for the owner in an amber tint with "Waiting for you" in amber-ink. Below: the chat's folders, "Used so far" as figure rows divided by hairlines, the memory bar (teal, amber near full), and Rename / Pin / Save as three equal veil buttons.
 
 ### Steps in the conversation
 Finished steps fold into one muted line with a chevron right after the words; it opens to the list. A step waiting for a click lifts out as a Sheet White card with a 1.5px amber ring and the Rest shadow: the only step that stands out.

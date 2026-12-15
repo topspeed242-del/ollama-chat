@@ -1224,9 +1224,9 @@ class StatusTests(ServerBase):
         self.assertIs(kept[1]["restarted"], True)
         self.assertNotIn("restarted", kept[3])
 
-    def test_the_app_is_version_43(self):
-        self.assertEqual(server.APP_VERSION, "43")
-        self.assertEqual(server.status()["app"], "43")
+    def test_the_app_is_version_43_1(self):  # 43.1: reading has its own moving mark
+        self.assertEqual(server.APP_VERSION, "43.1")
+        self.assertEqual(server.status()["app"], "43.1")
 
     def test_basalt_is_named_and_counts_as_the_model(self):
         out = server.background.shape({

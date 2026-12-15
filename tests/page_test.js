@@ -1689,7 +1689,90 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "43";/.test(SRC), "the page says version 43");
+  assert.ok(/const PAGE_VERSION = "43\.1";/.test(SRC), "the page says version 43.1");
+});
+
+// ---- 43.1: reading has its own moving mark, so it does not look like thinking
+// A page element with just enough of a tree for the reply view: children, the last child, and leaving the parent.
+class TreeNode {
+  constructor(tag, cls, text) {
+    Object.assign(this, { tag, className: cls || "", textContent: text == null ? "" : String(text), children: [], parent: null, hidden: false });
+  }
+  append(...kids) { for (const k of kids) { k.parent = this; this.children.push(k); } }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((k) => k !== this); this.parent = null; }
+  replaceChildren(...kids) { this.children = []; this.append(...kids); }
+  removeAttribute() {} setAttribute() {} addEventListener() {}
+}
+const treeEl = (tag, cls, text) => new TreeNode(tag, cls, text);
+const MARKS = ["dots", "readingMark", "stageMark"];
+
+test("43.1: a stage that reads gets the lines, every other stage keeps the dots", () => {
+  const q = lift(MARKS, "const { el } = env;", { el: treeEl });
+  for (const text of ["Reading your message", "Reading what it found", "Reading server.ini", "Reading your message · 4 s"]) {
+    const mark = q.stageMark(text);
+    assert.equal(mark.className, "lines", text);
+    assert.equal(mark.children.length, 3, "three lines of text");
+  }
+  for (const text of ["Thinking", "Writing the answer", "Working on it", "Starting the model. This takes about 15 seconds.",
+    "Sending to the cloud model", "Already reading", "", undefined]) {
+    const mark = q.stageMark(text);
+    assert.equal(mark.className, "dots", String(text));
+    assert.equal(mark.children.length, 3);
+  }
+});
+
+test("43.1: the waiting line in the chat shows the lines while it reads and the dots while the model starts", () => {
+  const env = { el: treeEl, state: { liveStage: "" } };
+  const q = lift([...MARKS, "botView"], `const { el, state } = env; const views = new WeakMap(), voice = { speak: false };
+    function renderPanel() {} const mostlyArabic = () => false; const markdown = (t) => el("div", "md", t);`, env);
+  const waitingMark = (waitText) => {
+    const view = q.botView({ role: "assistant", content: "" }, { live: true, waitText });
+    const line = view.node.children[0].children[0];  // the article, its body, the waiting line
+    assert.equal(line.className, "waiting");
+    assert.ok(line.children[1].textContent.startsWith(waitText), "the words stay as they were");
+    return line.children[0].className;
+  };
+  assert.equal(waitingMark("Reading your message"), "lines");
+  assert.equal(waitingMark("Reading what it found"), "lines");
+  assert.equal(waitingMark("Starting the model. This takes about 15 seconds."), "dots");
+  assert.equal(env.state.liveStage, "Starting the model. This takes about 15 seconds.");
+});
+
+test("43.1: the bar above the message box shows the same mark as the stage it names", () => {
+  const bar = treeEl("button");
+  const env = { el: treeEl, els: { workingBar: bar, thread: {} }, state: { busy: true, phase: "working", liveStage: "Reading what it found" } };
+  const q = lift([...MARKS, "renderWorking"], "const { el, els, state } = env; const atEnd = () => false; let busySince = Date.now();", env);
+  q.renderWorking();
+  assert.equal(bar.hidden, false);
+  assert.equal(bar.children[0].className, "lines");
+  assert.equal(bar.children[1].textContent, "Reading what it found");
+  env.state.liveStage = "Thinking";
+  q.renderWorking();
+  assert.equal(bar.children[0].className, "dots");
+  env.state.phase = "waiting";  // waiting for the owner: nothing is being read
+  env.state.liveStage = "Reading what it found";
+  q.renderWorking();
+  assert.equal(bar.children[0].className, "dots");
+});
+
+test("43.1: a step and a row of the This chat panel take their mark from their own words", () => {
+  assert.ok(/if \(r\.kind === "run"\) li\.append\(stageMark\(r\.text\)\);/.test(SRC), "a running row of the panel");
+  assert.ok(/flag\.replaceChildren\(stageMark\(label\.textContent\), clock\);/.test(SRC), "a running step in the chat");
+});
+
+test("43.1: the lines are styled, sit where the dots sat and keep moving on a PC that asks for less motion", () => {
+  const css = fs.readFileSync(path.join(path.dirname(process.env.APP_JS || path.join(__dirname, "..", "web", "app.js")), "app.css"), "utf8")
+    .replace(/\r\n/g, "\n");
+  assert.ok(/\n\.lines \{[^}]*flex-direction: column/.test(css), "three lines, one under the other");
+  assert.ok(/\n\.lines i \{[^}]*animation: read /.test(css), "they light up in turn");
+  assert.ok(/@keyframes read \{/.test(css));
+  assert.ok(/\.working-bar \.dots, \.working-bar \.lines \{/.test(css), "the bar colours both marks alike");
+  assert.ok(/\.cp-steps \.run \.lines \{/.test(css), "the panel has room for the lines");
+  const calm = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce) {\n  *, *::before"));
+  const block = calm.slice(0, calm.indexOf("\n}\n"));
+  assert.ok(/\.dots i \{ animation: wave [^}]*!important; \}/.test(block), "the dots still move");
+  assert.ok(/\.lines i \{ animation: read [^}]*!important; \}/.test(block), "and so do the lines");
 });
 
 
