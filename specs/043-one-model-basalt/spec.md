@@ -55,6 +55,11 @@ The picker still shows Everyday, Coder, Big thinker and Auto in the same places.
 Qwen4 on Basalt and differ only in how much it thinks and in their instructions. Changing between them in a chat
 loads nothing: the next answer starts as fast as any other.
 
+*Measured on the real engine, 15 Dec 2026 (results.md):* this holds while the thinking level stays the same
+(0.2 s to the first word in a chat of 100,000 tokens). A change of the level makes the engine read the chat
+again, because Qwen4's prompt begins with its level: about 1.2 s for every 10,000 tokens (11 to 14 s at
+100,000). The modes have no instructions of their own, for the same reason.
+
 ### Story 2: the app runs the engine (P1)
 The owner opens the app and types. If the engine is not running the app starts it and says so ("Starting the
 model, about 15 seconds"); the message is sent when it is ready. When the card is needed elsewhere (a game, the
@@ -163,6 +168,9 @@ The Cloud entry is unchanged.
   wrote 199 to 225 tokens/s and scored 27 of 30 and 29 of 30; by Basalt's own measure it is a rougher copy of the
   model (the same next word 90% of the time). The build starts on the author's file. The agent and memory checks
   of "How it is checked" are run with both; the faster file becomes the default only if it scores as well there.
+  *Outcome, 15 Dec 2026 (results.md):* it does not. The author's file stays the one to use: the 12 GB file
+  writes 1.8 times as fast but answered fewer handoff questions (20 and 20 of 24 against 23 and 22 in the Coder
+  mode) and fewer Arabic sums.
 - **5 GB of memory left free** (20% slower than the engine's default, but its guard never tripped).
 - **128,000 tokens of room:** the same writing speed as at 65,536 in the test, and reading is fast.
 - **Stops after 30 minutes idle:** the same as the big models today; starting again takes about 15 seconds.

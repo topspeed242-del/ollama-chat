@@ -33,7 +33,9 @@ The app answers chats with one of two engines; Settings has the switch (kept on 
   Coder and Big thinker.
 - **Basalt** (spec 043): one model, Qwen4, for everything. The app offers it as three modes that differ only in
   how long the model thinks: Everyday (answers at once), Coder (thinks), Big thinker (thinks longest). A mode
-  change costs nothing: the model stays loaded.
+  change loads nothing: the model stays loaded. A change of the thinking level makes the engine read the chat
+  again, because Qwen4's prompt begins with its level (measured: about 1.2 seconds for every 10,000 tokens of
+  chat; with the same level the next answer starts in 0.2 seconds).
 
 Basalt is not installed by the app. Download it and a `.basalt` model file yourself, then tell the app where
 they are in `settings.json` (the app must be closed while you edit it):
@@ -48,6 +50,10 @@ they are in `settings.json` (the app must be closed while you edit it):
 
 `"options"` and `"engine_options"` in the same block are added to the model entry and the `engine` block of
 the config file the app writes for Basalt (for example `{"kv": "nvfp4"}`).
+
+Which model file: the app was checked with two files of Qwen4 35B (`specs/043-one-model-basalt/results.md`).
+The author's file scored best and is the one to use on a 12 GB card with 32 GB of RAM; the community "12 GB"
+file writes 1.8 times as fast and scores a little lower.
 
 What the app does for it (`engine.py`): it starts Basalt when a message or a wake-up needs the model (about
 15 seconds), sends one request at a time, and stops it when you press Unload, when a game needs the graphics
