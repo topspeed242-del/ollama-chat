@@ -6,8 +6,13 @@ No test reaches a real engine: the stand-in is tests/fake_engine.py, on a port t
 Run from the app folder:  python -m unittest discover -s tests
 """
 import json
+import logging
 import os
+import secrets
+import shutil
 import sys
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -15,6 +20,11 @@ sys.path.insert(0, os.path.dirname(HERE))
 import offline  # noqa: E402,F401  spec 029: no test reaches a real engine
 
 import engine  # noqa: E402
+import fake_engine as fake  # noqa: E402
+
+logging.getLogger("ollama-chat").addHandler(logging.NullHandler())  # the freezes played here are meant
+GB = 1024 ** 3
+ASK = {"model": "qwen4:coder", "messages": [{"role": "user", "content": "hi"}]}
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg=="
 JPEG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/Z"
@@ -230,6 +240,332 @@ class StreamTests(unittest.TestCase):
     def test_an_error_in_the_stream_is_an_error_line(self):
         out = play("qwen4:coder", [delta(content="half"), sse({"error": {"message": "the engine stopped"}})])
         self.assertEqual(out[-1], {"error": "the engine stopped"})
+
+
+def text_of(lines) -> str:
+    return "".join((p.get("message") or {}).get("content", "") for p in lines)
+
+
+class EngineBase(unittest.TestCase):
+    """A Basalt whose engine is a FakeEngine started by a FakeHost; timings are a fraction of the real ones."""
+
+    def setUp(self):
+        self.root = os.path.join(HERE, "_tmp_" + secrets.token_hex(4))
+        self.folder = os.path.join(self.root, "basalt")
+        os.makedirs(os.path.join(self.folder, "bin"))
+        open(os.path.join(self.folder, "bin", engine.EXE), "w").close()
+        self.model = os.path.join(self.root, "model.basalt")
+        open(self.model, "w").close()
+        self.host = fake.FakeHost()
+        self.port = fake.free_port()
+        self.b = self.basalt()
+
+    def basalt(self, **conf) -> "engine.Basalt":
+        b = engine.Basalt()
+        b.popen, b.kill, b.alive = self.host.popen, self.host.kill, self.host.alive
+        b.free_memory = lambda: 16 * GB
+        b.POLL, b.FREEZE = 0.02, 0.3
+        b.configure(dict({"folder": self.folder, "model": self.model, "port": self.port, "dlls": "",
+                          "options": {}, "engine_options": {}}, **conf), self.root)
+        return b
+
+    def tearDown(self):
+        self.b.stop("the test is over")
+        self.host.stop_all()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def config(self) -> dict:
+        with open(os.path.join(self.root, "basalt.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+
+class ProcessTests(EngineBase):
+    def test_the_config_file_the_engine_gets(self):
+        dlls = os.path.join(self.root, "dlls")
+        self.b = self.basalt(dlls=dlls, options={"drafter": "mtp"}, engine_options={"stall-seconds": 30})
+        self.b.ensure()
+        c = self.config()
+        self.assertEqual(c["version"], 2)
+        self.assertEqual(c["models"], [{"model": self.model.replace("\\", "/"), "alias": "qwen4", "gpu": 0,
+                                        "kv": "int8", "max-context": 131072, "vision": "dynamic", "drafter": "mtp"}])
+        self.assertEqual(c["engine"], {"ram-reserve-mib": 5120, "stall-seconds": 30})
+        self.assertEqual(c["server"], {"host": "127.0.0.1", "port": self.port})
+        cmd, kwargs = self.host.commands[0]
+        self.assertEqual(cmd[0], os.path.join(self.folder, "bin", engine.EXE))
+        self.assertEqual(cmd[1:3], ["serve", "--config"])
+        self.assertEqual(kwargs["cwd"], self.folder)
+        self.assertTrue(kwargs["env"]["PATH"].startswith(dlls + os.pathsep))
+
+    def test_start_waits_until_loaded(self):
+        self.host.engine["slow_start"] = 0.4
+        seen = []
+        thread = threading.Thread(target=self.b.ensure)
+        thread.start()
+        while thread.is_alive():
+            seen.append(self.b.state())
+            time.sleep(0.02)
+        thread.join()
+        self.assertIn("starting", [s["state"] for s in seen])
+        self.assertTrue(any(s["percent"] > 0 for s in seen if s["state"] == "starting"))
+        self.assertEqual(self.b.state()["state"], "ready")
+        self.assertTrue(self.b.ready())
+
+    def test_not_set_up_says_what_is_missing(self):
+        self.b = self.basalt(folder="")
+        self.assertIn("folder", self.b.problem())
+        with self.assertRaises(engine.NotSetUp):
+            self.b.ensure()
+        self.b = self.basalt(model=os.path.join(self.root, "gone.basalt"))
+        self.assertIn("model file", self.b.problem())
+        self.b = self.basalt(folder=os.path.join(self.root, "elsewhere"))
+        self.assertIn("not found", self.b.problem())
+        self.assertEqual(self.host.started, 0)
+        self.assertEqual(self.basalt().problem(), "")
+
+    def test_low_memory_stops_the_start_until_forced(self):
+        self.b.free_memory = lambda: 3 * GB
+        with self.assertRaises(engine.LowMemory) as caught:
+            self.b.ensure()
+        self.assertEqual(caught.exception.free_gb, 3.0)
+        self.assertEqual(self.host.started, 0)
+        self.b.ensure(force=True)
+        self.assertTrue(self.b.ready())
+
+    def test_an_engine_left_running_is_adopted(self):
+        self.b.ensure()
+        later = self.basalt()  # the app was killed and started again: nothing remembered but the pid file
+        later.ensure()
+        self.assertEqual(self.host.started, 1)
+        self.assertTrue(later.ready())
+        self.assertEqual(later.chat(ASK)["message"]["content"], "ok")
+        self.assertTrue(later.stop("checked"))
+        self.assertEqual(self.host.engines, {})
+
+    def test_a_pid_file_of_a_dead_engine_is_not_trusted(self):
+        self.b.ensure()
+        self.host.stop_all()  # it died with the PC; its pid file stayed
+        later = self.basalt()
+        later.ensure()
+        self.assertEqual(self.host.started, 2)
+        self.b = later
+
+    def test_a_stranger_on_the_port_is_not_adopted(self):
+        stranger = fake.FakeEngine(port=self.port, service="something else")
+        try:
+            self.b.ensure()
+            self.assertNotEqual(self.config()["server"]["port"], self.port)
+            self.assertTrue(self.b.ready())
+            self.assertEqual(self.b.chat(ASK)["message"]["content"], "ok")
+            self.assertEqual(stranger.log["requests"], [])
+        finally:
+            stranger.stop()
+
+    def test_stop_kills_it_and_removes_the_pid_file(self):
+        self.b.ensure()
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "basalt.pid")))
+        self.assertTrue(self.b.stop("asked"))
+        self.assertEqual(self.host.engines, {})
+        self.assertFalse(os.path.exists(os.path.join(self.root, "basalt.pid")))
+        self.assertEqual(self.b.state()["state"], "stopped")
+        self.assertFalse(self.b.stop("again"))
+
+    def test_idle_for_30_minutes_stops_it(self):
+        now = [1000.0]
+        self.b.clock = lambda: now[0]
+        self.b.ensure()
+        now[0] += 1799
+        self.assertFalse(self.b.tick(False))
+        now[0] += 2
+        self.assertFalse(self.b.tick(True))   # the app is busy with a reply: not now
+        self.assertTrue(self.b.ready())
+        self.assertTrue(self.b.tick(False))
+        self.assertFalse(self.b.ready())
+        self.assertFalse(self.b.tick(False))  # nothing left to stop
+
+    def test_ollamas_models_are_freed_before_a_start(self):
+        freed = []
+        self.b.before_start = lambda: freed.append(1)
+        self.b.ensure()
+        self.b.ensure()
+        self.assertEqual(freed, [1])
+
+    def test_a_stop_during_the_start_leaves_no_complaint(self):
+        self.host.engine["slow_start"] = 5.0
+        failed = []
+
+        def start():
+            try:
+                self.b.ensure()
+            except engine.EngineError as exc:
+                failed.append(exc)
+        thread = threading.Thread(target=start)
+        thread.start()
+        while self.b.state()["state"] != "starting":
+            time.sleep(0.01)
+        self.b.stop("the owner pressed Unload")
+        thread.join(5)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(self.b.state(), {"state": "stopped", "percent": 0, "note": ""})
+
+    def test_an_engine_that_dies_at_start_is_an_error(self):
+        self.host.dies_at_start = True
+        with self.assertRaises(engine.EngineError):
+            self.b.ensure()
+        self.assertEqual(self.b.state()["state"], "stopped")
+
+
+class CallTests(EngineBase):
+    def test_a_reply_arrives_in_ollamas_shape(self):
+        self.host.script.append(fake.say("Fourteen.", thinking="Let me see.", prompt=1200, reply=300, speed=150.0,
+                                         calls=[("read_file", {"path": "a.txt"})]))
+        reply = self.b.chat(ASK)
+        self.assertEqual(reply["message"]["content"], "Fourteen.")
+        self.assertEqual(reply["message"]["thinking"], "Let me see.")
+        self.assertEqual(reply["message"]["tool_calls"], [{"function": {"name": "read_file", "arguments": {"path": "a.txt"}}}])
+        self.assertTrue(reply["done"])
+        self.assertEqual((reply["prompt_eval_count"], reply["eval_count"]), (1200, 300))
+        sent = self.host.log["requests"][0]
+        self.assertEqual(sent["model"], "qwen4")
+        self.assertEqual(sent["reasoning_effort"], "high")
+
+    def test_a_stream_gives_ollama_lines(self):
+        self.host.script.append(fake.say("one two three", pieces=3))
+        lines = list(self.b.stream(ASK))
+        self.assertEqual(text_of(lines), "one two three")
+        self.assertTrue(lines[-1]["done"])
+        self.assertGreaterEqual(sum(1 for p in lines if p["message"].get("content")), 3)
+
+    def test_too_long_is_raised_with_its_numbers(self):
+        self.host.script.append(fake.refuse(140211, 131072))
+        with self.assertRaises(engine.TooLong) as caught:
+            list(self.b.stream(ASK))
+        self.assertEqual((caught.exception.tokens, caught.exception.room), (140211, 131072))
+        self.assertEqual(self.host.started, 1)  # a refusal is no reason to restart the engine
+        self.assertEqual(self.b.chat(ASK)["message"]["content"], "ok")  # and the engine is free again
+
+    def test_another_refusal_is_an_error_without_a_restart(self):
+        self.host.script.append(fake.fail(400, "temperature must be a number"))
+        with self.assertRaises(engine.EngineError) as caught:
+            self.b.chat(ASK)
+        self.assertIn("temperature", str(caught.exception))
+        self.assertEqual(self.host.started, 1)
+
+    def test_two_requests_take_turns(self):
+        self.host.script += [fake.say("first", pieces=5, gap=0.12), fake.say("second")]
+        got = {}
+        one = threading.Thread(target=lambda: got.update(a=self.b.chat(ASK)["message"]["content"]))
+        two = threading.Thread(target=lambda: got.update(b=self.b.chat(ASK)["message"]["content"]))
+        one.start()
+        time.sleep(0.1)
+        two.start()  # waits 0.5 s for its turn: longer than FREEZE, and no freeze
+        one.join(10)
+        two.join(10)
+        self.assertEqual(got, {"a": "first", "b": "second"})
+        self.assertEqual(self.host.log["most"], 1)
+        self.assertEqual(self.host.started, 1)
+
+    def test_a_closed_stream_frees_the_engine(self):
+        self.host.script += [fake.say("a long answer that is given up", pieces=30, gap=0.05), fake.say("next")]
+        lines = self.b.stream(ASK)
+        next(lines)
+        lines.close()  # the page pressed Stop
+        began = time.monotonic()
+        self.assertEqual(self.b.chat(ASK)["message"]["content"], "next")
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertEqual(self.host.started, 1)
+
+    def test_stop_ends_a_call(self):
+        self.host.script.append(fake.say("a long answer that is given up", pieces=30, gap=0.05))
+        began = time.monotonic()
+        with self.assertRaises(engine.Stopped):
+            self.b.chat(ASK, stop=lambda: time.monotonic() - began > 0.2)
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertEqual(self.host.started, 1)
+
+
+class FreezeTests(EngineBase):
+    SECRET = {"model": "qwen4:coder", "messages": [{"role": "user", "content": "the quince orchard"}]}
+
+    def test_a_freeze_restarts_and_asks_again(self):
+        self.host.script += [fake.freeze(first="half "), fake.say("whole")]
+        lines = list(self.b.stream(self.SECRET, kind="chat"))
+        at = lines.index({"restart": True})
+        self.assertEqual(text_of(lines[:at]), "half ")
+        self.assertEqual(text_of(lines[at + 1:]), "whole")
+        self.assertTrue(lines[-1]["done"])
+        self.assertEqual(self.host.started, 2)
+        with open(os.path.join(self.root, "freezes.log"), encoding="utf-8") as f:
+            log = f.read().splitlines()
+        self.assertEqual(len(log), 1)
+        self.assertIn("chat", log[0])
+        self.assertIn("coder", log[0])
+        self.assertNotIn("quince", log[0])
+
+    def test_a_second_freeze_is_an_error_line(self):
+        self.host.script += [fake.freeze(), fake.freeze()]
+        lines = list(self.b.stream(ASK))
+        self.assertEqual(lines[0], {"restart": True})
+        self.assertEqual(lines[-1]["code"], "engine_froze")
+        self.assertIn("error", lines[-1])
+        self.assertEqual(self.host.started, 2)
+        self.assertEqual(self.host.engines, {})  # a frozen engine is not left holding the card
+
+    def test_a_long_read_is_not_a_freeze(self):
+        self.b.READ_SPEED = 20000.0  # 60,000 characters: one second to read, on top of FREEZE
+        long_chat = {"model": "qwen4:coder", "messages": [{"role": "user", "content": "x" * 60000}]}
+        self.host.script.append(fake.silent(0.9, "read it"))
+        lines = list(self.b.stream(long_chat))
+        self.assertNotIn({"restart": True}, lines)
+        self.assertEqual(text_of(lines), "read it")
+        self.assertEqual(self.host.started, 1)
+
+    def test_silence_before_the_first_word_of_a_short_chat_is_a_freeze(self):
+        self.host.script += [fake.silent(5.0, "too late"), fake.say("fine")]
+        began = time.monotonic()
+        lines = list(self.b.stream(ASK))
+        self.assertIn({"restart": True}, lines)
+        self.assertEqual(text_of(lines), "fine")
+        self.assertLess(time.monotonic() - began, 3.0)
+
+    def test_a_dropped_engine_is_retried(self):
+        self.host.script += [fake.drop(first="ha"), fake.say("fine")]
+        lines = list(self.b.stream(ASK))
+        self.assertIn({"restart": True}, lines)
+        self.assertEqual(text_of(lines[lines.index({"restart": True}):]), "fine")
+
+    def test_the_restart_does_not_stop_at_low_memory(self):
+        # the owner got past the memory warning once; the restart after a freeze must not ask again
+        self.b.ensure()
+        self.b.free_memory = lambda: 3 * GB
+        self.host.script += [fake.freeze(), fake.say("fine")]
+        self.assertEqual(text_of(self.b.stream(ASK)), "fine")
+
+    def test_a_5xx_is_retried(self):
+        self.host.script += [fake.fail(503, "the engine exited"), fake.say("fine")]
+        self.assertEqual(self.b.chat(ASK)["message"]["content"], "fine")
+        self.assertEqual(self.host.started, 2)
+
+    def test_chat_starts_over_after_a_restart(self):
+        self.host.script += [fake.freeze(first="half "), fake.say("whole", thinking="again")]
+        reply = self.b.chat(ASK)
+        self.assertEqual(reply["message"]["content"], "whole")
+        self.assertEqual(reply["message"]["thinking"], "again")
+
+    def test_a_second_freeze_in_chat_is_an_error(self):
+        self.host.script += [fake.freeze(), fake.freeze()]
+        with self.assertRaises(engine.EngineError):
+            self.b.chat(ASK)
+
+    def test_an_unload_in_the_middle_is_not_retried(self):
+        self.host.script.append(fake.say("a long answer that is cut off", pieces=30, gap=0.05))
+        lines = self.b.stream(ASK)
+        first = next(lines)
+        self.assertIn("message", first)
+        self.b.stop("the owner pressed Unload")
+        rest = list(lines)
+        self.assertEqual(rest[-1]["code"], "engine_stopped")
+        self.assertNotIn({"restart": True}, rest)
+        self.assertEqual(self.host.started, 1)
 
 
 if __name__ == "__main__":

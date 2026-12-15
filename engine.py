@@ -219,3 +219,484 @@ class Stream:
             if choice.get("finish_reason"):
                 self._reason = choice["finish_reason"]
         return out
+
+
+# ---------------------------------------------------------------- the engine itself
+#
+# The app runs Basalt as its own child: it starts it when a request needs it, waits until the model is loaded,
+# and stops it when the card is wanted for something else or nothing was asked for half an hour. One request
+# runs at a time. Measured on the owner's PC (15 Dec 2026): the engine sometimes stops making progress in the
+# middle of a request and only notices a minute later. So every request is watched here: without progress for
+# FREEZE seconds the engine is killed and started again and the request is sent once more.
+
+import http.client  # noqa: E402
+import logging  # noqa: E402
+import os  # noqa: E402
+import queue  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+log = logging.getLogger("ollama-chat")
+
+PORT = 8091
+EXE = "basalt.exe" if os.name == "nt" else "basalt"
+NO_WINDOW = 0x08000000 | 0x00000200 if os.name == "nt" else 0  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+
+
+class EngineError(OSError):
+    """The engine could not answer. str() is a sentence for the owner."""
+
+
+class NotSetUp(EngineError):
+    pass
+
+
+class LowMemory(EngineError):
+    def __init__(self, free: int) -> None:
+        self.free_gb = round(free / 1024 ** 3, 1)
+        super().__init__(f"Only {self.free_gb} GB of this PC's memory is free. The model needs more to start.")
+
+
+class TooLong(EngineError):
+    """The request did not fit the model's room."""
+
+    def __init__(self, text: str, tokens: int, room: int) -> None:
+        self.tokens, self.room = tokens, room
+        super().__init__(text)
+
+
+class Stopped(EngineError):
+    """The caller gave the request up (the page went away, a wake-up was replaced)."""
+
+
+class _Failed(Exception):
+    """The engine froze, dropped the connection or answered with a fault of its own: worth one more try."""
+
+
+def _kill_tree(pid: int) -> None:
+    """End a process and everything it started (basalt.exe starts the engine proper as its child)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=20,
+                           creationflags=0x08000000)
+        else:
+            os.kill(pid, 9)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("could not stop the engine (process %s): %s", pid, exc)
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return ctypes.windll.kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT: still running
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def _free_memory() -> int | None:
+    """Bytes of this PC's memory that are free right now; None where that cannot be read."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong) for name in ("total", "avail", "page_total", "page_avail", "virt_total",
+                                                    "virt_avail", "ext")]
+    status = Status()
+    status.length = ctypes.sizeof(Status)
+    return int(status.avail) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+
+
+class Basalt:
+    FREEZE = 15.0          # seconds without progress that count as a freeze (the engine's own limit is 60)
+    READ_SPEED = 2000.0    # tokens a second it reads at the least (measured: 7,400 to 8,500): see _ask
+    START_WAIT = 180.0     # seconds a start may take (measured: 15 to 32)
+    IDLE_STOP = 1800.0     # seconds without a request after which it is stopped
+    MIN_FREE = 5 * 1024 ** 3   # of the PC's memory: left free by the engine, and needed free to start it
+    POLL = 0.25
+    PORTS = 10             # how many ports from the configured one are tried
+
+    def __init__(self) -> None:
+        self.conf: dict = {}
+        self.data_dir = ""
+        self.popen, self.kill, self.alive = subprocess.Popen, _kill_tree, _pid_alive
+        self.free_memory, self.clock = _free_memory, time.monotonic
+        self.before_start = None       # called before a start: the server frees Ollama's models there
+        self._turn = threading.Lock()  # one request at a time
+        self._starting = threading.Lock()
+        self._proc = None
+        self._pid = self._port = 0
+        self._state, self._percent, self._note = "stopped", 0, ""
+        self._looked = False           # whether an engine left running was looked for
+        self._stops = 0                # counts deliberate stops: a request cut by one is not sent again
+        self._busy = 0
+        self._used = self.clock()
+
+    # ---- settings
+
+    def configure(self, conf: dict, data_dir: str) -> None:
+        """The engine's folder, model file, port, the folder of its DLLs, and extra options for its config
+        file. A change while it runs stops it: the next request starts it with the new values."""
+        conf = dict({"folder": "", "model": "", "port": PORT, "dlls": "", "options": {}, "engine_options": {}}, **conf)
+        if (conf, data_dir) == (self.conf, self.data_dir):
+            return
+        if self._pid:
+            self.stop("its settings changed")
+        self.conf, self.data_dir, self._looked = conf, data_dir, False
+
+    def _exe(self) -> str:
+        return os.path.join(self.conf.get("folder") or "", "bin", EXE)
+
+    def _file(self, name: str) -> str:
+        return os.path.join(self.data_dir, name)
+
+    def problem(self) -> str:
+        """Why Basalt cannot be started on this PC, in words for the owner; '' when it can."""
+        folder, model = self.conf.get("folder"), self.conf.get("model")
+        if not folder:
+            return "Basalt's folder is not set in the app's settings."
+        if not os.path.isfile(self._exe()):
+            return f"Basalt was not found in {folder}."
+        if not model or not os.path.isfile(model):
+            return "The model file for Basalt was not found" + (f": {model}." if model else ": it is not set.")
+        return ""
+
+    # ---- state
+
+    def state(self) -> dict:
+        return {"state": self._state, "percent": self._percent, "note": self._note}
+
+    def ready(self) -> bool:
+        if self._state == "ready" and not self._alive():
+            log.warning("the engine is gone (process %s)", self._pid)
+            self._forget()
+        return self._state == "ready"
+
+    def idle_seconds(self) -> float:
+        return self.clock() - self._used
+
+    def _alive(self) -> bool:
+        if self._proc is not None:
+            return self._proc.poll() is None
+        return bool(self._pid) and self.alive(self._pid)
+
+    def _forget(self) -> None:
+        self._proc, self._pid, self._state, self._percent = None, 0, "stopped", 0
+        try:
+            os.remove(self._file("basalt.pid"))
+        except OSError:
+            pass
+
+    # ---- start and stop
+
+    def _get(self, port: int, path: str, timeout: float = 2.0) -> dict | None:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            conn.request("GET", path)
+            data = json.loads(conn.getresponse().read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
+
+    def _is_ours(self, port: int) -> bool:
+        health = self._get(port, "/health") or {}
+        if health.get("service") != "basalt":
+            return False
+        listed = (self._get(port, "/v1/models") or {}).get("data") or []
+        return any(isinstance(m, dict) and m.get("id") == MODEL for m in listed) or health.get("status") == "starting"
+
+    def _adopt(self) -> bool:
+        """An engine this app started before it was closed without stopping it: used as it is."""
+        self._looked = True
+        try:
+            with open(self._file("basalt.pid"), encoding="utf-8") as f:
+                left = json.load(f)
+            pid, port = int(left["pid"]), int(left["port"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if not self.alive(pid) or not self._is_ours(port):
+            self._forget()
+            return False
+        log.info("using the engine that was left running (process %s, port %s)", pid, port)
+        self._proc, self._pid, self._port, self._state = None, pid, port, "starting"
+        return True
+
+    def _taken(self, port: int) -> bool:
+        with socket.socket() as s:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                return True
+        return False
+
+    def _start(self) -> None:
+        port = next((p for p in range(int(self.conf["port"]), int(self.conf["port"]) + self.PORTS)
+                     if not self._taken(p)), 0)
+        if not port:
+            raise EngineError(f"Ports {self.conf['port']} to {self.conf['port'] + self.PORTS - 1} on this PC are in use.")
+        entry = {"model": self.conf["model"].replace("\\", "/"), "alias": MODEL, "gpu": 0, "kv": "int8",
+                 "max-context": ENGINE_CTX, "vision": "dynamic"}
+        entry.update(self.conf.get("options") or {})
+        engine_block = {"ram-reserve-mib": self.MIN_FREE // 1024 ** 2}
+        engine_block.update(self.conf.get("engine_options") or {})
+        config = self._file("basalt.json")
+        with open(config, "w", encoding="utf-8") as f:
+            json.dump({"version": 2, "models": [entry], "engine": engine_block,
+                       "server": {"host": "127.0.0.1", "port": port}}, f, indent=2)
+        env = dict(os.environ)
+        if self.conf.get("dlls"):
+            env["PATH"] = self.conf["dlls"] + os.pathsep + env.get("PATH", "")
+        if self.before_start:
+            self.before_start()
+        out = open(self._file("basalt.log"), "w", encoding="utf-8", errors="replace")  # the engine's own words
+        try:
+            self._proc = self.popen([self._exe(), "serve", "--config", config], cwd=self.conf["folder"], env=env,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    creationflags=NO_WINDOW)
+        except OSError as exc:
+            raise EngineError(f"Basalt could not be started: {exc}") from None
+        finally:
+            out.close()  # the child has its own handle
+        self._pid, self._port, self._state, self._percent, self._note = self._proc.pid, port, "starting", 0, ""
+        with open(self._file("basalt.pid"), "w", encoding="utf-8") as f:
+            json.dump({"pid": self._pid, "port": port}, f)
+        log.info("started the engine (process %s, port %s)", self._pid, port)
+
+    def _wait_loaded(self, stop=None) -> None:
+        until, mark = time.monotonic() + self.START_WAIT, self._stops
+        while True:
+            if self._stops != mark:
+                raise Stopped("The model was unloaded while it was starting.")  # on purpose: nothing to report
+            health = self._get(self._port, "/health") or {}
+            if health.get("loaded"):
+                self._state, self._percent, self._used = "ready", 100, self.clock()
+                return
+            if isinstance(health.get("percent"), (int, float)):
+                self._percent = int(health["percent"])
+            if not self._alive():
+                self._forget()
+                self._note = "Basalt stopped while it was starting. Its own words are in basalt.log."
+                raise EngineError(self._note)
+            if time.monotonic() > until:
+                self._kill_now()
+                self._note = "Basalt did not finish starting in three minutes."
+                raise EngineError(self._note)
+            if stop is not None and stop():
+                raise Stopped("given up")  # the start itself goes on: the next request finds it under way
+            time.sleep(self.POLL)
+
+    def ensure(self, stop=None, force: bool = False) -> None:
+        """Have the engine running with its model loaded; waits for that. Raises NotSetUp, LowMemory (unless
+        `force`: the owner said start anyway) or EngineError."""
+        with self._starting:
+            if self.ready():
+                return
+            if self._state != "starting" or not self._alive():
+                problem = self.problem()
+                if problem:
+                    raise NotSetUp(problem)
+                if self._looked or not self._adopt():
+                    free = self.free_memory()
+                    if not force and free is not None and free < self.MIN_FREE:
+                        raise LowMemory(free)
+                    self._start()
+            self._wait_loaded(stop)
+
+    def _kill_now(self) -> None:
+        pid = self._pid
+        self._forget()
+        if pid:
+            self.kill(pid)
+
+    def stop(self, why: str) -> bool:
+        """Stop the engine: the card and the memory are free again. True when there was one to stop."""
+        if not self._pid:
+            return False
+        self._stops += 1
+        log.info("stopping the engine: %s", why)
+        self._kill_now()
+        return True
+
+    def tick(self, busy: bool) -> bool:
+        """Called every few seconds: stops the engine when nothing was asked of it for IDLE_STOP seconds.
+        `busy`: the app is in the middle of a reply."""
+        if busy or self._busy or self._state != "ready" or self.idle_seconds() < self.IDLE_STOP:
+            return False
+        return self.stop(f"unused for {int(self.IDLE_STOP // 60)} minutes")
+
+    # ---- requests
+
+    def _note_freeze(self, kind: str, name: str, chars: int, what: str) -> None:
+        """One line per freeze: when, what kind of request, which mode, how large, what happened. Never text."""
+        line = "\t".join([time.strftime("%Y-%m-%d %H:%M:%S"), kind, mode_of(name) or str(name), f"{chars} characters", what])
+        log.warning("the engine failed a request (%s): %s", kind, what)
+        try:
+            with open(self._file("freezes.log"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def _ask(self, body: bytes, name: str, stop):
+        """Send one request and give its lines as they come. Raises _Failed when the engine stops making
+        progress, drops the connection or answers with a fault of its own.
+
+        Progress is text, thinking or a piece of a tool call (Stream.progress). Before the first of those the
+        engine reads the chat and sends nothing, so the limit there is FREEZE plus the time to read the request
+        at READ_SPEED, counting three characters a token."""
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=900)
+        lines: queue.Queue = queue.Queue()
+
+        def read() -> None:  # on a thread of its own: a blocked read cannot be timed from the inside
+            try:
+                conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+                res = conn.getresponse()
+                if res.status != 200:
+                    lines.put(("refused", res.status, res.read()))
+                    return
+                while True:
+                    line = res.readline()
+                    lines.put(("line", line))
+                    if not line:
+                        return
+            except Exception as exc:  # noqa: BLE001 - said to the other thread
+                lines.put(("gone", exc))
+
+        threading.Thread(target=read, daemon=True).start()
+        stream = Stream(name)
+        first = self.FREEZE + len(body) / 3 / self.READ_SPEED
+        last, begun = time.monotonic(), False
+        try:
+            while True:
+                try:
+                    item = lines.get(timeout=self.POLL)
+                except queue.Empty:
+                    item = None
+                if stop is not None and stop():
+                    raise Stopped("given up")
+                if item is not None and item[0] == "refused":
+                    try:
+                        err = json.loads(item[2].decode("utf-8")).get("error")
+                        text = str(err.get("message") if isinstance(err, dict) else err or "")
+                    except (ValueError, AttributeError):
+                        text = ""
+                    size = too_long(text)
+                    if size is not None:
+                        raise TooLong(text, size["tokens"], size["room"])
+                    if item[1] >= 500:
+                        raise _Failed(f"answered {item[1]}" + (f": {text[:120]}" if text else ""))
+                    raise EngineError(text or f"Basalt refused the request ({item[1]}).")
+                if item is not None and item[0] == "gone":
+                    raise _Failed(f"dropped the connection ({type(item[1]).__name__})")
+                if item is not None:
+                    if not item[1]:
+                        if stream.done:
+                            return
+                        raise _Failed("dropped the connection")
+                    for out in stream.feed(item[1]):
+                        if "error" in out:
+                            raise _Failed("stopped: " + out["error"][:120])
+                        yield out
+                    if stream.done:
+                        return
+                if stream.progress:
+                    stream.progress, begun, last = False, True, time.monotonic()
+                elif time.monotonic() - last > (self.FREEZE if begun else first):
+                    raise _Failed("froze" if begun else "froze before its first word")
+        finally:
+            try:
+                if conn.sock is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)  # ends the read on the other thread
+            except OSError:
+                pass
+            conn.close()
+
+    def stream(self, payload: dict, kind: str = "chat", stop=None):
+        """One request of the app, answered as the lines Ollama would send, each a dict. Two more lines exist:
+        {"restart": True}: the engine failed and was started again, what came before is void and the answer
+        begins again; {"error", "code"}: it failed twice ("engine_froze"), could not be started again
+        ("engine_down") or was stopped on purpose ("engine_stopped").
+
+        Before the first line it may raise NotSetUp, LowMemory, TooLong, Stopped or EngineError. `stop()`: the
+        caller gives up (checked while waiting for the turn, the start and the answer)."""
+        body = json.dumps(to_openai(payload), ensure_ascii=False).encode("utf-8")
+        name = payload.get("model") or ""
+        while not self._turn.acquire(timeout=self.POLL):  # waiting for the turn is not freeze time
+            if stop is not None and stop():
+                raise Stopped("given up")
+        self._busy += 1
+        try:
+            tries = 0
+            while True:
+                try:
+                    self.ensure(stop, force=tries > 0)  # the restart: its memory was just the engine's own
+                except Stopped:
+                    raise
+                except EngineError as exc:
+                    if not tries:
+                        raise
+                    yield {"error": str(exc), "code": "engine_down"}
+                    return
+                mark = self._stops
+                try:
+                    yield from self._ask(body, name, stop)
+                    return
+                except _Failed as exc:
+                    if self._stops != mark:  # stopped on purpose (Unload, the card was needed): not asked again
+                        yield {"error": "The model was unloaded before it finished.", "code": "engine_stopped"}
+                        return
+                    self._note_freeze(kind, name, len(body), str(exc))
+                    self._kill_now()
+                    tries += 1
+                    if tries > 1:
+                        yield {"error": "The engine stopped twice on this request. Try again in a moment.",
+                               "code": "engine_froze"}
+                        return
+                    yield {"restart": True}
+        finally:
+            self._busy -= 1
+            self._used = self.clock()
+            self._turn.release()
+
+    def chat(self, payload: dict, timeout: float = 600, stop=None, kind: str = "chat") -> dict:
+        """One request answered whole, in the shape of Ollama's reply: {"message": {"content", "thinking",
+        "tool_calls"}, "done", the counts}. Raises as stream() does, and EngineError for its error lines."""
+        until = time.monotonic() + timeout
+        content, thinking, calls, last = [], [], [], {}
+        lines = self.stream(payload, kind, lambda: (stop is not None and stop()) or time.monotonic() > until)
+        try:
+            for line in lines:
+                if line.get("restart"):
+                    content, thinking, calls = [], [], []
+                    continue
+                if "error" in line:
+                    raise EngineError(line["error"])
+                m = line.get("message") or {}
+                content.append(m.get("content") or "")
+                thinking.append(m.get("thinking") or "")
+                calls.extend(m.get("tool_calls") or [])
+                if line.get("done"):
+                    last = line
+        finally:
+            lines.close()
+        message = {"role": "assistant", "content": "".join(content)}
+        if any(thinking):
+            message["thinking"] = "".join(thinking)
+        if calls:
+            message["tool_calls"] = calls
+        return dict(last, message=message)
