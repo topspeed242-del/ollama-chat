@@ -8,6 +8,8 @@ import secrets
 import shutil
 import sys
 import unittest
+from datetime import datetime
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -127,7 +129,14 @@ class SizeTests(Base):
     def test_the_instructions_stay_short(self):
         # 4,566 characters with every switch on before spec 030. Each character is read on every new chat and
         # after each summary, so the growth is kept to about 2,000 characters (500 tokens).
-        prompt = t.system_prompt(self.settings(**{k: True for k in SWITCHES}), [])
+        # The prompt holds today's date, whose length changes with the day and the month (a Tuesday in December
+        # is one character longer than a Monday): measured on a fixed day, so the limit means the same every day.
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 14)
+        with mock.patch.object(t, "datetime", Fixed):
+            prompt = t.system_prompt(self.settings(**{k: True for k in SWITCHES}), [])
         self.assertLess(len(prompt), 6600)
 
 
