@@ -60,7 +60,9 @@ What the app does for it (`engine.py`): it starts Basalt when a message or a wak
 card, after 30 minutes without a request and when the app closes. Basalt 0.7.3 sometimes stops in the middle
 of a request: a request without progress for 15 seconds is given up, the engine is started again and the
 request is sent once more (the answer then says "The engine restarted. Asked again."; each case is one line
-in `freezes.log`). Document search, recall and the cloud model still use Ollama.
+in `freezes.log`). Short answers almost never meet this (4 times in 2,260 requests); an answer that takes
+minutes to write often does, about once for every 3 minutes of writing, and no setting of Basalt's cured it
+(`results.md`, "Long answers"). Document search, recall and the cloud model still use Ollama.
 
 ## Tests
 

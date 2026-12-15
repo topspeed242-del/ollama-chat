@@ -146,6 +146,9 @@ The Cloud entry is unchanged.
 - **Freeze drill:** the engine is killed in the middle of an answer; the answer arrives after the retry.
 - **Soak:** 300 real requests in a row, freezes counted. More than 1 in 50 is reported to the owner before
   version 43 goes live.
+  *Outcome, 15 Dec 2026 (results.md):* 1 freeze in 300 with the author's file and 0 with the 12 GB file, so under
+  1 in 50. Answers that take minutes to write are another matter: about one freeze for every 3 minutes
+  of writing, with every setting tried.
 - **By hand, in the page:** each mode answers; changing mode loads nothing; a picture; an Arabic question; Unload
   frees the card; a game start stops the engine; the Engine switch goes to Ollama and back.
 

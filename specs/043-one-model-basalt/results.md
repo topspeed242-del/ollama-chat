@@ -88,6 +88,9 @@ in about 1,110. All four happened while the engine read a part of a prompt it ha
 up after 15 s without progress, started the engine again and asked again; the answer arrived, about 34 s after
 the question, and no error reached the page or a test.
 
+These checks ask for short answers. Answers of thousands of tokens freeze far more often, and while the engine
+writes: see "Long answers" below.
+
 ## What the real engine showed that the fake one could not
 
 1. **Stop did not end the engine's work.** The page stopped reading, but the engine wrote the given-up answer
@@ -100,6 +103,84 @@ the question, and no error reached the page or a test.
    a very long chat pays this whenever it changes the mode.
 3. **Which program holds the card:** `basalt.exe`, two processes below the one the app starts. The background
    panel shows it as the model (10.7 GB) and the guard for games does not count it as another program.
+
+## By hand, in the page (file A, after the final review)
+
+The page of the test copy, used with mouse and keyboard.
+
+| Check | Result |
+|---|---|
+| Each mode answers | Everyday used the calculator and answered 391. Coder showed its reasoning folded away and the code. Under each answer the page names the mode ("Qwen4 · Coder · 92 tokens a second") |
+| Stop while the Big thinker thinks | the page shows "No reply yet" with Try again; the engine's own log ends the request as cancelled after 1,317 tokens; the card at 0% |
+| Unload now (the chat panel) | "Unloaded Qwen4"; the card from 11,149 MiB to 899 MiB; no engine process left |
+| A new chat after that | the status goes "Waking up", "Starting the model", then "Ready" within 16 s, before a word is written |
+| Engine switch to Ollama | the engine stopped (the card at 890 MiB), the model menu lists Ollama's models, the setting for handoff notes is back, a Gemma answer arrived. The Basalt settings were kept |
+| Engine switch back to Basalt | the menu shows the three modes. The next message freed Gemma first, then started the engine ("Starting the model. This takes about 15 seconds.") and Qwen4 answered in Arabic. A click into the message box of that chat did not start the model early: the chat was saved with the other engine's model |
+| A game starts | a stand-in for a game took 3 GB of the card and kept it 99 to 100% busy while the model was loaded and unused for 65 s. The app stopped the engine within 25 s (two readings); the card went from 11,692 MiB to 4,061 MiB |
+| While the game runs | opening a page did not start the model ("card busy"). A written message did: the first word after 13.0 s, the engine fitting itself beside the game. After the game ended, opening a new chat started the model again |
+
+## The final review's fixes on the real engine
+
+- **An engine a closed app left running.** The app's process was ended while the engine ran (the card stayed at
+  11,145 MiB). Started again, the app found that engine after 12 s without any request; the next message's
+  first word came after 1.0 s, with no restart and no second engine.
+- **A start nobody waits for** reached "ready" after 15 s with nothing but status readings.
+- The file that names the engine's process now also says when that process began; a process with the same
+  number and another beginning is not taken for the engine and is never ended.
+
+## The Everyday mode with low thinking (file A)
+
+The final review asked for it: the Everyday mode answers without thinking, and that cost it one agent task.
+
+| Check | Everyday as built (no thinking) | Everyday with low thinking |
+|---|---|---|
+| Agent tasks | 20 of 21, 6.0 s a task, 5 failed steps | 21 of 21, 5.3 s a task, 1 failed step |
+| Memory questions | 28 of 28, 3.7 s | 28 of 28, 6.8 s |
+| Chapter questions | 5 of 6 | 5 of 6 (the same question wrong) |
+| 30 Arabic sums, result in digits | 30 of 30, 0.20 s | 30 of 30, 0.36 s |
+
+## Long answers: the freeze, and the settings tried against it
+
+The question "Write 25 numbered facts about the number N, one line each" in the Coder mode makes the model
+think for 8,000 to 35,000 tokens (40 to 140 s) before it answers. Asked again and again, with one setting
+changed a run. "Freezes" counts every time the app had to start the engine again.
+
+| Run | Asked | Tokens written | Freezes | Answered after a restart | Failed twice | Tokens a second |
+|---|---|---|---|---|---|---|
+| File A, the app's settings | 12 | 136,088 | 4 | 0 | 2 | 203 |
+| The other drafter (`drafter: mtp`) | 12 | 203,385 | 1 | 1 | 0 | 199 |
+| Drafting off (`spec: 0`), stopped early | 3 | 19,540 | 4 | 1 | 1 | 124 |
+| 1 GB of RAM kept free in place of 5: nothing of the model on the SSD | 12 | 155,949 | 3 | 1 | 1 | 248 |
+| The n-gram table read one row at a time (`ple-inflight: 1`) | 8 | 119,529 | 2 | 0 | 1 | 213 |
+| The n-gram table in RAM (`ple-io: ram`) | 8 | 0 | no answer: 10.3 GiB of the model went to the SSD and no first word came in time | | | |
+| Thinking capped at 4,096 tokens (`reasoning-budget-tokens`) | 8 | 39,202 | 2 | 2 | 0 | 244 |
+| File B, the app's settings | 8 | 129,299 | 2 | 2 | 0 | 333 |
+| File A, nothing else asking the card anything, stopped early | 7 | 110,782 | 1 | 1 | 0 | 221 |
+| File A, the app waiting 120 s in place of 15, stopped early | 4 | 38,109 | 3 | 1 | 1 | 194 |
+| Long essays without thinking, stopped early | 2 | 55,961 | 3 | 1 | 1 | 204 |
+
+For comparison, with the app's settings: 300 fresh reads of 3,000 to 8,000 tokens with short answers and no
+thinking froze 0 times, and five answers of 12,500 tokens of plain counting (620 tokens a second) froze 0
+times.
+
+What this shows:
+
+- **It is the engine, in long writing.** Over all these runs about one freeze for every 3 minutes the engine
+  writes (25 freezes against 76 minutes of finished answers; single runs between one in 40 seconds and one in
+  17 minutes), with either model file, with or without thinking, with either drafter or none, with the model
+  on the SSD or not. No setting cured it.
+- **It is a real hang, not a pause.** With the app's limit at 120 s no silence ended by itself: after 60 s the
+  engine's own watchdog ended it. Its report: "no progress for 60 s during a request (batch window -1)",
+  "0 layers served since the last finished step", "verify: a device wait timed out". The card stays 100% busy
+  meanwhile. What the model was writing at that moment was ordinary reasoning, not a loop.
+- **The app's safeguard worked every time**: each freeze was noticed and the engine started again. An answer
+  that froze once arrived 40 to 60 s late, because its thinking starts over. 8 of about 90 long answers froze a
+  second time and ended as the error with Try again.
+- **In a healthy answer the longest silence between two pieces was 0.17 s**, in every run that measured it
+  (eight of them). The limit of 15 s is far on the safe side.
+- **Two things that are not about the freeze.** A cap on the thinking gives the same 25 facts in 21 s in
+  place of 68 s. With 1 GB of RAM kept free in place of 5 the engine writes 248 tokens a second in place of
+  203, and the PC is left with 2.3 GB of free RAM.
 
 ## The model file
 
