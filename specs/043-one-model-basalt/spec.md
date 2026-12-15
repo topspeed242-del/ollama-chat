@@ -119,6 +119,20 @@ The Cloud entry is unchanged.
   for example "Qwen4 · Coder".
 - **FR-14 Search and Cloud** keep their Ollama calls. If Ollama is not running, search says so as today.
 - **FR-15 Version 43.** Settings shows it; the page's texts that say "Ollama" for the engine say the engine in use.
+- **FR-16 Little free memory is said, quietly** (43.2, added 15 Dec 2026 at the owner's request). When the app
+  starts the engine with less than 18 GB of the PC's memory free, the first answer in the chat after that start
+  has one quiet line under it: "Memory is low (15.4 GB free): answers are slower. Close programs you do not
+  need." Nothing is held back and nothing is asked: the stop under 5 GB with "Start anyway" (FR-7) stays as it
+  is. The line is said once for a start; only under an answer in the chat (not by a wake-up, a helper round, a
+  note or a picture); not for an engine the app found running; and it is not kept with the saved chat, because
+  it is about the PC at that moment. After a restart (FR-6) the answer carries the line only if the new start
+  found little memory itself. The error after two freezes keeps its words: memory is not blamed for a freeze
+  (see "How it is checked").
+- **FR-17 A restart waits for the stopped engine's memory** (43.2, an (ootb) idea the owner asked for). After
+  a freeze the app waits until Windows has given the stopped engine's memory back, 5 seconds at the most, and
+  then starts the engine again. The engine itself gains nothing from the wait (see "How it is checked"). It is
+  kept for the app: its own count for FR-16 is then taken after the memory is back, and the engine gets its
+  port again.
 
 ## Edge cases
 
@@ -149,6 +163,20 @@ The Cloud entry is unchanged.
   *Outcome, 15 Dec 2026 (results.md):* 1 freeze in 300 with the author's file and 0 with the 12 GB file, so under
   1 in 50. Answers that take minutes to write are another matter: about one freeze for every 3 minutes
   of writing, with every setting tried.
+- **Version 43.2, on the real engine (15 Dec 2026, test port, PC idle).** Two beliefs were tested before the
+  two rules were kept, and both turned out wrong.
+  *Does little free memory make answers stop?* No. A test program held memory until 15 GB were free (11 GB by
+  the engine's own count, 10 GB of the model left on the SSD: the state of the evening of 15 Dec, when six
+  answers stopped in six minutes). 40 short requests and 14 long ones in the Coder mode (10,000 to 38,000
+  tokens read anew, with thinking): no freeze, and none in 28 more long ones with 16.7 and 18 GB free. What
+  it does is make answers slower. Tokens written a second, the middle of 14 long requests, by the memory free
+  before the start: 269 with 22 GB, 220 with 20 GB, 164 with 18 GB, 139 with 16.7 GB, 120 with 15 GB. Hence
+  the words of the note ("slower", not "may stop") and its line at 18 GB.
+  *Does a restart find more memory if it waits?* No. Windows gives the memory back in 1.6 s (7 GB free for
+  the first half second after the engine is stopped, 20.5 GB after 1.6 s), and the engine counts its memory
+  later than that: 16.5 GB by its count when started at once, 16.6 GB after a wait.
+  *The six freezes of that evening* are therefore not explained by memory. The engine's own log has each of
+  them at the start of writing, and two times the same request stopped twice in a row.
 - **By hand, in the page:** each mode answers; changing mode loads nothing; a picture; an Arabic question; Unload
   frees the card; a game start stops the engine; the Engine switch goes to Ollama and back.
 
@@ -176,6 +204,8 @@ The Cloud entry is unchanged.
   mode) and fewer Arabic sums.
 - **5 GB of memory left free** (20% slower than the engine's default, but its guard never tripped).
 - **128,000 tokens of room:** the same writing speed as at 65,536 in the test, and reading is fast.
+- **The low-memory line at 18 GB** as the app counts it (the engine counts about 4 GB less): under it, more than
+  a third of the writing speed is gone (164 tokens a second against 269). The owner's PC has 20 to 22 GB free with little else open.
 - **Stops after 30 minutes idle:** the same as the big models today; starting again takes about 15 seconds.
 - **Freeze after 15 s without progress** (the engine's own limit is 60 s).
 - **The page's stream shape stays Ollama's**, translated in the server.

@@ -274,8 +274,8 @@ class EngineBase(unittest.TestCase):
     def basalt(self, **conf) -> "engine.Basalt":
         b = engine.Basalt()
         b.popen, b.kill, b.alive, b.born = self.host.popen, self.host.kill, self.host.alive, self.host.born
-        b.free_memory = lambda: 16 * GB
-        b.POLL, b.FREEZE = 0.02, 0.3
+        b.free_memory = lambda: 24 * GB  # plenty: over LOW_FREE, so no answer carries the low-memory word
+        b.POLL, b.FREEZE, b.SETTLE = 0.02, 0.3, 0.4
         b.configure(dict({"folder": self.folder, "model": self.model, "port": self.port, "dlls": "",
                           "options": {}, "engine_options": {}}, **conf), self.root)
         return b
@@ -648,6 +648,117 @@ class CallTests(EngineBase):
         self.assertEqual(self.b.chat(ASK)["message"]["content"], "ok")  # the next message is answered at once
 
 
+class LowFreeTests(EngineBase):
+    """43.2: a start with little free memory is said once, with the first line of the next answer in a chat."""
+
+    def low(self, lines) -> list:
+        return [line["low_free"] for line in lines if "low_free" in line]
+
+    def test_a_start_with_little_free_memory_is_said_with_the_first_line(self):
+        self.b.free_memory = lambda: int(15.4 * GB)
+        self.host.script.append(fake.say("fine", pieces=3))
+        lines = list(self.b.stream(ASK, kind="chat"))
+        self.assertEqual(lines[0].get("low_free"), 15.4)
+        self.assertEqual(self.low(lines), [15.4])  # one line carries it, the others are as they were
+        self.assertEqual(text_of(lines), "fine")
+        self.assertTrue(lines[-1]["done"])
+
+    def test_enough_free_memory_says_nothing(self):
+        self.b.free_memory = lambda: engine.Basalt.LOW_FREE
+        self.host.script.append(fake.say("fine"))
+        self.assertEqual(self.low(list(self.b.stream(ASK, kind="chat"))), [])
+
+    def test_the_line_is_18_gib_as_the_app_counts_it(self):
+        # the engine counts about 4 GiB less than the app (measured 15 Dec 2026: 16.4 against 20.5);
+        # under 14 GiB of the engine's own count the freezes came
+        self.assertEqual(engine.Basalt.LOW_FREE, 18 * GB)
+        self.assertGreater(engine.Basalt.LOW_FREE, engine.Basalt.MIN_FREE)
+
+    def test_it_is_said_once_for_a_start(self):
+        self.b.free_memory = lambda: 15 * GB
+        self.host.script += [fake.say("one"), fake.say("two")]
+        self.assertEqual(self.low(list(self.b.stream(ASK, kind="chat"))), [15.0])
+        self.assertEqual(self.low(list(self.b.stream(ASK, kind="chat"))), [])
+        self.assertEqual(self.host.started, 1)
+
+    def test_work_that_is_not_a_chat_does_not_use_it_up(self):
+        self.b.free_memory = lambda: 15 * GB
+        self.host.script += [fake.say("awake"), fake.say("fine"), fake.say("whole")]
+        self.assertEqual(self.low(list(self.b.stream(ASK, kind="wake-up"))), [])
+        self.assertEqual(self.b.chat(ASK, kind="helper")["message"]["content"], "fine")
+        whole = self.b.chat(ASK)  # an answer taken whole is never the page's: nobody would read the word
+        self.assertEqual(whole["message"]["content"], "whole")
+        self.assertNotIn("low_free", whole)
+        self.host.script.append(fake.say("answer"))
+        self.assertEqual(self.low(list(self.b.stream(ASK, kind="chat"))), [15.0])
+
+    def test_a_restart_says_what_it_found_free_itself(self):
+        self.b.free_memory = lambda: (16 if self.host.started else 15) * GB  # the first start, then the second
+        self.host.script += [fake.freeze(first="half "), fake.say("whole")]
+        lines = list(self.b.stream(ASK, kind="chat"))
+        at = lines.index({"restart": True})
+        self.assertEqual(self.low(lines[:at]), [15.0])
+        self.assertEqual(self.low(lines[at + 1:]), [16.0])
+        self.assertEqual(text_of(lines[at + 1:]), "whole")
+
+    def test_a_restart_with_enough_memory_says_nothing_more(self):
+        self.b.free_memory = lambda: (24 if self.host.started else 15) * GB
+        self.host.script += [fake.freeze(first="half "), fake.say("whole")]
+        lines = list(self.b.stream(ASK, kind="chat"))
+        at = lines.index({"restart": True})
+        self.assertEqual(self.low(lines[:at]), [15.0])
+        self.assertEqual(self.low(lines[at:]), [])
+
+    def test_a_restart_waits_until_the_killed_engines_memory_is_back(self):
+        # measured 15 Dec 2026: 7 GiB free for half a second after the kill, 20.5 after 1.6 s. Without the wait
+        # the restart would read 7 and call the memory low.
+        after_kill = iter([7, 7, 7.2, 9.9, 14, 20.5])
+        looks = []
+
+        def free():
+            if not self.host.started or not self.host.script:  # the first start, and the second one's own look
+                return int(20.5 * GB)
+            looks.append(next(after_kill, 20.5))
+            return int(looks[-1] * GB)
+        self.b.free_memory = free
+        self.host.script += [fake.freeze(first="half "), fake.say("whole")]
+        lines = list(self.b.stream(ASK, kind="chat"))
+        self.assertEqual(text_of(lines[lines.index({"restart": True}):]), "whole")
+        self.assertEqual(self.low(lines), [])
+        self.assertEqual(looks[-1], 20.5, "it looked until the memory was back")
+        self.assertGreaterEqual(len(looks), 6)
+
+    def test_the_wait_ends_when_the_memory_stopped_rising_lower_than_before(self):
+        # another program took some of it meanwhile: 16 GiB is all that comes back
+        after_kill = iter([7, 7, 12, 16])
+        self.b.free_memory = lambda: int((20.5 if not self.host.started else next(after_kill, 16)) * GB)
+        self.host.script += [fake.freeze(), fake.say("whole")]
+        began = time.monotonic()
+        lines = list(self.b.stream(ASK, kind="chat"))
+        self.assertEqual(self.low(lines), [16.0])
+        self.assertLess(time.monotonic() - began, 2.5)
+
+    def test_the_wait_is_short_when_nothing_comes_back(self):
+        self.b.SETTLE = 0.2
+        self.b.free_memory = lambda: (20 if not self.host.started else 7) * GB
+        self.host.script += [fake.freeze(), fake.say("whole")]
+        began = time.monotonic()
+        lines = list(self.b.stream(ASK, kind="chat"))
+        self.assertEqual(text_of(lines), "whole")
+        self.assertEqual(self.low(lines), [7.0])
+        self.assertLess(time.monotonic() - began, 2.5)
+
+    def test_an_engine_that_was_left_running_is_not_guessed_at(self):
+        self.b.free_memory = lambda: 15 * GB
+        self.b.ensure()
+        again = self.basalt()            # the app was closed and opened: it finds the engine and uses it
+        again.free_memory = lambda: 15 * GB
+        self.host.script.append(fake.say("fine"))
+        self.assertEqual(self.low(list(again.stream(ASK, kind="chat"))), [])
+        self.assertEqual(self.host.started, 1)
+        again.stop("the test is over")
+
+
 class FreezeTests(EngineBase):
     SECRET = {"model": "qwen4:coder", "messages": [{"role": "user", "content": "the quince orchard"}]}
 
@@ -674,6 +785,15 @@ class FreezeTests(EngineBase):
         self.assertIn("error", lines[-1])
         self.assertEqual(self.host.started, 2)
         self.assertEqual(self.host.engines, {})  # a frozen engine is not left holding the card
+
+    def test_two_freezes_do_not_blame_the_memory(self):
+        # 43.2: measured on 15 Dec 2026, little free memory makes answers slower and does not make them stop
+        # (54 requests with 10 GiB of the model on the SSD, no freeze). The error keeps its words.
+        self.b.free_memory = lambda: int(15.4 * GB)
+        self.host.script += [fake.freeze(), fake.freeze()]
+        lines = list(self.b.stream(ASK))
+        self.assertEqual(lines[-1]["code"], "engine_froze")
+        self.assertEqual(lines[-1]["error"], "The engine stopped twice on this request. Try again in a moment.")
 
     def test_a_long_read_is_not_a_freeze(self):
         self.b.READ_SPEED = 20000.0  # 60,000 characters: one second to read, on top of FREEZE
@@ -1224,9 +1344,9 @@ class StatusTests(ServerBase):
         self.assertIs(kept[1]["restarted"], True)
         self.assertNotIn("restarted", kept[3])
 
-    def test_the_app_is_version_43_1(self):  # 43.1: reading has its own moving mark
-        self.assertEqual(server.APP_VERSION, "43.1")
-        self.assertEqual(server.status()["app"], "43.1")
+    def test_the_app_is_version_43_2(self):  # 43.2: an answer after a start with little free memory says so
+        self.assertEqual(server.APP_VERSION, "43.2")
+        self.assertEqual(server.status()["app"], "43.2")
 
     def test_basalt_is_named_and_counts_as_the_model(self):
         out = server.background.shape({

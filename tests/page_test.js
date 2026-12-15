@@ -1689,7 +1689,7 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "43\.1";/.test(SRC), "the page says version 43.1");
+  assert.ok(/const PAGE_VERSION = "43\.2";/.test(SRC), "the page says version 43.2");
 });
 
 // ---- 43.1: reading has its own moving mark, so it does not look like thinking
@@ -1737,6 +1737,64 @@ test("43.1: the waiting line in the chat shows the lines while it reads and the 
   assert.equal(waitingMark("Reading what it found"), "lines");
   assert.equal(waitingMark("Starting the model. This takes about 15 seconds."), "dots");
   assert.equal(env.state.liveStage, "Starting the model. This takes about 15 seconds.");
+});
+
+// ---- 43.2: an answer written after a start with little free memory says so, quietly, under it.
+// "Slower" is what was measured (15 Dec 2026: about half the speed); it does not say that answers stop.
+const LOW_NOTE = "Memory is low (15.4 GB free): answers are slower. Close programs you do not need.";
+const low = (line, gb) => Object.assign(line, { low_free: gb });
+const answer = async (lines) => {
+  const p = streamPage(() => streamed(lines));
+  const msg = { role: "assistant", content: "", model: "qwen4:coder" };
+  const out = await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, msg, { render() {} }, undefined, false);
+  return { msg, out };
+};
+
+test("43.2: a line that says memory was low at the start marks the answer", async () => {
+  const { msg, out } = await answer([low(say("fine "), 15.4), say("thanks"), DONE]);
+  assert.equal(out.failed, null);
+  assert.equal(msg.content, "fine thanks", "the line's own words are kept");
+  assert.equal(msg.lowFree, 15.4);
+});
+
+test("43.2: an answer after a start with enough memory is not marked", async () => {
+  const { msg } = await answer([say("fine"), DONE]);
+  assert.equal("lowFree" in msg, false);
+});
+
+test("43.2: a restart takes the mark of the failed start away, and the new start says its own", async () => {
+  const gone = await answer([low(say("half "), 15.4), { restart: true }, say("whole"), DONE]);
+  assert.equal(gone.msg.content, "whole");
+  assert.equal(gone.msg.restarted, true);
+  assert.equal("lowFree" in gone.msg, false, "the engine that wrote this answer had enough");
+  const again = await answer([low(say("half "), 15.4), { restart: true }, low(say("whole"), 16), DONE]);
+  assert.equal(again.msg.lowFree, 16);
+});
+
+test("43.2: only a sensible number marks the answer", async () => {
+  for (const odd of ["15.4", 0, -3, null, true, {}, NaN]) {
+    const { msg } = await answer([low(say("fine"), odd), DONE]);
+    assert.equal("lowFree" in msg, false, JSON.stringify(odd));
+    assert.equal(msg.content, "fine");
+  }
+});
+
+test("43.2: the note stands under the answer, after the note of a restart", () => {
+  const env = { el: treeEl, state: { liveStage: "" } };
+  const q = lift([...MARKS, "botView"], `const { el, state } = env; const views = new WeakMap(), voice = { speak: false };
+    function renderPanel() {} const mostlyArabic = () => false; const markdown = (t) => el("div", "md", t);`, env);
+  const notes = (m) => q.botView(Object.assign({ role: "assistant", content: "fine" }, m), { live: true }).node.children[0]
+    .children.filter((c) => c.className === "note").map((c) => c.textContent);
+  assert.deepEqual(notes({ lowFree: 15.4 }), [LOW_NOTE]);
+  assert.deepEqual(notes({ lowFree: 15.4, restarted: true }), ["The engine restarted. Asked again.", LOW_NOTE]);
+  assert.deepEqual(notes({ lowFree: 15 }), [LOW_NOTE.replace("15.4", "15")]);
+  assert.deepEqual(notes({}), []);
+  assert.deepEqual(notes({ restarted: true }), ["The engine restarted. Asked again."]);
+});
+
+test("43.2: the note is of the moment: it is not kept with the saved chat", () => {
+  const server = fs.readFileSync(path.join(__dirname, "..", "server.py"), "utf8");
+  assert.equal(/lowFree|low_free/.test(server), false, "the server neither reads nor saves it: it passes the engine's lines on");
 });
 
 test("43.1: the bar above the message box shows the same mark as the stage it names", () => {

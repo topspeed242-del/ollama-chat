@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "43.1";
+  const PAGE_VERSION = "43.2";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -4385,6 +4385,10 @@
       }
       if (m.stopped && !view.live) body.append(el("div", "note", "Stopped before the end."));
       if (m.restarted) body.append(el("div", "note", "The engine restarted. Asked again."));  // spec 043 FR-6
+      if (m.lowFree) {  // 43.2, spec 043 FR-16
+        body.append(el("div", "note", "Memory is low (" + m.lowFree + " GB free): answers are slower. "
+          + "Close programs you do not need."));
+      }
       tools.replaceChildren();
       tools.removeAttribute("dir");
       if (mostlyArabic(m.content)) tools.dir = "rtl";  // under an Arabic reply, Copy and Try again sit on its side
@@ -5503,6 +5507,7 @@
             delete msg.thinking;
             delete msg.tool_calls;
             msg.restarted = true;
+            delete msg.lowFree;  // 43.2: that was the start that failed; the new one says what it found itself
             speaker.stop();
             speaker.begin();
             queue();
@@ -5520,6 +5525,9 @@
             }
             throw err;
           }
+          // 43.2: the engine was started with little of the PC's memory free (GB). The answer says so under it.
+          // Not saved with the chat: it is about the PC at this moment.
+          if (typeof part.low_free === "number" && part.low_free > 0) msg.lowFree = part.low_free;
           const m = part.message || {};
           if (m.thinking) msg.thinking = (msg.thinking || "") + m.thinking;
           if (m.content) { msg.content += m.content; speaker.feed(msg.content, false); }

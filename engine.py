@@ -346,6 +346,13 @@ class Basalt:
     START_WAIT = 180.0     # seconds a start may take (measured: 15 to 32)
     IDLE_STOP = 1800.0     # seconds without a request after which it is stopped
     MIN_FREE = 5 * 1024 ** 3   # of the PC's memory: left free by the engine, and needed free to start it
+    # 43.2: with less than this free at a start, more of the model is read from the SSD as it writes and
+    # answers are slower (measured 15 Dec 2026: 120 tokens a second with 15 GiB free, 164 with 18, 269 with
+    # 22). They do not stop more often: 54 requests with 15 GiB free, no freeze. Said once under the next answer of the
+    # chat; nothing is held back. The engine's own count is about 4 GiB under the app's (17.8 against 22.0).
+    LOW_FREE = 18 * 1024 ** 3
+    SETTLE = 5.0               # seconds at most a restart waits for the killed engine's memory (measured: 1.6)
+    SETTLED = 256 * 1024 ** 2  # free memory that rises by less than this between two looks has stopped rising
     POLL = 0.25
     PORTS = 10             # how many ports from the configured one are tried
 
@@ -366,6 +373,9 @@ class Basalt:
         self._stops = 0                # counts deliberate stops: a request cut by one is not sent again
         self._busy = 0
         self._used = self.clock()
+        self._free_at_start = None     # the PC's free memory just before the engine was started
+        self._low_free = None          # that, in GiB, when it was under LOW_FREE
+        self._low_told = True          # whether an answer said so yet
 
     # ---- settings
 
@@ -462,6 +472,7 @@ class Basalt:
             self._forget()
             return False
         log.info("using the engine that was left running (process %s, port %s)", pid, port)
+        self._free_at_start, self._low_free, self._low_told = None, None, True  # how it started is not known
         self._proc, self._pid, self._port, self._state = None, pid, port, "starting"
         self._born_at, self._began = born, time.monotonic()
         return True
@@ -495,6 +506,10 @@ class Basalt:
             env["PATH"] = self.conf["dlls"] + os.pathsep + env.get("PATH", "")
         if self.before_start:
             self.before_start()
+        free = self.free_memory()  # after before_start: what Ollama gave back counts
+        self._free_at_start = free
+        self._low_free = round(free / 1024 ** 3, 1) if free is not None and free < self.LOW_FREE else None
+        self._low_told = self._low_free is None
         out = open(self._file("basalt.log"), "w", encoding="utf-8", errors="replace")  # the engine's own words
         try:
             self._proc = self.popen([self._exe(), "serve", "--config", config], cwd=self.conf["folder"], env=env,
@@ -558,6 +573,34 @@ class Basalt:
                         raise LowMemory(free)
                     self._start()
             self._wait_loaded(stop)
+
+    def _settle(self, stop=None) -> None:
+        """After a kill: wait until the killed engine's memory is free again, SETTLE seconds at the most.
+
+        Windows gives it back over a second or two (measured 15 Dec 2026: 7 GiB free for the first half second
+        after the kill, 20.5 after 1.6 s). The engine counts its own memory later than that and loses nothing
+        by an early start (measured: 16.5 GiB by its count at once, 16.6 after a wait). The wait is for the
+        app: its reading for LOW_FREE would be 7 in place of 20.5, and the engine's port may still be taken.
+
+        Back means: about as much as before that engine started, or free memory that rose and then stopped."""
+        before, end = self._free_at_start, time.monotonic() + self.SETTLE
+        last, rose, still = self.free_memory(), False, 0
+        while last is not None and time.monotonic() < end:
+            if before is not None and last >= before - 1024 ** 3:
+                return
+            if rose and still >= 2:
+                return
+            if stop is not None and stop():
+                return
+            time.sleep(self.POLL)
+            free = self.free_memory()
+            if free is None:
+                return
+            if free - last >= self.SETTLED:
+                rose, still = True, 0
+            else:
+                still += 1
+            last = free
 
     def _kill_now(self) -> None:
         """Forget the engine and end its processes, if it still is the one this app started or adopted: the
@@ -696,11 +739,13 @@ class Basalt:
                 pass  # the reply was read to its end and the socket is closed already
             conn.close()
 
-    def stream(self, payload: dict, kind: str = "chat", stop=None):
+    def stream(self, payload: dict, kind: str = "chat", stop=None, tell: bool = True):
         """One request of the app, answered as the lines Ollama would send, each a dict. Two more lines exist:
         {"restart": True}: the engine failed and was started again, what came before is void and the answer
         begins again; {"error", "code"}: it failed twice ("engine_froze"), could not be started again
-        ("engine_down") or was stopped on purpose ("engine_stopped").
+        ("engine_down") or was stopped on purpose ("engine_stopped"). And one more key: the first line of a
+        chat's answer after a start with little free memory carries "low_free", the GiB that were free (43.2);
+        once for a start, and only with `tell` and the kind "chat", so that the page's answer is the one to say it.
 
         Before the first line it may raise NotSetUp, LowMemory, TooLong, Stopped or EngineError. `stop()`: the
         caller gives up (checked while waiting for the turn, the start and the answer)."""
@@ -713,6 +758,8 @@ class Basalt:
         try:
             tries = 0
             while True:
+                if tries:
+                    self._settle(stop)  # 43.2: the killed engine's memory is back before the next one is started
                 try:
                     self.ensure(stop, force=tries > 0)  # the restart: its memory was just the engine's own
                 except Stopped:
@@ -723,8 +770,14 @@ class Basalt:
                     yield {"error": str(exc), "code": "engine_down"}
                     return
                 mark = self._stops
+                answer = self._ask(body, name, stop)
                 try:
-                    yield from self._ask(body, name, stop)
+                    for out in answer:
+                        if tell and kind == "chat" and not self._low_told:
+                            # 43.2: said with the first line of the answer, never before it: what the engine
+                            # refuses (a chat that does not fit) must still reach the caller as it did
+                            out, self._low_told = dict(out, low_free=self._low_free), True
+                        yield out
                     return
                 except _Failed as exc:
                     if self._stops != mark:  # stopped on purpose (Unload, the card was needed): not asked again
@@ -738,6 +791,8 @@ class Basalt:
                                "code": "engine_froze"}
                         return
                     yield {"restart": True}
+                finally:
+                    answer.close()  # the caller stopped reading: the engine is hung up on
         finally:
             self._busy -= 1
             self._used = self.clock()
@@ -756,7 +811,7 @@ class Basalt:
                 late.append(True)
             return bool(late)
 
-        lines = self.stream(payload, kind, gone)
+        lines = self.stream(payload, kind, gone, tell=False)  # nobody reads a note under a whole answer
         try:
             for line in lines:
                 if line.get("restart"):

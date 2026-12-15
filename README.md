@@ -62,7 +62,10 @@ of a request: a request without progress for 15 seconds is given up, the engine 
 request is sent once more (the answer then says "The engine restarted. Asked again."; each case is one line
 in `freezes.log`). Short answers almost never meet this (4 times in 2,260 requests); an answer that takes
 minutes to write often does, about once for every 3 minutes of writing, and no setting of Basalt's cured it
-(`results.md`, "Long answers"). Document search, recall and the cloud model still use Ollama.
+(`results.md`, "Long answers"). When the engine is started with less than 18 GB of the PC's memory free, the
+first answer after it says so in a quiet line: more of the model is then read from the SSD while it writes,
+and answers are slower (about half the speed with 15 GB free). Document search, recall and the cloud model
+still use Ollama.
 
 ## Tests
 
