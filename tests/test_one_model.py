@@ -759,6 +759,52 @@ class LowFreeTests(EngineBase):
         again.stop("the test is over")
 
 
+class MemoryTests(EngineBase):
+    """43.3: what the page shows under the model's name: the PC's free memory, in GB."""
+
+    def test_while_the_model_rests_it_is_what_is_free_now(self):
+        self.b.free_memory = lambda: int(21.04 * GB)
+        self.assertEqual(self.b.memory(), {"gb": 21.0, "at": "now", "low": False})
+        self.assertEqual(self.host.started, 0)  # looking starts nothing
+
+    def test_while_it_is_loaded_it_is_what_was_free_at_its_start(self):
+        self.b.free_memory = lambda: (7 if self.host.started else 21) * GB  # the engine holds the rest itself
+        self.b.ensure()
+        self.assertEqual(self.b.memory(), {"gb": 21.0, "at": "start", "low": False})
+        self.b.stop("the test goes on")
+        self.assertEqual(self.b.memory(), {"gb": 7.0, "at": "now", "low": True})  # resting again: what is free now
+
+    def test_it_is_the_start_s_number_while_the_model_is_still_starting(self):
+        self.host.engine["slow_start"] = 0.4
+        self.b.free_memory = lambda: (7 if self.host.started else 21) * GB
+        thread = threading.Thread(target=self.b.ensure)
+        thread.start()
+        self.assertTrue(until(lambda: self.b.state()["state"] == "starting" and self.host.started == 1))
+        self.assertEqual(self.b.memory(), {"gb": 21.0, "at": "start", "low": False})
+        thread.join(5)
+
+    def test_little_free_memory_is_marked_by_the_line_of_the_note(self):
+        self.b.free_memory = lambda: int(15.4 * GB)
+        self.assertEqual(self.b.memory(), {"gb": 15.4, "at": "now", "low": True})
+        self.b.ensure()
+        self.assertEqual(self.b.memory(), {"gb": 15.4, "at": "start", "low": True})
+        self.b.stop("the test goes on")
+        self.b.free_memory = lambda: engine.Basalt.LOW_FREE
+        self.assertEqual(self.b.memory(), {"gb": 18.0, "at": "now", "low": False})
+
+    def test_an_engine_that_was_left_running_says_nothing(self):
+        self.b.ensure()
+        again = self.basalt()  # the app was closed and opened: it finds the engine and uses it
+        again.ensure()
+        self.assertEqual(self.host.started, 1)
+        self.assertIsNone(again.memory())
+        again.stop("the test is over")
+
+    def test_memory_that_cannot_be_read_says_nothing(self):
+        self.b.free_memory = lambda: None
+        self.assertIsNone(self.b.memory())
+
+
 class FreezeTests(EngineBase):
     SECRET = {"model": "qwen4:coder", "messages": [{"role": "user", "content": "the quince orchard"}]}
 
@@ -1243,6 +1289,22 @@ class StatusTests(ServerBase):
         self.assertFalse([path for path, _ in self.asked if path in ("api/tags", "api/ps")])
         self.assertEqual(self.host.started, 0)  # looking at the status starts nothing
 
+    def test_status_says_the_free_memory_for_the_line_under_the_model(self):
+        # 43.3: resting, what is free now; loaded, what was free at the start
+        self.b.free_memory = lambda: (7 if self.host.started else 21) * GB
+        self.assertEqual(server.status()["free"], {"gb": 21.0, "at": "now", "low": False})
+        self.assertEqual(self.host.started, 0)
+        self.b.ensure()
+        self.assertEqual(server.status()["free"], {"gb": 21.0, "at": "start", "low": False})
+
+    def test_status_says_no_free_memory_without_basalt(self):
+        os.remove(self.model)  # Basalt is not set up: there is no model to start
+        self.assertIsNone(server.status()["free"])
+        self.settings(engine="ollama")
+        with mock.patch.object(server, "card_state", return_value=""), \
+                mock.patch.object(server, "card_bytes", return_value=0):
+            self.assertNotIn("free", server.status())
+
     def test_the_saved_default_keeps_its_part(self):
         self.settings(engine="basalt", default_model="slim:latest")
         self.assertEqual(server.status()["default"], "qwen4:coder")
@@ -1344,9 +1406,10 @@ class StatusTests(ServerBase):
         self.assertIs(kept[1]["restarted"], True)
         self.assertNotIn("restarted", kept[3])
 
-    def test_the_app_is_version_43_2(self):  # 43.2: an answer after a start with little free memory says so
-        self.assertEqual(server.APP_VERSION, "43.2")
-        self.assertEqual(server.status()["app"], "43.2")
+    def test_the_app_is_version_43_3(self):  # 43.3: the free memory stands under the model's name
+        self.assertEqual(server.APP_VERSION, "43.3")
+        self.assertEqual(server.status()["app"], "43.3")
+        self.assertEqual(server.APP_DATE, "16 Dec 2026")
 
     def test_basalt_is_named_and_counts_as_the_model(self):
         out = server.background.shape({

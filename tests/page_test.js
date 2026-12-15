@@ -1689,7 +1689,7 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "43\.2";/.test(SRC), "the page says version 43.2");
+  assert.ok(/const PAGE_VERSION = "43\.3";/.test(SRC), "the page says version 43.3");
 });
 
 // ---- 43.1: reading has its own moving mark, so it does not look like thinking
@@ -1795,6 +1795,61 @@ test("43.2: the note stands under the answer, after the note of a restart", () =
 test("43.2: the note is of the moment: it is not kept with the saved chat", () => {
   const server = fs.readFileSync(path.join(__dirname, "..", "server.py"), "utf8");
   assert.equal(/lowFree|low_free/.test(server), false, "the server neither reads nor saves it: it passes the engine's lines on");
+});
+
+// ---- 43.3: the PC's free memory stands under the model's name in the sidebar (spec 043 FR-18)
+test("43.3: the words of the memory line", () => {
+  const q = lift(["memoryWords"], "", {});
+  assert.equal(q.memoryWords({ gb: 21, at: "now", low: false }), "Memory: 21 GB free");
+  assert.equal(q.memoryWords({ gb: 20.7, at: "start", low: false }), "Memory at start: 20.7 GB free");
+  assert.equal(q.memoryWords({ gb: 15.4, at: "now", low: true }), "Memory: 15.4 GB free, slower answers");
+  assert.equal(q.memoryWords({ gb: 15.4, at: "start", low: true }), "Memory at start: 15.4 GB free, slower answers");
+  assert.equal(q.memoryWords(null), "");
+  assert.equal(q.memoryWords(undefined), "");
+});
+
+test("43.3: only a sensible answer of the server becomes the memory line", () => {
+  const q = lift(["freeOf"], "", {});
+  assert.deepEqual(q.freeOf({ free: { gb: 21, at: "now", low: false } }), { gb: 21, at: "now", low: false });
+  assert.deepEqual(q.freeOf({ free: { gb: 15.4, at: "start", low: true, more: 1 } }), { gb: 15.4, at: "start", low: true });
+  assert.deepEqual(q.freeOf({ free: { gb: 9, at: "odd", low: "yes" } }), { gb: 9, at: "now", low: false });
+  for (const odd of [{}, { free: null }, { free: "21" }, { free: { gb: "21" } }, { free: { gb: 0 } }, { free: { gb: -2 } },
+    { free: { gb: NaN } }, { free: [] }]) {
+    assert.equal(q.freeOf(odd), null, JSON.stringify(odd));
+  }
+});
+
+test("43.3: the line shows under a mode of Basalt's model, and nowhere else", () => {
+  const line = { textContent: "old", hidden: false, title: "old" };
+  const env = { state: { kind: "basalt", free: { gb: 21, at: "now", low: false } }, els: { sideMem: line } };
+  const q = lift(["memoryWords", "renderMemoryLine"], "const { state, els } = env;", env);
+  q.renderMemoryLine({ name: "qwen4:everyday", title: "Qwen4 · Everyday" });
+  assert.deepEqual([line.textContent, line.hidden, line.title], ["Memory: 21 GB free", false, ""]);
+  env.state.free = { gb: 15.4, at: "start", low: true };
+  q.renderMemoryLine({ name: "qwen4:coder" });
+  assert.equal(line.textContent, "Memory at start: 15.4 GB free, slower answers");
+  assert.equal(line.hidden, false);
+  assert.ok(/Close programs you do not need/.test(line.title), line.title);
+  q.renderMemoryLine({ name: "kimi:cloud", cloud: true });  // the cloud model does not use this PC's memory
+  assert.deepEqual([line.textContent, line.hidden, line.title], ["", true, ""]);
+  env.state.free = { gb: 21, at: "now", low: false };
+  q.renderMemoryLine(null);  // no model chosen
+  assert.equal(line.hidden, true);
+  env.state.kind = "ollama";  // Ollama loads and frees its models itself
+  q.renderMemoryLine({ name: "gemma:12b" });
+  assert.equal(line.hidden, true);
+  env.state.kind = "basalt"; env.state.free = null;  // an engine found running: its start is not known
+  q.renderMemoryLine({ name: "qwen4:everyday" });
+  assert.deepEqual([line.textContent, line.hidden], ["", true]);
+});
+
+test("43.3: the page reads the memory with the status and draws the line with the model's name", () => {
+  assert.ok(/state\.free = freeOf\(s\);/.test(SRC), "read with every status");
+  assert.ok(/renderMemoryLine\(info\);/.test(SRC), "drawn with the model's name");
+  assert.ok(/sideMem: \$\("sideMem"\)/.test(SRC), "the page knows the line");
+  const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+  assert.ok(/<div class="side-note" id="sideFoot">Runs on this PC<\/div>\s*<div class="side-note" id="sideMem" hidden><\/div>/.test(html),
+    "a second quiet line right under the model's name, empty until there is something to say");
 });
 
 test("43.1: the bar above the message box shows the same mark as the stage it names", () => {

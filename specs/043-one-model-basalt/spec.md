@@ -133,6 +133,14 @@ The Cloud entry is unchanged.
   then starts the engine again. The engine itself gains nothing from the wait (see "How it is checked"). It is
   kept for the app: its own count for FR-16 is then taken after the memory is back, and the engine gets its
   port again.
+- **FR-18 The free memory stands under the model's name** (43.3, an (ootb) idea the owner asked for on
+  16 Dec 2026). Under the sidebar's line that names the model ("Qwen4 · Everyday · runs on this PC") a second
+  quiet line says how much of the PC's memory is free, so that a slow start is seen before a message is
+  sent. While the model rests it is what is free now: "Memory: 21 GB free". While it starts or is loaded it
+  is what was free just before its start, because from then on the model holds memory itself: "Memory at
+  start: 21 GB free". Under FR-16's line of 18 GB it adds ", slower answers". Only with Basalt and a mode of
+  its model: nothing for the cloud model, for Ollama, for an engine the app found running (how it started
+  is not known), or when Basalt is not set up.
 
 ## Edge cases
 

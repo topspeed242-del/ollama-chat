@@ -64,8 +64,9 @@ in `freezes.log`). Short answers almost never meet this (4 times in 2,260 reques
 minutes to write often does, about once for every 3 minutes of writing, and no setting of Basalt's cured it
 (`results.md`, "Long answers"). When the engine is started with less than 18 GB of the PC's memory free, the
 first answer after it says so in a quiet line: more of the model is then read from the SSD while it writes,
-and answers are slower (about half the speed with 15 GB free). Document search, recall and the cloud model
-still use Ollama.
+and answers are slower (about half the speed with 15 GB free). The sidebar says the same before you ask: under
+the model's name stands how much memory is free ("Memory: 21 GB free"; once the model is loaded, what was
+free at its start). Document search, recall and the cloud model still use Ollama.
 
 ## Tests
 

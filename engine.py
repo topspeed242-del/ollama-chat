@@ -411,6 +411,17 @@ class Basalt:
     def state(self) -> dict:
         return {"state": self._state, "percent": self._percent, "note": self._note}
 
+    def memory(self) -> dict | None:
+        """43.3: the PC's free memory for the line under the model's name: {"gb", "at", "low"}. While the
+        engine rests it is what is free now ("now"); while it starts or runs, what was free just before its
+        start ("start"), because from then on it holds memory itself. "low": under LOW_FREE, answers are
+        slower. None when it is not known: an engine found running, or memory that cannot be read."""
+        resting = self._state == "stopped"
+        free = self.free_memory() if resting else self._free_at_start
+        if free is None:
+            return None
+        return {"gb": round(free / 1024 ** 3, 1), "at": "now" if resting else "start", "low": free < self.LOW_FREE}
+
     def ready(self) -> bool:
         if self._state == "ready" and not self._alive():
             log.warning("the engine is gone (process %s)", self._pid)

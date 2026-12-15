@@ -58,8 +58,8 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "43.2"
-APP_DATE = "15 Dec 2026"
+APP_VERSION = "43.3"
+APP_DATE = "16 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
 
@@ -521,7 +521,9 @@ def basalt_status(settings: dict) -> dict:
             "aliases": {roles[role]: engine.mode_name(role) for role in model_roles.ROLES if roles.get(role)},
             # stopped, starting (with percent) or ready; the note says why it is down or why a start failed
             "engine_state": state["state"], "engine_percent": state["percent"],
-            "engine_note": problem or state["note"]}
+            "engine_note": problem or state["note"],
+            # 43.3: the PC's free memory for the line under the model's name; None when there is nothing to say
+            "free": None if problem else b.memory()}
 
 
 def low_memory(exc: "engine.LowMemory") -> dict:

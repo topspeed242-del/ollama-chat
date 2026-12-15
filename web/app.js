@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "43.2";
+  const PAGE_VERSION = "43.3";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -135,6 +135,7 @@
     aliases: {},      // a model's name in the other engine -> the model with the same part in this one
     titles: {},       // a mode of Basalt's one model -> its name for the owner ("Qwen4 \u00b7 Coder")
     engineState: "",  // Basalt only: stopped | starting | ready
+    free: null,       // 43.3, Basalt only: the PC's free memory { gb, at: "now" | "start", low }, or null
     engineNote: "",   // Basalt only: why it cannot start
     engine: "unknown",// up | starting | down | offline (this app's own server is gone)
     settings: { access: {}, folders: [], work_folder: "", pdf: false },
@@ -149,7 +150,7 @@
   };
 
   const els = {
-    app: $("app"), list: $("chatList"), sideFoot: $("sideFoot"), scrim: $("scrim"),
+    app: $("app"), list: $("chatList"), sideFoot: $("sideFoot"), sideMem: $("sideMem"), scrim: $("scrim"),
     title: $("chatTitle"), model: $("modelPick"), status: $("status"), statusText: $("statusText"),
     thread: $("thread"), messages: $("messages"), notice: $("notice"), planCard: $("planCard"), workingBar: $("workingBar"),
     form: $("composer"), input: $("input"), send: $("sendBtn"), attach: $("attachBtn"), file: $("fileInput"),
@@ -715,6 +716,30 @@
     els.sideFoot.textContent = !model ? "Runs on this PC"
       : shown + (info && info.cloud ? " · runs on Ollama's servers" : " · runs on this PC");
     els.sideFoot.removeAttribute("title");
+    renderMemoryLine(info);
+  }
+
+  // 43.3 (spec 043 FR-18): the PC's free memory under the model's name, so that a slow start is seen before a
+  // message is sent. While the model rests it is what is free now; once it starts, what was free at its start.
+  function freeOf(s) {
+    const f = s && s.free;
+    if (!f || typeof f.gb !== "number" || !(f.gb > 0)) return null;
+    return { gb: f.gb, at: f.at === "start" ? "start" : "now", low: f.low === true };
+  }
+
+  function memoryWords(free) {
+    if (!free) return "";
+    return (free.at === "start" ? "Memory at start: " : "Memory: ") + free.gb + " GB free"
+      + (free.low ? ", slower answers" : "");
+  }
+
+  function renderMemoryLine(info) {
+    const words = state.kind === "basalt" && info && !info.cloud ? memoryWords(state.free) : "";
+    els.sideMem.textContent = words;
+    els.sideMem.hidden = !words;
+    els.sideMem.title = words && state.free.low
+      ? "With little memory free, more of the model is read from the disk while it writes. Close programs you do not need."
+      : "";
   }
 
   // ---- the model menu (spec 014): a short name on the button; each model with what it is for
@@ -827,6 +852,7 @@
       state.titles = s.titles && typeof s.titles === "object" ? s.titles : {};
       state.engineState = typeof s.engine_state === "string" ? s.engine_state : "";
       state.engineNote = typeof s.engine_note === "string" ? s.engine_note : "";
+      state.free = freeOf(s);
       state.defaultModel = s.default || "";
       state.autoOffered = !!s.auto;
       if (typeof s.app === "string") showVersion(s.app, s.app_date);
