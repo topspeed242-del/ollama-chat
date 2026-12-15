@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "43.3";
+  const PAGE_VERSION = "43.4";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -4356,6 +4356,59 @@
     return { box, summary, text, words, spot };
   }
 
+  // 43.4 (spec 043 FR-19): what the model thought in a try that stopped before its answer (the engine was
+  // restarted, or the reply ended without an answer). Closed until the owner opens it; never sent to the model.
+  function earlierBox(text) {
+    const box = el("details", "thinking earlier");
+    const words = el("div", "thinking-text formatted");
+    words.dir = "auto";
+    words.append(markdown(text));
+    box.append(el("summary", null, "How it reasoned before it stopped"), words);
+    return box;
+  }
+
+  // The same boxes for a reply that ended without an answer: they stand above the line that says so.
+  function lostNode(texts) {
+    const art = el("article", "msg bot inner");
+    const body = el("div", "body");
+    for (const text of texts) body.append(earlierBox(text));
+    art.append(body);
+    return art;
+  }
+
+  // The thinking of tries that stopped, oldest first: only text, the newest six.
+  function thoughts(list, more) {
+    const out = (Array.isArray(list) ? list : []).filter((t) => typeof t === "string" && t.trim());
+    if (typeof more === "string" && more.trim()) out.push(more);
+    return out.slice(-6);
+  }
+
+  // The engine was restarted in the middle of a reply: what it had thought moves to the reply's earlier tries.
+  function keepThinking(msg) {
+    const all = thoughts(msg.earlier, msg.thinking);
+    if (all.length) msg.earlier = all; else delete msg.earlier;
+    delete msg.thinking;
+  }
+
+  // A reply ended without an answer (the engine stopped twice, or it was stopped while thinking): what it
+  // thought stays with the chat, for as long as that request is the newest.
+  function keepLost(chat, msg) {
+    const texts = thoughts(msg.earlier, msg.thinking);
+    if (texts.length) chat.lost = { n: chat.messages.length, texts };
+  }
+
+  // The next try of the same request (Try again, Start over, or Continue with its note for the model) takes
+  // that thinking along; after a new message it is dropped.
+  function takeLost(chat) {
+    const lost = chat.lost;
+    delete chat.lost;
+    if (!lost || typeof lost.n !== "number") return null;
+    const n = chat.messages.length, last = chat.messages[n - 1];
+    const texts = thoughts(lost.texts);
+    const same = n <= lost.n || (n === lost.n + 1 && !!last && last.resume === true);
+    return texts.length && same ? texts : null;
+  }
+
   // One piece of the assistant's reply. `live` while it is being written; `last` adds "Try again";
   // `inner` is text said before a tool step (no buttons under it).
   function botView(m, opts) {
@@ -4366,9 +4419,18 @@
     if (!opts.inner) art.append(tools);
     const view = { node: art, live: !!opts.live, waitText: opts.waitText || "", started: Date.now(), render };
     let think = null;  // the thinking box, kept between renders so scrolling and selecting in it survive new words
+    let past = null;   // 43.4: the boxes of tries that stopped, kept between renders so an opened one stays open
     function render() {
       // Everything after the thinking box is drawn again; the box itself stays (bug thinking-autoscroll).
-      while (body.lastChild && !(think && body.lastChild === think.box)) body.lastChild.remove();
+      while (body.lastChild && !(think && body.lastChild === think.box) && body.lastChild !== past) body.lastChild.remove();
+      const earlier = Array.isArray(m.earlier) ? m.earlier : [];
+      if (earlier.length) {
+        if (!past) { past = el("div", "earlier"); body.prepend(past); }
+        while (past.children.length < earlier.length) past.append(earlierBox(earlier[past.children.length]));
+      } else if (past) {
+        past.remove();
+        past = null;
+      }
       const waited = Math.round((Date.now() - view.started) / 1000);
       const clock = view.live && waited >= 2 ? " · " + waited + " s" : "";
       const thinkingNow = view.live && !m.content;
@@ -4389,7 +4451,7 @@
           if (m.thinking.startsWith(words.data)) words.appendData(m.thinking.slice(words.data.length));  // only the new words
           else words.data = m.thinking;
         }
-        if (box.parentNode !== body) body.prepend(box);
+        if (box.parentNode !== body) { if (past) past.after(box); else body.prepend(box); }
         // The live box follows the newest thought only while the owner has not scrolled up in it; otherwise it is
         // left alone, so a scroll the owner is making is not cut short.
         if (thinkingNow && spot.follow && text.isConnected) text.scrollTop = text.scrollHeight;
@@ -5225,6 +5287,8 @@
     }
     const last = chat.messages[n - 1];
     const unfinished = last.role !== "assistant" || (last.tool_calls && last.tool_calls.length) || last.stopped;
+    // 43.4 (FR-19): the reply ended without an answer: what the model thought stays above the line that says so.
+    if (!state.busy && chat.lost && chat.lost.n === n) els.messages.append(lostNode(chat.lost.texts));
     if (!state.busy && unfinished) {
       const resumable = !(last.role === "user" && !last.mid);  // there is something to go on from
       els.messages.append(retryRow(opts.error || (last.role === "user" && !last.mid ? "No reply yet." : "This reply was not finished."),
@@ -5529,8 +5593,9 @@
           if (part.restart) {
             // Spec 043 FR-6: the engine stopped in the middle and the app started it again. What came so far
             // is void (also a step it asked for); the answer begins anew, and says so under it.
+            // 43.4 (FR-19): what it had thought is kept with the reply, in a closed box above the new try.
             msg.content = "";
-            delete msg.thinking;
+            keepThinking(msg);
             delete msg.tool_calls;
             msg.restarted = true;
             delete msg.lowFree;  // 43.2: that was the start that failed; the new one says what it found itself
@@ -5628,6 +5693,7 @@
       setPhase("replying");
     }
     let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false, reread = false;
+    let carried = takeLost(chat);  // 43.4: the thinking of the tries before this one, when this is the same request
     let failedSteps = 0, ranOut = false, escalated = false;  // spec 035: signs that the model is stuck
     const done = new Set();  // steps already taken in this reply (name + arguments)
     const stepKey = (call) => call.name + " " + JSON.stringify(call.arguments || {});
@@ -5666,6 +5732,7 @@
       const mode = !tools ? false : full || hard ? "final" : round < limit ? true : "finish";
       if (mode === "finish") ranOut = true;
       const msg = { role: "assistant", content: "", model };
+      if (carried) msg.earlier = carried.slice();
       live = { chat, msg };  // spec 025: saved if the window closes while it writes
       const view = botView(msg, {
         live: true,
@@ -5753,9 +5820,11 @@
         delete msg.tool_calls;
         if (r.aborted || r.failed) msg.stopped = true;
         if (msg.content) { chat.messages.push(msg); answered = true; }
+        else keepLost(chat, msg);  // 43.4: no answer came; what it thought is not thrown away
         break;
       }
       chat.messages.push(msg);
+      carried = null;  // 43.4: this step holds the earlier thinking from here on
       const rows = renderThread();
       let cancelled = false;
       for (let i = 0; i < calls.length; i++) {

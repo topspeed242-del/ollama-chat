@@ -58,7 +58,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "43.3"
+APP_VERSION = "43.4"
 APP_DATE = "16 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -2355,6 +2355,11 @@ def _number(value, default: int) -> int:
 STUCK_WHY = ("steps", "limit", "unsure")  # spec 035: steps failed, ran out of steps, said it was not sure
 
 
+def _thoughts(value) -> list[str]:
+    """43.4 (spec 043 FR-19): the thinking of tries that stopped before their answer: text only, the newest six."""
+    return [t for t in (value if isinstance(value, list) else []) if isinstance(t, str) and t.strip()][-6:]
+
+
 def clean_chat(chat_id: str, data) -> dict | None:
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
         return None
@@ -2396,6 +2401,9 @@ def clean_chat(chat_id: str, data) -> dict | None:
                 out["stopped"] = True
             if m.get("restarted") is True:
                 out["restarted"] = True  # spec 043: the engine restarted while this was written; it was asked again
+            earlier = _thoughts(m.get("earlier"))
+            if earlier:
+                out["earlier"] = earlier  # 43.4: what it thought in tries that stopped; shown, never sent to the model
             if isinstance(m.get("model"), str) and m["model"]:
                 out["model"] = m["model"][:200]  # which model wrote this reply
             speed = m.get("speed")
@@ -2457,6 +2465,11 @@ def clean_chat(chat_id: str, data) -> dict | None:
         why = [w for w in stuck["why"] if w in STUCK_WHY][:3]
         if why:
             out["stuck"] = {"why": why, "n": stuck["n"]}
+    lost = data.get("lost")
+    if (isinstance(lost, dict) and isinstance(lost.get("n"), int) and not isinstance(lost["n"], bool)
+            and 0 < lost["n"] <= len(messages) and _thoughts(lost.get("texts"))):
+        # 43.4: the newest reply ended without an answer; what the model thought stays above the line that says so
+        out["lost"] = {"n": lost["n"], "texts": _thoughts(lost.get("texts"))}
     used = data.get("used")
     if isinstance(used, int) and not isinstance(used, bool) and 0 < used < 10_000_000:
         out["used"] = used  # tokens the last reply filled of the model's room: the memory bar shows it

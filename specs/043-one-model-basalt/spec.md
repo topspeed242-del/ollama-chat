@@ -141,6 +141,16 @@ The Cloud entry is unchanged.
   start: 21 GB free". Under FR-16's line of 18 GB it adds ", slower answers". Only with Basalt and a mode of
   its model: nothing for the cloud model, for Ollama, for an engine the app found running (how it started
   is not known), or when Basalt is not set up.
+- **FR-19 What the model thought in a try that stopped is kept** (43.4; the owner on 16 Dec 2026, in an
+  evening of freezes: "i want to keep track of how the model thought i see the thinking but it disappear").
+  Until 43.3 a restart (FR-6) threw away the thinking written so far, and a reply that ended without an answer
+  left none of it. Now: at a restart the thinking so far moves into a closed box above the new try, "How it
+  reasoned before it stopped", one box for each such try, oldest first, the newest six. The boxes are saved
+  with the answer. When the reply ends without an answer (the engine stopped twice, or it was stopped while it
+  thought), the boxes stand above the line that says so and are saved with the chat; the next try of the same
+  request (Try again, Start over, Continue) takes them along into its answer, and a new message drops them.
+  None of it is ever sent to the model, so the chat's memory and the engine's place in it do not change. The
+  thinking of a finished answer is as before: folded under "How it reasoned", opened with a click.
 
 ## Edge cases
 

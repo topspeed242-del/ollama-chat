@@ -74,7 +74,8 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
   "pinText", "selectionMoved", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
   "takeSaved", "nightLine", "mergeChoices", "mergeWith", "noteBy", "handoffCard", "planList",
-  "engineTrouble", "engineNotice", "useOllama", "startAnyway", "lowMemoryText", "changeEngine"];  // spec 043
+  "engineTrouble", "engineNotice", "useOllama", "startAnyway", "lowMemoryText", "changeEngine",  // spec 043
+  "thoughts", "keepLost", "takeLost"];  // 43.4
 // (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
 const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL", "parentOf", "modeTitle"];
 const found = [], PARTS = [];
@@ -1387,7 +1388,7 @@ function streamPage(answer, o = {}) {
   const asked = [];
   const env = { state: Object.assign({ models: MODES, think: true }, o.state), prefs: fakePrefs(o.prefs), asked,
     spoken: [], fetch: async (url, opts) => { asked.push(JSON.parse(opts.body)); return answer(); } };
-  const page = lift(["thinkOn", "streamReply"], `
+  const page = lift(["thinkOn", "thoughts", "keepThinking", "streamReply"], `
     const { state, prefs } = env;
     const fetch = (url, opts) => env.fetch(url, opts);
     const replyBody = (chat, tools) => ({ model: chat.model, messages: [], tools });
@@ -1411,7 +1412,8 @@ test("043: a restart line clears the half answer and marks it", async () => {
   assert.equal(out.failed, null);
   assert.equal(msg.content, "whole");
   assert.equal(msg.restarted, true);
-  assert.equal(msg.thinking, undefined, "the thinking of the lost try is gone");
+  assert.equal(msg.thinking, undefined, "the new try begins its own thinking");
+  assert.deepEqual(msg.earlier, ["hm"], "43.4: what the lost try thought stays readable");
   assert.equal(msg.tool_calls, undefined, "a step asked for in the lost try is not run");
   assert.equal(out.used, 930);
   assert.ok(p.spoken.includes("<stop>"), "reading aloud starts again too");
@@ -1689,7 +1691,7 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "43\.3";/.test(SRC), "the page says version 43.3");
+  assert.ok(/const PAGE_VERSION = "43\.4";/.test(SRC), "the page says version 43.4");
 });
 
 // ---- 43.1: reading has its own moving mark, so it does not look like thinking
@@ -1699,6 +1701,8 @@ class TreeNode {
     Object.assign(this, { tag, className: cls || "", textContent: text == null ? "" : String(text), children: [], parent: null, hidden: false });
   }
   append(...kids) { for (const k of kids) { k.parent = this; this.children.push(k); } }
+  prepend(...kids) { for (const k of kids) k.parent = this; this.children.unshift(...kids); }
+  after(...kids) { for (const k of kids) k.parent = this.parent; const at = this.parent.children.indexOf(this); this.parent.children.splice(at + 1, 0, ...kids); }
   get lastChild() { return this.children[this.children.length - 1] || null; }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((k) => k !== this); this.parent = null; }
   replaceChildren(...kids) { this.children = []; this.append(...kids); }
@@ -1795,6 +1799,138 @@ test("43.2: the note stands under the answer, after the note of a restart", () =
 test("43.2: the note is of the moment: it is not kept with the saved chat", () => {
   const server = fs.readFileSync(path.join(__dirname, "..", "server.py"), "utf8");
   assert.equal(/lowFree|low_free/.test(server), false, "the server neither reads nor saves it: it passes the engine's lines on");
+});
+
+// ---- 43.4: what the model thought in a try that stopped is kept (spec 043 FR-19)
+const BEFORE = "How it reasoned before it stopped";
+
+test("43.4: a restart keeps what the stopped try thought, the newest six tries", async () => {
+  const { msg } = await answer([say("", { thinking: "first " }), say("", { thinking: "idea" }), { restart: true },
+    say("", { thinking: "second idea" }), say("whole"), DONE]);
+  assert.deepEqual(msg.earlier, ["first idea"]);
+  assert.equal(msg.thinking, "second idea");
+  assert.equal(msg.content, "whole");
+  const none = await answer([say("half "), { restart: true }, say("whole"), DONE]);
+  assert.equal("earlier" in none.msg, false, "a try that had not thought leaves nothing");
+  const q = lift(["thoughts", "keepThinking"], "", {});
+  const long = { thinking: "t7", earlier: ["t1", "t2", "t3", "t4", "t5", "t6"] };
+  q.keepThinking(long);
+  assert.deepEqual(long.earlier, ["t2", "t3", "t4", "t5", "t6", "t7"]);
+  assert.equal("thinking" in long, false);
+  assert.deepEqual(q.thoughts(["a", "", "  ", 7, null, "b"], " \n"), ["a", "b"], "only text counts");
+  assert.deepEqual(q.thoughts(undefined, "now"), ["now"]);
+  assert.deepEqual(q.thoughts("not a list"), []);
+});
+
+test("43.4: the reply shows each stopped try in a closed box above its own thinking", () => {
+  const env = { el: treeEl, state: { liveStage: "" } };
+  const q = lift([...MARKS, "earlierBox", "botView"], `const { el, state } = env; const views = new WeakMap(), voice = { speak: false };
+    function renderPanel() {} const mostlyArabic = () => false; const markdown = (t) => el("div", "md", t);`, env);
+  const view = q.botView({ role: "assistant", content: "fine", earlier: ["first try", "second try"] }, { live: true });
+  view.render();
+  const body = view.node.children[0];
+  const past = body.children[0];
+  assert.equal(past.className, "earlier");
+  assert.deepEqual(past.children.map((b) => [b.tag, b.className, b.children[0].tag, b.children[0].textContent, !!b.open]),
+    [["details", "thinking earlier", "summary", BEFORE, false], ["details", "thinking earlier", "summary", BEFORE, false]]);
+  assert.deepEqual(past.children.map((b) => b.children[1].children[0].textContent), ["first try", "second try"]);
+  assert.equal(body.children[1].textContent, "fine", "the answer comes after them");
+  const first = past.children[0];
+  first.open = true;  // the owner opened it while the answer is still being written
+  view.render();
+  assert.equal(body.children[0], past, "the boxes are kept between renders");
+  assert.equal(past.children[0], first);
+  assert.equal(first.open, true, "so an opened box stays open");
+  assert.equal(body.children.filter((c) => c.className === "earlier").length, 1);
+  const plain = q.botView({ role: "assistant", content: "fine" }, { live: true });
+  plain.render();
+  assert.equal(plain.node.children[0].children.some((c) => c.className === "earlier"), false);
+});
+
+test("43.4: a reply that ended without an answer leaves its thinking with the chat", () => {
+  const q = lift(["thoughts", "keepLost", "takeLost"], "", {});
+  const chat = { messages: [{ role: "user", content: "hi" }] };
+  q.keepLost(chat, { role: "assistant", content: "", earlier: ["try one"], thinking: "try two" });
+  assert.deepEqual(chat.lost, { n: 1, texts: ["try one", "try two"] });
+  const quiet = { messages: [{ role: "user", content: "hi" }] };
+  q.keepLost(quiet, { role: "assistant", content: "" });
+  assert.equal("lost" in quiet, false, "nothing thought, nothing kept");
+});
+
+test("43.4: the next try of the same request takes that thinking along, a new message does not", () => {
+  const q = lift(["thoughts", "keepLost", "takeLost"], "", {});
+  const user = { role: "user", content: "hi" }, step = { role: "tool", tool_name: "read_file", content: "x" };
+  const again = { messages: [user], lost: { n: 1, texts: ["a", "b"] } };  // Try again
+  assert.deepEqual(q.takeLost(again), ["a", "b"]);
+  assert.equal("lost" in again, false, "taken once");
+  assert.equal(q.takeLost(again), null);
+  const goOn = { messages: [user, step, { role: "user", mid: true, resume: true, content: "carry on" }], lost: { n: 2, texts: ["a"] } };
+  assert.deepEqual(q.takeLost(goOn), ["a"], "Continue adds its note for the model");
+  const over = { messages: [user], lost: { n: 3, texts: ["a"] } };  // Start over went back to the message
+  assert.deepEqual(q.takeLost(over), ["a"]);
+  const next = { messages: [user, { role: "user", content: "something else" }], lost: { n: 1, texts: ["a"] } };
+  assert.equal(q.takeLost(next), null, "a new message is a new request");
+  assert.equal("lost" in next, false);
+  for (const odd of [{ n: 1 }, { n: "1", texts: ["a"] }, { n: 1, texts: [""] }, "x", null]) {
+    assert.equal(q.takeLost({ messages: [user], lost: odd }), null, JSON.stringify(odd));
+  }
+});
+
+test("43.4: the engine stopped twice: the thinking of both tries is kept, and Try again carries it into the answer", async () => {
+  const froze = Object.assign(new Error("The engine stopped twice on this request. Try again in a moment."), { code: "engine_froze" });
+  const began = [];
+  let n = 0;
+  const p = makePage({ hooks: { streamReply: async (chat, msg) => {
+    began.push(msg.earlier ? msg.earlier.slice() : null);
+    if (++n === 1) {  // as streamReply leaves it: the first try moved to `earlier` at the restart, the second froze too
+      msg.earlier = ["first try"];
+      msg.thinking = "second try";
+      return { failed: froze, used: 0 };
+    }
+    msg.thinking = "third try";
+    msg.content = "Third time lucky.";
+    return { used: 0 };
+  } } });
+  const chat = { id: "c1", title: "t", model: "m", messages: [user("hi")] };
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.busy && p.renders.some((r) => r.error), "the error row");
+  assert.deepEqual(chat.lost, { n: 1, texts: ["first try", "second try"] });
+  assert.equal(chat.messages.length, 1, "no empty answer is added to the chat");
+  assert.deepEqual(p.saves.at(-1).chat.lost, chat.lost, "saved with the chat");
+  await p.regenerate();                               // Try again
+  await until(() => !p.state.busy && n === 2, "the third try");
+  assert.deepEqual(began, [null, ["first try", "second try"]]);
+  const answer = chat.messages.at(-1);
+  assert.equal(answer.content, "Third time lucky.");
+  assert.deepEqual(answer.earlier, ["first try", "second try"]);
+  assert.equal(answer.thinking, "third try");
+  assert.equal("lost" in chat, false, "it lives with the answer now");
+});
+
+test("43.4: the kept thinking stands above the line that says the reply failed", () => {
+  const q = lift(["earlierBox", "lostNode"], "const { el } = env; const markdown = (t) => el('div', 'md', t);", { el: treeEl });
+  const node = q.lostNode(["try one", "try two"]);
+  assert.equal(node.className, "msg bot inner");
+  const boxes = node.children[0].children;
+  assert.deepEqual(boxes.map((b) => [b.className, b.children[0].textContent, b.children[1].children[0].textContent]),
+    [["thinking earlier", BEFORE, "try one"], ["thinking earlier", BEFORE, "try two"]]);
+  const lost = SRC.indexOf("els.messages.append(lostNode(chat.lost.texts))");
+  const retry = SRC.indexOf("els.messages.append(retryRow(");
+  assert.ok(lost > 0 && lost < retry, "drawn before the retry row");
+  assert.ok(/if \(!state\.busy && chat\.lost && chat\.lost\.n === n\) els\.messages\.append\(lostNode/.test(SRC),
+    "only while it is about the newest request");
+});
+
+test("43.4: the reply loop keeps the thinking when no answer came and hands it to the next try", () => {
+  const loop = SRC.slice(SRC.indexOf("async function generate(chat)"), SRC.indexOf("// ---- waking the model while the owner types"));
+  assert.ok(/let carried = takeLost\(chat\);/.test(loop), "taken at the start of a reply");
+  assert.ok(/if \(carried\) msg\.earlier = carried\.slice\(\);/.test(loop), "each try of this reply starts with it");
+  assert.ok(/if \(msg\.content\) \{ chat\.messages\.push\(msg\); answered = true; \}\s*else keepLost\(chat, msg\);/.test(loop),
+    "no answer: kept with the chat");
+  assert.ok(/chat\.messages\.push\(msg\);\s*carried = null;/.test(loop), "a step that was kept carries it from then on");
+  assert.equal(/earlier|lost/.test(SRC.slice(SRC.indexOf("function wire(m)"), SRC.indexOf("function wireAll("))), false,
+    "none of it is sent to the model");
 });
 
 // ---- 43.3: the PC's free memory stands under the model's name in the sidebar (spec 043 FR-18)

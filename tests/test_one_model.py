@@ -1391,6 +1391,36 @@ class StatusTests(ServerBase):
                 mock.patch.object(server, "card_bytes", return_value=0):
             self.assertEqual(server.status()["titles"], titles)  # an answer written in a mode is still named
 
+    def test_the_thinking_of_tries_that_stopped_is_saved_with_the_chat(self):
+        # 43.4 (FR-19): with the answer that came after them, or with the chat when no answer came
+        os.makedirs(server.CHATS_DIR, exist_ok=True)
+        server.STORE.index = None
+        self.addCleanup(setattr, server.STORE, "index", None)
+        many = [f"try {i}" for i in range(1, 9)]
+        chat = {"id": "bbbb0044", "title": "t", "model": "qwen4:coder", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "thinking": "last", "earlier": ["first try", "", 7, "  ", "second try"]},
+            {"role": "user", "content": "again"},
+            {"role": "assistant", "content": "hello again", "earlier": many},
+            {"role": "user", "content": "more"},
+            {"role": "assistant", "content": "plain", "earlier": "not a list"},
+            {"role": "user", "content": "and now"}],
+            "lost": {"n": 7, "texts": ["thought a", None, "thought b"]}}
+        with mock.patch.object(chat_memory, "start_index"):
+            self.assertTrue(server.STORE.put(chat["id"], chat))
+        kept = server.STORE.get(chat["id"])
+        self.assertEqual(kept["messages"][1]["earlier"], ["first try", "second try"])
+        self.assertEqual(kept["messages"][1]["thinking"], "last")
+        self.assertEqual(kept["messages"][3]["earlier"], many[-6:])  # the newest six
+        self.assertNotIn("earlier", kept["messages"][5])
+        self.assertEqual(kept["lost"], {"n": 7, "texts": ["thought a", "thought b"]})
+        for odd in ({"n": 8, "texts": ["a"]}, {"n": 0, "texts": ["a"]}, {"n": True, "texts": ["a"]},
+                    {"n": 2, "texts": []}, {"n": 2, "texts": "a"}, {"n": 2}, "x"):
+            chat["lost"] = odd
+            with mock.patch.object(chat_memory, "start_index"):
+                self.assertTrue(server.STORE.put(chat["id"], chat))
+            self.assertNotIn("lost", server.STORE.get(chat["id"]), odd)
+
     def test_a_restarted_answer_keeps_its_mark(self):
         os.makedirs(server.CHATS_DIR, exist_ok=True)
         server.STORE.index = None
@@ -1406,9 +1436,9 @@ class StatusTests(ServerBase):
         self.assertIs(kept[1]["restarted"], True)
         self.assertNotIn("restarted", kept[3])
 
-    def test_the_app_is_version_43_3(self):  # 43.3: the free memory stands under the model's name
-        self.assertEqual(server.APP_VERSION, "43.3")
-        self.assertEqual(server.status()["app"], "43.3")
+    def test_the_app_is_version_43_4(self):  # 43.4: the thinking of a try that stopped is kept
+        self.assertEqual(server.APP_VERSION, "43.4")
+        self.assertEqual(server.status()["app"], "43.4")
         self.assertEqual(server.APP_DATE, "16 Dec 2026")
 
     def test_basalt_is_named_and_counts_as_the_model(self):

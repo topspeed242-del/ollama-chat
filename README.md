@@ -60,7 +60,8 @@ What the app does for it (`engine.py`): it starts Basalt when a message or a wak
 card, after 30 minutes without a request and when the app closes. Basalt 0.7.3 sometimes stops in the middle
 of a request: a request without progress for 15 seconds is given up, the engine is started again and the
 request is sent once more (the answer then says "The engine restarted. Asked again."; each case is one line
-in `freezes.log`). Short answers almost never meet this (4 times in 2,260 requests); an answer that takes
+in `freezes.log`). What the model had thought in the try that stopped stays readable, in a closed box above
+the new try ("How it reasoned before it stopped"). Short answers almost never meet this (4 times in 2,260 requests); an answer that takes
 minutes to write often does, about once for every 3 minutes of writing, and no setting of Basalt's cured it
 (`results.md`, "Long answers"). When the engine is started with less than 18 GB of the PC's memory free, the
 first answer after it says so in a quiet line: more of the model is then read from the SSD while it writes,
