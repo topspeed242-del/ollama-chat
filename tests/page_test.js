@@ -73,9 +73,10 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "changeSettings", "switchPool", "askInNewChat", "newChat", "openChat", "remember", "earlierPart", "newestNotes", "wireAll",
   "summaryDivider", "replyBody", "handoffPart", "newestPlan", "continueChat", "carryOn", "retryRow",
   "pinText", "selectionMoved", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
-  "takeSaved", "nightLine", "mergeChoices", "mergeWith", "noteBy", "handoffCard", "planList"];
+  "takeSaved", "nightLine", "mergeChoices", "mergeWith", "noteBy", "handoffCard", "planList",
+  "engineTrouble", "engineNotice", "useOllama", "startAnyway", "lowMemoryText", "changeEngine"];  // spec 043
 // (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
-const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL", "parentOf"];
+const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL", "parentOf", "modeTitle"];
 const found = [], PARTS = [];
 for (const name of FUNCTIONS.concat(CONSTS)) {
   const part = (CONSTS.includes(name) ? grabConst : grabFunction)(name);
@@ -1356,6 +1357,341 @@ test("042: merging opens the new chat", async () => {
   await p.mergeWith("b");
   assert.equal(p.toasts.at(-1), "Nothing to hand over yet.");
 });
+
+// ---------------------------------------------------------------- spec 043: one model on Basalt
+// Functions the reply loop's stand-ins replace (the stream itself, the status line, which model a chat uses) are
+// taken out of app.js on their own here, each with the few things it needs.
+function lift(names, prelude, env) {
+  const parts = names.map((n) => grabFunction(n) || grabConst(n));
+  names.forEach((n, i) => assert.ok(parts[i], "app.js has no " + n));
+  return new Function("env", '"use strict";' + prelude + parts.join("\n\n") + "\nreturn { " + names.join(", ") + " };")(env);
+}
+const fakePrefs = (kept = {}) => ({ kept, get: (k, d) => (k in kept ? kept[k] : d), set: (k, v) => { kept[k] = v; } });
+const GB = 1024 ** 3;
+const MODES = [
+  { name: "qwen4:everyday", title: "Qwen4 \u00b7 Everyday", label: "Everyday", role: "everyday", thinking: true, think: false,
+    levels: ["low", "high", "max"], level: "low", ctx: 128000, keep: 30 },
+  { name: "qwen4:coder", title: "Qwen4 \u00b7 Coder", label: "Coder", role: "coder", thinking: true, think: true,
+    levels: ["low", "high", "max"], level: "high", ctx: 128000, keep: 30 },
+  { name: "qwen4:thinker", title: "Qwen4 \u00b7 Big thinker", label: "Big thinker", role: "thinker", thinking: true, think: true,
+    levels: ["low", "high", "max"], level: "max", ctx: 128000, keep: 30 }];
+const TITLES = Object.fromEntries(MODES.map((m) => [m.name, m.title]));
+// The reply as the server streams it: one JSON line each.
+function streamed(lines) {
+  const data = new TextEncoder().encode(lines.map((l) => JSON.stringify(l) + "\n").join(""));
+  let sent = false;
+  return { ok: true, status: 200, headers: { get: () => null },
+    body: { getReader: () => ({ read: async () => (sent ? { done: true } : ((sent = true), { value: data, done: false })) }) } };
+}
+function streamPage(answer, o = {}) {
+  const asked = [];
+  const env = { state: Object.assign({ models: MODES, think: true }, o.state), prefs: fakePrefs(o.prefs), asked,
+    spoken: [], fetch: async (url, opts) => { asked.push(JSON.parse(opts.body)); return answer(); } };
+  const page = lift(["thinkOn", "streamReply"], `
+    const { state, prefs } = env;
+    const fetch = (url, opts) => env.fetch(url, opts);
+    const replyBody = (chat, tools) => ({ model: chat.model, messages: [], tools });
+    const modelInfo = (name) => state.models.find((m) => m.name === name);
+    const effortOf = () => "";
+    const nearEnd = () => true, scrollToEnd = () => {}, requestAnimationFrame = (f) => f();
+    const speaker = { feed: (text) => env.spoken.push(text), stop: () => env.spoken.push("<stop>"), begin: () => env.spoken.push("<begin>") };
+  `, env);
+  return Object.assign(page, env);
+}
+const say = (content, more) => ({ message: Object.assign({ role: "assistant", content }, more), done: false });
+const DONE = { message: { role: "assistant", content: "" }, done: true, done_reason: "stop", prompt_eval_count: 900,
+  eval_count: 30, eval_duration: 150000000 };
+
+test("043: a restart line clears the half answer and marks it", async () => {
+  const p = streamPage(() => streamed([say("half ", { thinking: "hm" }),
+    { message: { role: "assistant", content: "", tool_calls: [{ function: { name: "read_file", arguments: { path: "a" } } }] }, done: false },
+    { restart: true }, say("whole"), DONE]));
+  const msg = { role: "assistant", content: "", model: "qwen4:coder" };
+  const out = await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, msg, { render() {} }, undefined, false);
+  assert.equal(out.failed, null);
+  assert.equal(msg.content, "whole");
+  assert.equal(msg.restarted, true);
+  assert.equal(msg.thinking, undefined, "the thinking of the lost try is gone");
+  assert.equal(msg.tool_calls, undefined, "a step asked for in the lost try is not run");
+  assert.equal(out.used, 930);
+  assert.ok(p.spoken.includes("<stop>"), "reading aloud starts again too");
+});
+
+test("043: an answer without a restart is not marked", async () => {
+  const p = streamPage(() => streamed([say("fine"), DONE]));
+  const msg = { role: "assistant", content: "", model: "qwen4:coder" };
+  await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, msg, { render() {} }, undefined, false);
+  assert.equal(msg.content, "fine");
+  assert.equal("restarted" in msg, false);
+});
+
+test("043: an error line of the engine keeps its code", async () => {
+  const p = streamPage(() => streamed([say("half "), { restart: true },
+    { error: "The engine stopped twice on this request. Try again in a moment.", code: "engine_froze" }]));
+  const msg = { role: "assistant", content: "", model: "qwen4:coder" };
+  const out = await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, msg, { render() {} }, undefined, false);
+  assert.equal(out.failed.code, "engine_froze");
+  assert.equal(out.failed.message, "The engine stopped twice on this request. Try again in a moment.");
+});
+
+test("043: a refusal before the answer keeps what the server said with it", async () => {
+  const told = { error: "Only 3.0 GB of this PC's memory is free. The model needs more to start.", code: "low_memory",
+    free_gb: 3, programs: [{ name: "Game", mem: 9 * GB }] };
+  const p = streamPage(() => ({ ok: false, status: 503, json: async () => told }));
+  const out = await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, { content: "" }, { render() {} }, undefined, false);
+  assert.equal(out.failed.code, "low_memory");
+  assert.equal(out.failed.status, 503);
+  assert.deepEqual(out.failed.told.programs, told.programs);
+});
+
+test("043: an engine_froze error is offered again", async () => {
+  const froze = Object.assign(new Error("The engine stopped twice on this request. Try again in a moment."), { code: "engine_froze" });
+  let n = 0;
+  const p = makePage({ hooks: { streamReply: async (chat, msg) => {
+    if (++n === 1) return { failed: froze, used: 0 };
+    msg.content = "Second time lucky.";
+    return { used: 0 };
+  } } });
+  const chat = { id: "c1", title: "t", model: "m", messages: [user("hi")] };
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.busy && p.renders.some((r) => r.error), "the error row");
+  // the error row (with its Try again button) says the engine's own sentence, not "The model could not answer: ..."
+  assert.equal(p.renders.find((r) => r.error).error, "The engine stopped twice on this request. Try again in a moment.");
+  assert.equal(p.friendlyError(Object.assign(new Error("The model was unloaded before it finished."), { code: "engine_stopped" })),
+    "The model was unloaded before it finished.");
+  await p.regenerate();                               // Try again
+  await until(() => !p.state.busy && n === 2, "the second try");
+  assert.equal(chat.messages.at(-1).content, "Second time lucky.");
+});
+
+test("043: thinking follows the mode until the owner switches it", async () => {
+  const p = streamPage(() => streamed([say("ok"), DONE]));
+  const [everyday, coder] = MODES;
+  assert.equal(p.thinkOn(everyday), false);           // Everyday answers at once
+  assert.equal(p.thinkOn(coder), true);
+  p.state.think = false;                              // the one switch of the other models is not theirs
+  assert.equal(p.thinkOn(coder), true);
+  assert.equal(p.thinkOn({ name: "gemma:12b", thinking: true }), false);
+  p.state.think = true;
+  assert.equal(p.thinkOn({ name: "gemma:12b", thinking: true }), true);
+  assert.equal(p.thinkOn(undefined), true);
+  p.prefs.set("think:qwen4:everyday", "1");           // the owner switched it on for Everyday
+  assert.equal(p.thinkOn(everyday), true);
+  p.prefs.set("think:qwen4:coder", "0");
+  assert.equal(p.thinkOn(coder), false);
+  assert.equal(p.thinkOn(MODES[2]), true);            // the Big thinker keeps its own
+  // and that is what a reply sends
+  await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, { content: "" }, { render() {} }, undefined, false);
+  assert.equal(p.asked.at(-1).think, false);
+  await p.streamReply({ id: "c", model: "qwen4:thinker", messages: [] }, { content: "" }, { render() {} }, undefined, false);
+  assert.equal(p.asked.at(-1).think, true);
+});
+
+function modelPage(state, kept) {
+  const env = { state: Object.assign({ models: MODES, chat: null, pick: "", defaultModel: "qwen4:everyday", aliases: {},
+    kind: "basalt", engineName: "Basalt", settings: {}, loaded: {}, onCard: {}, tooBig: [], waking: "", card: "",
+    engine: "up", engineState: "stopped", engineNote: "", busy: false, phase: "" }, state),
+    prefs: fakePrefs(kept), els: { status: {}, statusText: {} } };
+  return Object.assign(lift(["modelInfo", "isCloud", "aliasOf", "modelLabel", "currentModel", "leaveOlderModel",
+    "unreachableText", "renderStatus"], `
+    const { state, prefs, els } = env;
+    const isAuto = () => false;
+  `, env), env);
+}
+
+test("043: a chat of the other engine takes the same mode", () => {
+  const p = modelPage({ aliases: { "gemma:12b": "qwen4:everyday", "slim:latest": "qwen4:coder", "bonsai:27b": "qwen4:thinker" } },
+    { model: "bonsai:27b" });
+  assert.equal(p.currentModel(), "qwen4:thinker");    // the model saved for new chats keeps its part
+  const chat = { id: "c", model: "slim:latest", messages: [] };
+  assert.equal(p.leaveOlderModel(chat), null, "nothing to tell: it is the same part");
+  assert.equal(chat.model, "qwen4:coder");
+  p.state.chat = chat;
+  assert.equal(p.currentModel(), "qwen4:coder");
+  // a model of Ollama's that has no part: the owner is told, in words that fit
+  const odd = { id: "d", model: "qwen-odd:35b", messages: [] };
+  const told = p.leaveOlderModel(odd);
+  assert.equal(odd.model, "qwen4:everyday");
+  assert.ok(/qwen-odd:35b/.test(told.text) && /Basalt/.test(told.text), told.text);
+  assert.ok(!/no longer on this PC/.test(told.text), told.text);
+  // and back: with Ollama a chat written in a mode goes to the model with that part
+  const back = modelPage({ kind: "ollama", engineName: "Ollama", defaultModel: "gemma:12b",
+    models: [{ name: "gemma:12b", label: "Everyday", role: "everyday" }, { name: "slim:latest", label: "Coder", role: "coder" }],
+    aliases: { "qwen4:everyday": "gemma:12b", "qwen4:coder": "slim:latest" } });
+  const old = { id: "e", model: "qwen4:coder", messages: [] };
+  assert.equal(back.leaveOlderModel(old), null);
+  assert.equal(old.model, "slim:latest");
+  const gone = { id: "f", model: "llama-gone:1b", messages: [] };
+  assert.ok(/no longer on this PC/.test(back.leaveOlderModel(gone).text), "as before with Ollama");
+});
+
+test("043: the status says Starting the model while it loads", () => {
+  const p = modelPage({ engineState: "starting", enginePercent: 40 });
+  p.renderStatus();
+  assert.equal(p.els.statusText.textContent, "Starting the model");
+  assert.ok(/15 seconds/.test(p.els.status.title), p.els.status.title);
+  assert.ok(/busy/.test(p.els.status.className));
+  p.state.engineState = "ready";
+  p.state.loaded = { "qwen4:everyday": 128000, "qwen4:coder": 128000, "qwen4:thinker": 128000 };
+  p.state.onCard = { "qwen4:everyday": 100, "qwen4:coder": 100, "qwen4:thinker": 100 };
+  p.renderStatus();
+  assert.equal(p.els.statusText.textContent, "Ready");
+  p.state.engineState = "stopped"; p.state.loaded = {};
+  p.renderStatus();
+  assert.equal(p.els.statusText.textContent, "Resting");
+  assert.ok(/30 minutes/.test(p.els.status.title), p.els.status.title);
+});
+
+test("043: the engine's name is said in the texts", () => {
+  const p = modelPage({ engine: "down", engineNote: "Basalt was not found in D:/engines/basalt." });
+  p.renderStatus();
+  assert.equal(p.els.statusText.textContent, "Basalt is not running");
+  assert.ok(/Basalt was not found/.test(p.els.status.title));
+  assert.ok(!/Ollama/.test(p.els.statusText.textContent + p.els.status.title), p.els.status.title);
+  const o = modelPage({ kind: "ollama", engineName: "Ollama", engine: "down", models: [] });
+  o.renderStatus();
+  assert.equal(o.els.statusText.textContent, "Ollama is not running");
+  o.state.engine = "starting";
+  o.renderStatus();
+  assert.equal(o.els.statusText.textContent, "Starting Ollama");
+  // a reply that could not start: the server's own sentence for Basalt, the old one for Ollama
+  const page = makePage();
+  assert.equal(page.friendlyError(Object.assign(new Error("Basalt did not finish starting in three minutes."),
+    { status: 502, code: "engine_down" })), "Basalt did not finish starting in three minutes.");
+  assert.ok(/^Ollama is not running/.test(page.friendlyError(Object.assign(new Error("x"), { status: 502, code: "ollama_unreachable" }))));
+});
+
+const lowMemory = () => Object.assign(new Error("Only 3.0 GB of this PC's memory is free. The model needs more to start."),
+  { status: 503, code: "low_memory", told: { free_gb: 3, programs: [{ name: "Game", mem: 9 * GB },
+    { name: "Browser", mem: 4.5 * GB }, { name: "Small", mem: 0.4 * GB }] } });
+
+test("043: low memory offers Start anyway", async () => {
+  let n = 0;
+  const asked = [];
+  const p = makePage({ hooks: {
+    api: async (path, opts) => { asked.push([path, opts.method, opts.body]); return { ok: true, state: "starting" }; },
+    streamReply: async (chat, msg) => {
+      if (++n === 1) return { failed: lowMemory(), used: 0 };
+      msg.content = "Here I am.";
+      return { used: 0 };
+    } } });
+  p.state.kind = "basalt";
+  const chat = { id: "c1", title: "t", model: "m", messages: [user("hi")] };
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => !p.state.busy && p.notices.length, "the note");
+  const note = p.notices.at(-1);
+  assert.ok(/Only 3\.0 GB/.test(note) && /Game \(9\.0 GB\), Browser \(4\.5 GB\), Small \(0\.4 GB\)/.test(note), note);
+  const action = p.noticeActions.at(-1);
+  assert.equal(action.label, "Start anyway");
+  await action.run();
+  assert.deepEqual(asked.find(([path]) => path === "/api/engine/start"), ["/api/engine/start", "POST", { force: true }]);
+  await until(() => !p.state.busy && n === 2, "the message is asked again");
+  assert.equal(chat.messages.at(-1).content, "Here I am.");
+  // on the phone the model cannot be started against the warning: no button
+  const phone = makePage({ hooks: { streamReply: async () => ({ failed: lowMemory(), used: 0 }) } });
+  phone.state.kind = "basalt";
+  phone.state.settings.remote = true;
+  phone.state.chat = { id: "c2", title: "t", model: "m", messages: [user("hi")] };
+  phone.startReply(phone.state.chat);
+  await until(() => !phone.state.busy && phone.notices.length, "the note on the phone");
+  assert.equal(phone.noticeActions.length, 0);
+  assert.ok(/at the PC/.test(phone.notices.at(-1)), phone.notices.at(-1));
+});
+
+test("043: not set up offers Use Ollama for now", async () => {
+  const asked = [];
+  const p = makePage({ hooks: { api: async (path, opts) => { asked.push([path, opts.method, opts.body]); return { engine: "ollama" }; } } });
+  p.els.notice = { dataset: {} };
+  Object.assign(p.state, { kind: "basalt", engine: "down", engineNote: "The model file for Basalt was not found: D:/m.basalt." });
+  p.engineNotice();
+  p.engineNotice();                                   // said once, like the note about the graphics card
+  assert.equal(p.notices.length, 1);
+  assert.ok(/model file for Basalt was not found/.test(p.notices[0]), p.notices[0]);
+  assert.equal(p.noticeActions[0].label, "Use Ollama for now");
+  await p.noticeActions[0].run();
+  assert.deepEqual(asked.find(([path]) => path === "/api/settings"), ["/api/settings", "PUT", { engine: "ollama" }]);
+  assert.equal(p.state.settings.engine, "ollama");
+  assert.ok(p.toasts.some((t) => /Ollama answers/.test(t)), p.toasts.join(" | "));
+  // a start that fails when a message is sent offers the same
+  const q = makePage({ hooks: { streamReply: async () => ({ used: 0, failed: Object.assign(
+    new Error("Basalt stopped while it was starting. Its own words are in basalt.log."), { status: 502, code: "engine_down" }) }) } });
+  q.state.kind = "basalt";
+  q.state.chat = { id: "c1", title: "t", model: "m", messages: [user("hi")] };
+  q.startReply(q.state.chat);
+  await until(() => !q.state.busy && q.notices.length, "the note");
+  assert.ok(/stopped while it was starting/.test(q.notices.at(-1)));
+  assert.equal(q.noticeActions.at(-1).label, "Use Ollama for now");
+  // with Ollama as the engine nothing of this is offered
+  const o = makePage({ hooks: { streamReply: async () => ({ used: 0, failed: Object.assign(new Error("x"), { status: 502 }) }) } });
+  o.state.chat = { id: "c1", title: "t", model: "m", messages: [user("hi")] };
+  o.startReply(o.state.chat);
+  await until(() => !o.state.busy && o.renders.some((r) => r.error), "the error row");
+  assert.equal(o.notices.length, 0);
+});
+
+test("043: the model's name is shown as Qwen4 \u00b7 Coder", () => {
+  const p = makePage();
+  p.state.titles = TITLES;
+  assert.equal(p.noteBy({ model: "qwen4:coder", secs: 12 }), "Note by Qwen4 \u00b7 Coder \u00b7 12 s");
+  assert.equal(p.noteBy({ model: "slim:latest", secs: 12 }), "Note by slim \u00b7 12 s");   // Ollama's, as before
+  const env = { state: { models: MODES, titles: TITLES } };
+  const q = lift(["modelInfo", "modelLabel", "modeTitle", "answerMeta"], "const { state } = env;", env);
+  assert.equal(q.answerMeta({ model: "qwen4:coder", speed: 204 }), "Qwen4 \u00b7 Coder \u00b7 204 tokens a second");
+  assert.equal(q.answerMeta({ model: "qwen4:everyday" }), "Qwen4 \u00b7 Everyday");
+  env.state.models = [{ name: "gemma:12b", label: "Everyday" }];                         // read later, with Ollama
+  assert.equal(q.answerMeta({ model: "qwen4:thinker" }), "Qwen4 \u00b7 Big thinker");
+  assert.equal(q.answerMeta({ model: "gemma:12b" }), "Everyday");
+});
+
+test("043: the Engine setting is changed at the PC and hides the note model with Basalt", async () => {
+  const nodes = {};
+  const env = { state: { settings: { engine: "basalt", note_model: "", night_tidy: true }, models: MODES },
+    $: (id) => (nodes[id] = nodes[id] || new FakeNode("div")), FakeNode };
+  const q = lift(["noteChoices", "fillAppSettings"], `
+    const { state, $ } = env;
+    const el = (tag, cls, text) => new env.FakeNode(tag, cls, text);
+  `, env);
+  q.fillAppSettings();
+  assert.equal(nodes.enginePick.value, "basalt");
+  assert.equal(nodes.enginePick.disabled, false);
+  assert.equal(nodes.noteRow.hidden, true, "the one model writes its own notes");
+  env.state.settings = { engine: "ollama", remote: true };
+  q.fillAppSettings();
+  assert.equal(nodes.enginePick.value, "ollama");
+  assert.equal(nodes.enginePick.disabled, true, "changed at the PC only");
+  assert.equal(nodes.noteRow.hidden, false);
+  // changing it: saved, and the models are read again
+  const asked = [];
+  const p = makePage({ hooks: { api: async (path, opts) => { asked.push([path, opts.body]); return { engine: opts.body.engine }; } } });
+  assert.equal(await p.changeEngine("ollama"), true);
+  assert.deepEqual(asked, [["/api/settings", { engine: "ollama" }]]);
+  p.state.busy = true;
+  assert.equal(await p.changeEngine("basalt"), false);
+  assert.ok(p.toasts.some((t) => /answer is finished/.test(t)), p.toasts.join(" | "));
+  assert.equal(asked.length, 1);
+});
+
+test("043: the background panel names the one model once", () => {
+  const env = { state: { models: MODES, titles: TITLES, kind: "basalt", onCard: {},
+    loaded: { "qwen4:everyday": 128000, "qwen4:coder": 128000, "qwen4:thinker": 128000 } } };
+  const q = lift(["modelInfo", "modelLabel", "modeTitle", "loadedRows"], "const { state } = env;", env);
+  assert.deepEqual(q.loadedRows(), [["model", "Qwen4 is loaded. Every mode uses it."]]);
+  env.state.loaded = {};
+  assert.deepEqual(q.loadedRows(), []);
+  Object.assign(env.state, { kind: "ollama", models: [{ name: "gemma:12b", label: "Everyday" }], loaded: { "gemma:12b": 16384, "odd:1b": 4096 },
+    onCard: { "gemma:12b": 100, "odd:1b": 40 } });
+  assert.deepEqual(q.loadedRows(), [["model", "Everyday is loaded, all on the graphics card"],
+    ["model", "odd:1b is loaded, 40% on the graphics card, the rest on the processor"]]);
+});
+
+test("043: the whole page script parses (no name declared twice)", () => {
+  const vm = require("node:vm");
+  assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
+  assert.ok(/const PAGE_VERSION = "43";/.test(SRC), "the page says version 43");
+});
+
 
 (async () => {
   let failed = 0;

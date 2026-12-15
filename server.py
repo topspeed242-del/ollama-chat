@@ -58,8 +58,8 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "42.1"
-APP_DATE = "14 Dec 2026"
+APP_VERSION = "43"
+APP_DATE = "15 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
 
@@ -145,6 +145,8 @@ DETACHED = 0x00000008 | 0x00000200 if os.name == "nt" else 0  # DETACHED_PROCESS
 
 BASALT = engine.Basalt()
 MODE_CAPS = ["completion", "vision", "thinking", "tools"]
+# each mode's name for the owner ("Qwen4 \u00b7 Coder"): the page names answers and notes with it, with either engine
+MODE_TITLES = {engine.mode_name(role): engine.title(engine.mode_name(role)) for role in model_roles.ROLES}
 
 
 def engine_kind(settings: dict | None = None) -> str:
@@ -387,7 +389,7 @@ def status() -> dict:
     if engine_kind(settings) == "basalt":
         return basalt_status(settings)
     # spec 043: which engine this is, and what a chat's model of the other engine is called here
-    same = {"kind": "ollama", "engine_name": "Ollama",
+    same = {"kind": "ollama", "engine_name": "Ollama", "titles": MODE_TITLES,
             "aliases": {engine.mode_name(role): settings["model_roles"][role] for role in model_roles.ROLES
                         if settings["model_roles"].get(role)}}
     try:
@@ -515,7 +517,7 @@ def basalt_status(settings: dict) -> dict:
             "loaded": {name: engine.ROOM for name in names} if ready else {}, "default": default, "auto": True,
             "card": "", "on_card": {name: 100 for name in names} if ready else {}, "too_big": [],
             "waking": warming(), "app": APP_VERSION, "app_date": APP_DATE,
-            "kind": "basalt", "engine_name": "Basalt",
+            "kind": "basalt", "engine_name": "Basalt", "titles": MODE_TITLES,
             "aliases": {roles[role]: engine.mode_name(role) for role in model_roles.ROLES if roles.get(role)},
             # stopped, starting (with percent) or ready; the note says why it is down or why a start failed
             "engine_state": state["state"], "engine_percent": state["percent"],
@@ -2389,6 +2391,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
                 out["thinking"] = m["thinking"]
             if m.get("stopped") is True:
                 out["stopped"] = True
+            if m.get("restarted") is True:
+                out["restarted"] = True  # spec 043: the engine restarted while this was written; it was asked again
             if isinstance(m.get("model"), str) and m["model"]:
                 out["model"] = m["model"][:200]  # which model wrote this reply
             speed = m.get("speed")

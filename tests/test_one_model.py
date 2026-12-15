@@ -1043,6 +1043,34 @@ class StatusTests(ServerBase):
         self.assertEqual((s["models"][-1]["cloud"], s["models"][-1]["ready"], s["models"][-1]["ctx"]), (True, True, 200000))
         self.assertEqual(s["default"], "qwen4:everyday")
 
+    def test_status_names_the_modes_with_either_engine(self):
+        titles = {"qwen4:everyday": "Qwen4 \u00b7 Everyday", "qwen4:coder": "Qwen4 \u00b7 Coder",
+                  "qwen4:thinker": "Qwen4 \u00b7 Big thinker"}
+        self.assertEqual(server.status()["titles"], titles)
+        self.settings(engine="ollama")
+        with mock.patch.object(server, "card_state", return_value=""), \
+                mock.patch.object(server, "card_bytes", return_value=0):
+            self.assertEqual(server.status()["titles"], titles)  # an answer written in a mode is still named
+
+    def test_a_restarted_answer_keeps_its_mark(self):
+        os.makedirs(server.CHATS_DIR, exist_ok=True)
+        server.STORE.index = None
+        self.addCleanup(setattr, server.STORE, "index", None)
+        chat = {"id": "bbbb0043", "title": "t", "model": "qwen4:coder", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "model": "qwen4:coder", "restarted": True},
+            {"role": "user", "content": "again"},
+            {"role": "assistant", "content": "hello again", "model": "qwen4:coder", "restarted": "yes"}]}
+        with mock.patch.object(chat_memory, "start_index"):
+            self.assertTrue(server.STORE.put(chat["id"], chat))
+        kept = server.STORE.get(chat["id"])["messages"]
+        self.assertIs(kept[1]["restarted"], True)
+        self.assertNotIn("restarted", kept[3])
+
+    def test_the_app_is_version_43(self):
+        self.assertEqual(server.APP_VERSION, "43")
+        self.assertEqual(server.status()["app"], "43")
+
     def test_basalt_is_named_and_counts_as_the_model(self):
         out = server.background.shape({
             "programs": [{"name": "basalt", "cpu": 1, "mem": 5 * GB, "card": 9 * GB, "count": 2},

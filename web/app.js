@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "42.1";
+  const PAGE_VERSION = "43";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -129,6 +129,13 @@
     onCard: {},       // model name -> percent of it on the graphics card (under 100: its answers are slow)
     tooBig: [],       // loaded models that need more memory than the graphics card has
     card: "",         // "lost": Ollama started without the graphics card
+    // spec 043: the engine that answers the chats on this PC, and what the server says about it
+    kind: "ollama",   // "ollama" | "basalt"
+    engineName: "Ollama",
+    aliases: {},      // a model's name in the other engine -> the model with the same part in this one
+    titles: {},       // a mode of Basalt's one model -> its name for the owner ("Qwen4 \u00b7 Coder")
+    engineState: "",  // Basalt only: stopped | starting | ready
+    engineNote: "",   // Basalt only: why it cannot start
     engine: "unknown",// up | starting | down | offline (this app's own server is gone)
     settings: { access: {}, folders: [], work_folder: "", pdf: false },
     pick: "",         // the cloud model, when it was picked by hand for the chat on screen (never remembered)
@@ -571,12 +578,18 @@
   const modelInfo = (name) => state.models.find((m) => m.name === name);
   // The one model that runs on Ollama's servers. What is written in a chat it answers is sent there.
   const isCloud = (name) => { const m = modelInfo(name); return !!(m && m.cloud); };
+  // Spec 043: the app has two engines. A chat written with the other one goes on with the model that has the
+  // same part here (`aliases`). A mode of Basalt's one model is named with the model ("Qwen4 \u00b7 Coder",
+  // `titles`), also on an answer read later with Ollama.
+  const aliasOf = (name) => (state.aliases && state.aliases[name]) || name;
+  const modeTitle = (name) => (state.titles && state.titles[name]) || "";
 
   function currentModel() {
     const names = state.models.map((m) => m.name);
-    if (state.chat && names.includes(state.chat.model)) return state.chat.model;
+    const inChat = state.chat ? aliasOf(state.chat.model) : "";
+    if (inChat && names.includes(inChat)) return inChat;
     if (state.pick && names.includes(state.pick)) return state.pick;  // Cloud, picked for the chat about to start
-    const saved = prefs.get("model", "");
+    const saved = aliasOf(prefs.get("model", ""));
     if (names.includes(saved) && !isCloud(saved)) return saved;
     if (names.includes(state.defaultModel)) return state.defaultModel;
     return names[0] || "";
@@ -605,10 +618,11 @@
       cls = "bad"; text = state.settings.remote ? "PC not reachable" : "Not connected";
       tip = unreachableText();
     } else if (state.engine === "starting") {
-      cls = "warn"; text = "Starting Ollama";
+      cls = "warn"; text = "Starting " + state.engineName;
     } else if (state.engine === "down") {
-      cls = "bad"; text = "Ollama is not running";
-      tip = "Ollama could not be started. Open Ollama from the Start menu, then come back.";
+      cls = "bad"; text = state.engineName + " is not running";
+      tip = state.kind === "basalt" ? state.engineNote || "Basalt could not be started."  // spec 043: the server says why
+        : "Ollama could not be started. Open Ollama from the Start menu, then come back.";
     } else if (state.engine === "up" && !model) {
       cls = "warn"; text = "No model installed";
     } else if (state.engine === "up" && isCloud(model)) {
@@ -617,6 +631,10 @@
       tip = ready
         ? "This chat is answered on Ollama's servers. What you write in this chat is sent there."
         : "This PC is not signed in to Ollama. Open Access to sign in, or pick a model that runs on this PC.";
+    } else if (state.engine === "up" && state.engineState === "starting") {
+      // spec 043: the app starts Basalt itself when a message or a wake-up needs it
+      cls = "busy"; text = "Starting the model";
+      tip = "The model is loading. That takes about 15 seconds. Your message is sent when it is ready.";
     } else if (state.engine === "up" && state.card === "lost") {
       cls = "warn"; text = "Slow: no graphics card";
       tip = "Ollama started without the graphics card, so every answer is many times slower. Restarting Ollama fixes it.";
@@ -668,7 +686,7 @@
       const opt = el("option", null, m.cloud && !m.ready ? m.label + " - sign in to Ollama first (see Access)"
         : m.label ? m.label + " - " + m.hint : m.name + (m.gb ? " (" + m.gb + " GB)" : ""));
       opt.value = m.name;
-      opt.title = m.name + (m.gb ? ", " + m.gb + " GB" : "");
+      opt.title = (m.title || m.name) + (m.gb ? ", " + m.gb + " GB" : "");
       opt.disabled = !!m.cloud && !m.ready && m.name !== model;
       opt.selected = !auto && m.name === model;
       options.push(opt);
@@ -676,10 +694,11 @@
     els.model.replaceChildren(...options);
     renderModelMenu(sorted, model, auto);
     els.thinkWrap.hidden = !(info && info.thinking);
-    els.think.checked = state.think;
+    els.think.checked = thinkOn(info);
     renderEffort(info);
-    // the friendly name and the model's own name, as the owner likes it: "Big thinker (bonsai-2:27b)"
-    const shown = info && info.label ? info.label + " (" + model + ")" : model;
+    // the friendly name and the model's own name, as the owner likes it: "Big thinker (bonsai-2:27b)";
+    // a mode of Basalt's model by its title: "Qwen4 \u00b7 Coder" (spec 043)
+    const shown = info && info.title ? info.title : info && info.label ? info.label + " (" + model + ")" : model;
     els.sideFoot.textContent = !model ? "Runs on this PC"
       : shown + (info && info.cloud ? " · runs on Ollama's servers" : " · runs on this PC");
     els.sideFoot.removeAttribute("title");
@@ -751,9 +770,17 @@
     const saved = prefs.get("effort:" + info.name, "");
     return info.levels.includes(saved) ? saved : info.level || "";
   }
+  // Spec 043: whether a reply thinks first. A model that says how it starts (`think`: Basalt's modes, Everyday
+  // without thinking, Coder and Big thinker with) keeps the owner's switch for itself; the other models share
+  // the one switch as before.
+  function thinkOn(info) {
+    if (!info || typeof info.think !== "boolean") return state.think;
+    const saved = prefs.get("think:" + info.name, "");
+    return saved ? saved === "1" : info.think;
+  }
   function renderEffort(info) {
     const levels = info && !info.cloud && Array.isArray(info.levels) ? info.levels : [];
-    els.effort.hidden = !levels.length || !state.think || !info.thinking;
+    els.effort.hidden = !levels.length || !thinkOn(info) || !info.thinking;
     if (els.effort.hidden) return;
     const now = effortOf(info);
     els.effort.replaceChildren(...levels.map((v) => {
@@ -781,6 +808,12 @@
       state.tooBig = Array.isArray(s.too_big) ? s.too_big : [];
       state.waking = typeof s.waking === "string" ? s.waking : "";  // the model being woken while the owner types
       state.card = s.card || "";
+      state.kind = s.kind === "basalt" ? "basalt" : "ollama";  // spec 043
+      state.engineName = typeof s.engine_name === "string" && s.engine_name ? s.engine_name : "Ollama";
+      state.aliases = s.aliases && typeof s.aliases === "object" ? s.aliases : {};
+      state.titles = s.titles && typeof s.titles === "object" ? s.titles : {};
+      state.engineState = typeof s.engine_state === "string" ? s.engine_state : "";
+      state.engineNote = typeof s.engine_note === "string" ? s.engine_note : "";
       state.defaultModel = s.default || "";
       state.autoOffered = !!s.auto;
       if (typeof s.app === "string") showVersion(s.app, s.app_date);
@@ -790,7 +823,9 @@
     renderStatus();
     renderModelControls();
     cardNote();
-    statusTimer = setTimeout(refreshStatus, state.engine !== "up" ? 3000 : state.waking ? 1500 : 15000);
+    engineNotice();
+    statusTimer = setTimeout(refreshStatus, state.engine !== "up" ? 3000
+      : state.waking || state.engineState === "starting" ? 1500 : 15000);
     // spec 036: the page opened (or Ollama came back) with the message box focused: the model gets ready
     if (was !== "up" && state.engine === "up" && document.activeElement === els.input) readySoon();
   }
@@ -825,6 +860,60 @@
     } else if (!lost && state.cardTold) {
       state.cardTold = false;
       if (els.notice.dataset.kind === "card") hideNotice();
+    }
+  }
+
+  // ---- spec 043: Basalt, the engine the app starts itself
+  // FR-12: Basalt cannot start (its folder or its model file is missing): said once, with the way on. The note
+  // goes away by itself when the engine can start again or Ollama took over.
+  function engineNotice() {
+    const down = state.kind === "basalt" && state.engine === "down";
+    if (down && !state.engineTold) {
+      state.engineTold = true;
+      const phone = !!state.settings.remote;
+      showNotice((state.engineNote || "Basalt could not be started.")
+        + (phone ? " The engine is changed at the PC." : " Ollama can answer meanwhile."),
+        phone ? { kind: "engine" } : { kind: "engine", label: "Use Ollama for now", run: useOllama });
+    } else if (!down && state.engineTold) {
+      state.engineTold = false;
+      if (els.notice.dataset.kind === "engine") hideNotice();
+    }
+  }
+  // Which engine answers the chats: saved on the PC, and the models offered change with it.
+  async function changeEngine(value) {
+    if (state.busy) { toast("Wait until the answer is finished, then change the engine."); return false; }
+    if (!(await changeAppSetting({ engine: value }))) return false;
+    state.pick = "";
+    await refreshStatus();
+    return true;
+  }
+  async function useOllama() {
+    if (!(await changeEngine("ollama"))) return;
+    hideNotice();
+    toast("Ollama answers from now on. Settings switches back to Basalt.");
+  }
+  // FR-7: the model did not start because little of the PC's memory is free. The owner may start it all the same.
+  function lowMemoryText(failed) {
+    const most = ((failed.told && failed.told.programs) || []).filter((p) => p && p.name && p.mem > 0)
+      .map((p) => p.name + " (" + (p.mem / 1024 ** 3).toFixed(1) + " GB)");
+    return failed.message + (most.length ? " Using the most: " + most.join(", ") + "." : "");
+  }
+  async function startAnyway() {
+    await api("/api/engine/start", { method: "POST", body: { force: true } });
+    hideNotice();
+    await regenerate();  // the message is asked again; it waits while the model loads
+  }
+  // A reply Basalt could not begin: what the owner can do about it. The buttons work at the PC only.
+  function engineTrouble(failed) {
+    if (state.kind !== "basalt" || !failed) return;
+    const phone = !!state.settings.remote;
+    if (failed.code === "low_memory") {
+      showNotice(lowMemoryText(failed) + (phone ? " Close a program at the PC, then try again."
+        : " Close one, or start the model anyway."),
+        phone ? undefined : { kind: "engine", label: "Start anyway", run: startAnyway });
+    } else if (failed.code === "engine_down") {
+      showNotice(failed.message + (phone ? " The engine is changed at the PC." : " Ollama can answer meanwhile."),
+        phone ? undefined : { kind: "engine", label: "Use Ollama for now", run: useOllama });
     }
   }
 
@@ -2899,7 +2988,7 @@
       } else if (m.role === "tool") {
         lines.push("", "- Step: " + (m.label || describeCall({ name: m.tool_name, arguments: {} })));
       } else if (m.content) {
-        lines.push("", "## " + (m.model ? modelLabel(m.model) : "Assistant"), "", m.content);
+        lines.push("", "## " + (m.model ? modeTitle(m.model) || modelLabel(m.model) : "Assistant"), "", m.content);
       }
     }
     const name = (String(chat.title || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Chat") + ".md";
@@ -3140,7 +3229,8 @@
   // ---- spec 042 FR-9 (42.1): which model wrote a note and how long it took, e.g. "Note by qwen4-slim-160 \u00b7 25 s".
   function noteBy(n) {
     if (!n || typeof n.model !== "string" || !n.model.trim()) return "";
-    const name = "Note by " + n.model.trim().replace(/:latest\b/g, "");
+    const model = n.model.trim();
+    const name = "Note by " + (modeTitle(model) || model.replace(/:latest\b/g, ""));  // spec 043: "Qwen4 \u00b7 Coder"
     if (!Number.isFinite(n.secs) || n.secs < 0) return name;
     return name + " \u00b7 " + (n.secs < 60 ? n.secs + " s" : Math.round(n.secs / 60) + " min");
   }
@@ -3467,9 +3557,22 @@
     voice.reading = was;
   }
 
+  // The models in memory, for the background panel. Spec 043: Basalt's one model once, not once a mode.
+  function loadedRows() {
+    const names = Object.keys(state.loaded || {});
+    if (state.kind === "basalt" && names.length) {
+      return [["model", (modeTitle(names[0]).split(" \u00b7 ")[0] || "The model") + " is loaded. Every mode uses it."]];
+    }
+    return names.map((name) => {
+      const pct = (state.onCard || {})[name];
+      return ["model", modelLabel(name) + " is loaded" + (typeof pct === "number"
+        ? (pct >= 100 ? ", all on the graphics card" : ", " + pct + "% on the graphics card, the rest on the processor") : "")];
+    });
+  }
+
   function answerMeta(m) {
     const parts = [];
-    if (m.model) parts.push(modelLabel(m.model));
+    if (m.model) parts.push(modeTitle(m.model) || modelLabel(m.model));  // spec 043 FR-13: "Qwen4 \u00b7 Coder"
     if (m.speed) parts.push(m.speed + " tokens a second");
     return parts.join(" · ");
   }
@@ -3517,11 +3620,7 @@
     // this app: the reply, the models kept loaded, and the app's own work
     const rows = [];
     if (state.busy && state.chat) rows.push(["run", "Writing a reply in " + (state.chat.title || "this chat")]);
-    for (const name of Object.keys(state.loaded || {})) {
-      const pct = (state.onCard || {})[name];
-      rows.push(["model", modelLabel(name) + " is loaded" + (typeof pct === "number"
-        ? (pct >= 100 ? ", all on the graphics card" : ", " + pct + "% on the graphics card, the rest on the processor") : "")]);
-    }
+    rows.push(...loadedRows());
     const app = (bg && bg.app) || {};
     if (state.waking || app.waking) rows.push(["run", "Waking " + modelLabel(state.waking || app.waking) + " while you type"]);
     if (app.pictures) rows.push(["run", modelLabel(app.pictures) + " is looking at a picture for the chat"]);
@@ -3923,6 +4022,10 @@
     pick.value = choices.some((c) => c.value === s.note_model) ? s.note_model : "";
     night.checked = s.night_tidy !== false;
     pick.disabled = night.disabled = remote;
+    const enginePick = $("enginePick");  // spec 043 FR-12
+    enginePick.value = s.engine === "basalt" ? "basalt" : "ollama";
+    enginePick.disabled = remote;
+    $("noteRow").hidden = s.engine === "basalt";  // Basalt's one model writes the notes itself, in the chat's mode
     $("pcSetNote").textContent = remote ? "Changed at the PC." : "Kept on the PC.";
   }
   function wireAppSettings() {
@@ -3932,6 +4035,10 @@
     });
     night.addEventListener("change", async () => {
       if (!(await changeAppSetting({ night_tidy: night.checked }))) fillAppSettings();
+    });
+    $("enginePick").addEventListener("change", async () => {  // spec 043
+      await changeEngine($("enginePick").value);
+      fillAppSettings();  // as saved: the old engine if it could not be changed
     });
   }
 
@@ -4264,6 +4371,7 @@
         body.append(wait);
       }
       if (m.stopped && !view.live) body.append(el("div", "note", "Stopped before the end."));
+      if (m.restarted) body.append(el("div", "note", "The engine restarted. Asked again."));  // spec 043 FR-6
       tools.replaceChildren();
       tools.removeAttribute("dir");
       if (mostlyArabic(m.content)) tools.dir = "rtl";  // under an Arabic reply, Copy and Try again sit on its side
@@ -4310,7 +4418,7 @@
     btn.disabled = true;
     try {
       await api("/api/learned", { method: "POST", body: { do: "keep_example", question: asked.content, answer: m.content,
-        model: m.model ? modelLabel(m.model) : "", chat: chat.id,
+        model: m.model ? modeTitle(m.model) || modelLabel(m.model) : "", chat: chat.id,
         messages: handoffOutline(chat).concat(chat.messages.slice(0, i + 1).map(outline)) } });
       view.learned = null;
       toast("Kept as an example. The models on this PC can look it up for similar tasks.");
@@ -5009,7 +5117,7 @@
     const tail = chat.messages[chat.messages.length - 1];
     if (!tail || tail.role === "user") { regenerate(); return; }
     if (!modelInfo(chat.model)) chat.model = currentModel();
-    if (!chat.model) { toast("Ollama is not ready yet. Try again in a few seconds."); renderThread(); return; }
+    if (!chat.model) { toast((state.engineName || "Ollama") + " is not ready yet. Try again in a few seconds."); renderThread(); return; }
     chat.messages.push({ role: "user", mid: true, resume: true, at: Date.now(),
       content: "[The reply above was interrupted. Continue the task from where it stopped: do not repeat steps that are "
         + "already done, and if the answer was cut off, go on from there.]" });
@@ -5219,6 +5327,8 @@
     + "chat, or pick a model with more room.";
 
   function friendlyError(e) {
+    // spec 043: Basalt's failures come with a sentence of their own
+    if (["engine_down", "engine_froze", "engine_stopped", "low_memory"].includes(e.code)) return e.message;
     if (e.status === 502 || e.message === "ollama_unreachable") {
       return "Ollama is not running. It is being started now. Try again in a few seconds.";
     }
@@ -5341,7 +5451,7 @@
     try {
       const body = replyBody(chat, tools);
       const info = modelInfo(chat.model);
-      if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
+      if (info && info.thinking) { body.think = thinkOn(info); if (effortOf(info)) body.effort = effortOf(info); }
       const res = await fetch("/api/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
       });
@@ -5351,6 +5461,7 @@
         const err = new Error(message);
         err.status = res.status;
         err.code = code;  // "too_long": the chat did not fit in the model's room
+        err.told = told;  // spec 043: with "low_memory", the programs that hold the memory
         // With that: the engine's own count of the request and its room when it said them (0 if not), and
         // the app's own part of the request.
         for (const key of ["tokens", "room", "fixed"]) err[key] = Number.isInteger(told[key]) && told[key] > 0 ? told[key] : 0;
@@ -5372,8 +5483,21 @@
           if (!line) continue;
           let part;
           try { part = JSON.parse(line); } catch { continue; }
+          if (part.restart) {
+            // Spec 043 FR-6: the engine stopped in the middle and the app started it again. What came so far
+            // is void (also a step it asked for); the answer begins anew, and says so under it.
+            msg.content = "";
+            delete msg.thinking;
+            delete msg.tool_calls;
+            msg.restarted = true;
+            speaker.stop();
+            speaker.begin();
+            queue();
+            continue;
+          }
           if (part.error) {
             const err = new Error(part.error);
+            if (part.code) err.code = part.code;  // spec 043: engine_froze, engine_down, engine_stopped
             const said = String(part.error);  // Ollama's own words; the server reads the same two (too_long)
             if (said.includes("longer than the context") || said.includes("exceeds the available context size")) {
               err.code = "too_long";
@@ -5500,7 +5624,8 @@
         live: true,
         waitText: cloud ? (round === 0 ? "Sending to the cloud model" : "Reading what it found")
           : round === 0 && !(model in state.loaded)
-          ? "Loading " + (modelLabel(model) === model ? "the model" : "the " + modelLabel(model) + " model") + ". This takes about half a minute."
+          ? (state.kind === "basalt" ? "Starting the model. This takes about 15 seconds."
+            : "Loading " + (modelLabel(model) === model ? "the model" : "the " + modelLabel(model) + " model") + ". This takes about half a minute.")
           : round === 0 ? "Reading your message" : "Reading what it found",
       });
       els.messages.append(view.node);
@@ -5643,6 +5768,7 @@
     if (state.chat === chat) {
       renderThread({ keepScroll: true, error });
       if (failed && answered) toast(friendlyError(failed));
+      if (failed) engineTrouble(failed);  // spec 043: "Start anyway", "Use Ollama for now"
     }
     await refreshStatus();
     const full = room ? Budget.estimate(chat, fixedCost(chat)) : 0;
@@ -5719,7 +5845,7 @@
       if (chat.pins && chat.pins.length) body.pins = chat.pins;  // spec 042: the wake-up reads what the reply will
     }
     const info = modelInfo(model);
-    if (info && info.thinking) { body.think = state.think; if (effortOf(info)) body.effort = effortOf(info); }
+    if (info && info.thinking) { body.think = thinkOn(info); if (effortOf(info)) body.effort = effortOf(info); }
     if (ready && !picked && !draft) body.soft = true;
     warmedFor = key;
     warmedAt = Date.now();
@@ -6065,7 +6191,8 @@
     clearTimeout(warmTimer);  // the message itself wakes the model now
     const model = currentModel();
     if (!model) {
-      toast(state.engine === "up" ? "No model is installed in Ollama yet." : "Ollama is not ready yet. Try again in a few seconds.");
+      toast(state.engine === "up" ? "No model is installed in Ollama yet."
+        : (state.engineName || "Ollama") + " is not ready yet. Try again in a few seconds.");
       return;
     }
     let chat = state.chat;
@@ -6101,7 +6228,7 @@
     }
     if (!chat.messages.length) { renderThread(); return; }
     if (!modelInfo(chat.model)) chat.model = currentModel();
-    if (!chat.model) { toast("Ollama is not ready yet. Try again in a few seconds."); renderThread(); return; }
+    if (!chat.model) { toast((state.engineName || "Ollama") + " is not ready yet. Try again in a few seconds."); renderThread(); return; }
     // Spec 039: the model's recall tool reads the SAVED chat. The old reply is gone from the page, so save before
     // the new one starts, or recall returns lines of the discarded reply. Only when something was removed.
     if (dropped || chat.messages.length < was) {
@@ -6147,11 +6274,17 @@
   function leaveOlderModel(chat) {
     const saved = chat && chat.model;
     if (!saved || saved === "auto" || modelInfo(saved)) return null;
+    // Spec 043: a chat written with the other engine goes on with the model that has the same part here (the
+    // Coder's chat with the Coder). Nothing to tell: it is the owner's own switch.
+    const alias = aliasOf(saved);
+    if (alias !== saved && modelInfo(alias)) { chat.model = alias; return null; }
     const mains = state.models.filter((m) => m.label && !m.cloud).map((m) => m.name);
     const fallback = mains.includes(state.defaultModel) ? state.defaultModel : mains[0];
     if (!fallback) return null;
     chat.model = fallback;
-    return { text: "This chat used " + saved + ", which is no longer on this PC. It now uses " + modelLabel(fallback) + "." };
+    return { text: state.kind === "basalt"
+      ? "This chat used " + saved + ", a model in Ollama. With Basalt it uses " + modelLabel(fallback) + "."
+      : "This chat used " + saved + ", which is no longer on this PC. It now uses " + modelLabel(fallback) + "." };
   }
 
   // A chat on a model Auto never picks (one with no role, such as Qwen) was given that model by hand: it stays on
@@ -6535,9 +6668,14 @@
     wakeModel(true);  // spec 021: what the model read so far depends on the level, so it reads again now
   });
   els.think.addEventListener("change", () => {
-    state.think = els.think.checked;
-    prefs.set("think", state.think ? "1" : "0");
-    renderEffort(modelInfo(currentModel()));  // spec 029: the level only shows while it thinks
+    const info = modelInfo(currentModel());
+    if (info && typeof info.think === "boolean") {  // spec 043: a mode of Basalt keeps the switch for itself
+      prefs.set("think:" + info.name, els.think.checked ? "1" : "0");
+    } else {
+      state.think = els.think.checked;
+      prefs.set("think", state.think ? "1" : "0");
+    }
+    renderEffort(info);  // spec 029: the level only shows while it thinks
   });
   els.model.addEventListener("change", () => {
     // Cloud is a choice for this chat only: the next new chat starts on this PC again.

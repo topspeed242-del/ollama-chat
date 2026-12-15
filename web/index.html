@@ -215,7 +215,7 @@
     <p class="set-note">Kept on this device only.</p>
     <!-- spec 042: two settings kept on the PC -->
     <h3 class="set-h">Handoffs and memory</h3>
-    <div class="set-row">
+    <div class="set-row" id="noteRow">
       <label class="set-label" for="noteModel">Writes handoff notes</label>
       <select class="set-select" id="noteModel"></select>
       <p class="set-note">A small model writes them faster; it must be on this PC.</p>
@@ -223,6 +223,15 @@
     <div class="set-row">
       <label class="set-check"><input type="checkbox" id="nightTidy"><span>Tidy up long chats at night</span></label>
       <p class="set-note">Between 1 and 6 at night, when the app and the graphics card are not in use: finishes the memory of long chats and writes their handoffs.</p>
+    </div>
+    <!-- spec 043: which engine answers the chats -->
+    <div class="set-row">
+      <label class="set-label" for="enginePick">Model engine</label>
+      <select class="set-select" id="enginePick">
+        <option value="ollama">Ollama (the models as before)</option>
+        <option value="basalt">Basalt (one model)</option>
+      </select>
+      <p class="set-note">Basalt runs one model, Qwen4, as Everyday, Coder and Big thinker. It must be set up on this PC first.</p>
     </div>
     <p class="set-note" id="pcSetNote">Kept on the PC.</p>
     <h3 class="set-h">Keyboard shortcuts</h3>
