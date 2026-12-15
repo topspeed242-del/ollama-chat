@@ -499,6 +499,28 @@ class CallTests(EngineBase):
         self.assertLess(time.monotonic() - began, 1.0)
         self.assertEqual(self.host.started, 1)
 
+    def test_stop_hangs_up_on_the_engine(self):
+        # Seen on the real engine (15 Dec 2026): the app gave the answer up, but the engine wrote on for half a
+        # minute and the next message waited behind it. The engine only stops when its client hangs up.
+        self.host.script.append(fake.say("word " * 400, pieces=400, gap=0.02))  # 8 seconds if nobody hangs up
+        began = time.monotonic()
+        lines = self.b.stream(ASK, stop=lambda: time.monotonic() - began > 0.3)
+        with self.assertRaises(engine.Stopped):
+            for _ in lines:
+                pass
+        self.assertTrue(until(lambda: self.host.log["left_early"] == 1, 1.5), "the engine was not hung up on")
+        self.assertEqual(self.host.log["now"], 0)
+
+    def test_a_page_that_stops_reading_hangs_up_on_the_engine(self):
+        self.host.script.append(fake.say("word " * 400, pieces=400, gap=0.02))
+        lines = self.b.stream(ASK)
+        for n, _ in enumerate(lines):
+            if n == 5:
+                break
+        lines.close()  # what the server does when the page went away
+        self.assertTrue(until(lambda: self.host.log["left_early"] == 1, 1.5), "the engine was not hung up on")
+        self.assertEqual(self.b.chat(ASK)["message"]["content"], "ok")  # the next message is answered at once
+
 
 class FreezeTests(EngineBase):
     SECRET = {"model": "qwen4:coder", "messages": [{"role": "user", "content": "the quince orchard"}]}

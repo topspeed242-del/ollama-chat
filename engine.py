@@ -565,9 +565,19 @@ class Basalt:
         engine reads the chat and sends nothing, so the limit there is FREEZE plus the time to read the request
         at READ_SPEED, counting three characters a token."""
         conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=900)
+        try:
+            conn.connect()
+        except OSError as exc:
+            raise _Failed(f"dropped the connection ({type(exc).__name__})") from None
+        # The socket itself is kept: the engine's reply ends when the connection closes, and for such a reply
+        # http.client hands the socket to the response and forgets it (conn.sock is None from then on). Hanging
+        # up on this socket is the only thing that makes the engine stop working on a request (seen 15 Dec
+        # 2026: without it the engine wrote a given-up answer to its end and the next message waited behind it).
+        sock = conn.sock
         lines: queue.Queue = queue.Queue()
 
         def read() -> None:  # on a thread of its own: a blocked read cannot be timed from the inside
+            res = None
             try:
                 conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
                 res = conn.getresponse()
@@ -581,6 +591,9 @@ class Basalt:
                         return
             except Exception as exc:  # noqa: BLE001 - said to the other thread
                 lines.put(("gone", exc))
+            finally:
+                if res is not None:
+                    res.close()
 
         threading.Thread(target=read, daemon=True).start()
         stream = Stream(name)
@@ -625,10 +638,9 @@ class Basalt:
                     raise _Failed("froze" if begun else "froze before its first word")
         finally:
             try:
-                if conn.sock is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)  # ends the read on the other thread
+                sock.shutdown(socket.SHUT_RDWR)  # hangs up on the engine, and ends the read on the other thread
             except OSError:
-                pass
+                pass  # the reply was read to its end and the socket is closed already
             conn.close()
 
     def stream(self, payload: dict, kind: str = "chat", stop=None):
