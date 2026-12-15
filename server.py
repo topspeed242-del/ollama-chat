@@ -1141,6 +1141,7 @@ def engine_guard(wanted=None) -> bool:
     ENGINE_UNUSED seconds, the engine is stopped: the card and its memory are free. The owner's next message
     starts it again. Also stops it after 30 minutes without a request. True when the guard stopped it."""
     global _guard_seen
+    basalt()  # its settings of this moment: the tick below finds an engine that a closed app left running
     if not BASALT.ready() or _replying or BASALT.working() or BASALT.idle_seconds() < ENGINE_UNUSED:
         _guard_seen = 0
     elif (wanted or card_wanted)():

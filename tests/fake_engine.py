@@ -8,6 +8,7 @@ app would start and kill basalt.exe, and every engine it starts plays from the s
 from __future__ import annotations
 
 import json
+import random
 import socket
 import threading
 import time
@@ -15,9 +16,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port nothing listens on, among those the app's settings accept (1024 to 65000). Not one the system
+    picks: Windows hands those out upwards to 65535, and a port above 65000 in a test's settings is read as
+    the default 8091, so the test and the app would speak of two engines (seen 15 Dec 2026)."""
+    while True:
+        port = random.randrange(20000, 48000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
 
 
 # ---- what one request is answered with
@@ -204,11 +213,13 @@ class FakeHost:
         self.started = 0              # how many times the engine was started
         self.commands: list = []      # (cmd, kwargs) of each start
         self.dies_at_start = False
+        self.births: dict[int, float] = {}   # when each process began: a pid alone does not say whose it is
 
     def popen(self, cmd, **kwargs):
         self.commands.append((cmd, kwargs))
         self.started += 1
         pid = 40000 + self.started
+        self.births[pid] = 1000.0 + self.started
         if not self.dies_at_start:
             with open(cmd[cmd.index("--config") + 1], encoding="utf-8") as f:
                 port = json.load(f)["server"]["port"]
@@ -222,6 +233,9 @@ class FakeHost:
 
     def alive(self, pid: int) -> bool:
         return pid in self.engines
+
+    def born(self, pid: int):
+        return self.births.get(pid) if pid in self.engines else None
 
     def stop_all(self) -> None:
         for pid in list(self.engines):

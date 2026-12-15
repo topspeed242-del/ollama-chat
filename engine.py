@@ -304,6 +304,27 @@ def _pid_alive(pid: int) -> bool:
         ctypes.windll.kernel32.CloseHandle(handle)
 
 
+def _born(pid: int) -> float | None:
+    """When a process began (a number that only that process has), or None where that cannot be read. A pid
+    alone does not say whose a process is: Windows gives the number of an ended process to a new one."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        made, gone, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetProcessTimes(wintypes.HANDLE(handle), *(ctypes.byref(t) for t in (made, gone, kernel, user))):
+            return None
+        return ((made.dwHighDateTime << 32) | made.dwLowDateTime) / 1e7
+    finally:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
 def _free_memory() -> int | None:
     """Bytes of this PC's memory that are free right now; None where that cannot be read."""
     if os.name != "nt":
@@ -331,13 +352,15 @@ class Basalt:
     def __init__(self) -> None:
         self.conf: dict = {}
         self.data_dir = ""
-        self.popen, self.kill, self.alive = subprocess.Popen, _kill_tree, _pid_alive
+        self.popen, self.kill, self.alive, self.born = subprocess.Popen, _kill_tree, _pid_alive, _born
         self.free_memory, self.clock = _free_memory, time.monotonic
         self.before_start = None       # called before a start: the server frees Ollama's models there
         self._turn = threading.Lock()  # one request at a time
         self._starting = threading.Lock()
         self._proc = None
         self._pid = self._port = 0
+        self._born_at = None           # when the engine's process began: tells it from a later one with its pid
+        self._began = 0.0              # when its start began, for START_WAIT
         self._state, self._percent, self._note = "stopped", 0, ""
         self._looked = False           # whether an engine left running was looked for
         self._stops = 0                # counts deliberate stops: a request cut by one is not sent again
@@ -392,9 +415,11 @@ class Basalt:
         return self._busy > 0
 
     def _alive(self) -> bool:
+        """The engine this app started or adopted still runs. One it adopted is known by its pid and by when
+        that process began: the same number with another beginning is another program."""
         if self._proc is not None:
             return self._proc.poll() is None
-        return bool(self._pid) and self.alive(self._pid)
+        return bool(self._pid) and self.alive(self._pid) and self.born(self._pid) == self._born_at
 
     def _forget(self) -> None:
         self._proc, self._pid, self._state, self._percent = None, 0, "stopped", 0
@@ -429,14 +454,16 @@ class Basalt:
         try:
             with open(self._file("basalt.pid"), encoding="utf-8") as f:
                 left = json.load(f)
-            pid, port = int(left["pid"]), int(left["port"])
+            pid, port, born = int(left["pid"]), int(left["port"]), left["born"]
         except (OSError, ValueError, KeyError, TypeError):
+            self._forget()  # a file that does not say when its process began is not trusted
             return False
-        if not self.alive(pid) or not self._is_ours(port):
+        if not self.alive(pid) or self.born(pid) != born or not self._is_ours(port):
             self._forget()
             return False
         log.info("using the engine that was left running (process %s, port %s)", pid, port)
         self._proc, self._pid, self._port, self._state = None, pid, port, "starting"
+        self._born_at, self._began = born, time.monotonic()
         return True
 
     def _taken(self, port: int) -> bool:
@@ -478,32 +505,41 @@ class Basalt:
         finally:
             out.close()  # the child has its own handle
         self._pid, self._port, self._state, self._percent, self._note = self._proc.pid, port, "starting", 0, ""
+        self._born_at, self._began = self.born(self._pid), time.monotonic()
         with open(self._file("basalt.pid"), "w", encoding="utf-8") as f:
-            json.dump({"pid": self._pid, "port": port}, f)
+            json.dump({"pid": self._pid, "port": port, "born": self._born_at}, f)
         log.info("started the engine (process %s, port %s)", self._pid, port)
 
+    def _look(self, mark: int) -> bool:
+        """One look at an engine that is starting: True once its model is loaded. Raises Stopped when it was
+        stopped on purpose meanwhile (`mark`: the count of such stops before the look), EngineError when it
+        died or did not finish in START_WAIT seconds."""
+        health = self._get(self._port, "/health") or {}
+        alive = self._alive()
+        if self._stops != mark:  # looked at after the engine: a stop on purpose is nothing to report
+            raise Stopped("The model was unloaded while it was starting.")
+        if health.get("loaded"):
+            self._state, self._percent, self._used = "ready", 100, self.clock()
+            return True
+        if isinstance(health.get("percent"), (int, float)):
+            self._percent = int(health["percent"])
+        if not alive:
+            self._forget()
+            self._note = "Basalt stopped while it was starting. Its own words are in basalt.log."
+            raise EngineError(self._note)
+        if time.monotonic() > self._began + self.START_WAIT:
+            self._kill_now()
+            self._note = "Basalt did not finish starting in three minutes."
+            raise EngineError(self._note)
+        return False
+
     def _wait_loaded(self, stop=None) -> None:
-        until, mark = time.monotonic() + self.START_WAIT, self._stops
-        while True:
-            health = self._get(self._port, "/health") or {}
-            alive = self._alive()
-            if self._stops != mark:  # looked at after the engine: a stop on purpose is nothing to report
-                raise Stopped("The model was unloaded while it was starting.")
-            if health.get("loaded"):
-                self._state, self._percent, self._used = "ready", 100, self.clock()
-                return
-            if isinstance(health.get("percent"), (int, float)):
-                self._percent = int(health["percent"])
-            if not alive:
-                self._forget()
-                self._note = "Basalt stopped while it was starting. Its own words are in basalt.log."
-                raise EngineError(self._note)
-            if time.monotonic() > until:
-                self._kill_now()
-                self._note = "Basalt did not finish starting in three minutes."
-                raise EngineError(self._note)
+        mark = self._stops
+        while not self._look(mark):
             if stop is not None and stop():
-                raise Stopped("given up")  # the start itself goes on: the next request finds it under way
+                # The start itself goes on. The next request finds it under way; with no next request the
+                # tick sees it through, so that the 30 minutes and the guard for games count for it too.
+                raise Stopped("given up")
             time.sleep(self.POLL)
 
     def ensure(self, stop=None, force: bool = False) -> None:
@@ -524,10 +560,13 @@ class Basalt:
             self._wait_loaded(stop)
 
     def _kill_now(self) -> None:
-        pid = self._pid
+        """Forget the engine and end its processes, if it still is the one this app started or adopted: the
+        pid of one that ended by itself may belong to any program by now, and is never killed."""
+        pid, proc, ours = self._pid, self._proc, self._alive()  # `proc` is held until after the kill
         self._forget()
-        if pid:
+        if pid and ours:
             self.kill(pid)
+        del proc
 
     def stop(self, why: str) -> bool:
         """Stop the engine: the card and the memory are free again. True when there was one to stop."""
@@ -540,7 +579,21 @@ class Basalt:
 
     def tick(self, busy: bool) -> bool:
         """Called every few seconds: stops the engine when nothing was asked of it for IDLE_STOP seconds.
-        `busy`: the app is in the middle of a reply."""
+        `busy`: the app is in the middle of a reply.
+
+        It also looks after an engine nobody waits for: one whose start was given up (the owner pressed Stop
+        while the model was starting) and one a closed app left running. Without that such an engine would
+        hold the card with no 30 minutes and no guard for games counting for it."""
+        if self._state != "ready" and self._starting.acquire(blocking=False):  # not while a request waits for it
+            try:
+                if self._state == "stopped" and not self._looked and self.data_dir and not self.problem():
+                    self._adopt()
+                if self._state == "starting":
+                    self._look(self._stops)
+            except EngineError:
+                pass  # stopped on purpose, died or never finished: _look left the note
+            finally:
+                self._starting.release()
         if busy or self._busy or self._state != "ready" or self.idle_seconds() < self.IDLE_STOP:
             return False
         return self.stop(f"unused for {int(self.IDLE_STOP // 60)} minutes")

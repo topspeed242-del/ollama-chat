@@ -69,6 +69,8 @@ in `freezes.log`). Document search, recall and the cloud model still use Ollama.
 ## Not in this repository
 
 `settings.json` (switches, folders, phone address), `chats/`, `backups/`, `index/` and logs stay on the PC.
+So do the files the app writes for Basalt (`basalt.json` holds the path of your model file, `basalt.pid`,
+`basalt.totals.json`, `basalt.log`, `freezes.log`).
 Your own Google sign-in file for the Gmail option (`google_client.json`) and its saved sign-in (`gmail_token.bin`)
 are also never part of the code: you make your own Google client (spec 019) and they stay on your PC.
 

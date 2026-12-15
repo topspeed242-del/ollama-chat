@@ -6,6 +6,7 @@ No test reaches a real engine: the stand-in is tests/fake_engine.py, on a port t
 Run from the app folder:  python -m unittest discover -s tests
 """
 import email.message
+import fnmatch
 import io
 import json
 import logging
@@ -272,7 +273,7 @@ class EngineBase(unittest.TestCase):
 
     def basalt(self, **conf) -> "engine.Basalt":
         b = engine.Basalt()
-        b.popen, b.kill, b.alive = self.host.popen, self.host.kill, self.host.alive
+        b.popen, b.kill, b.alive, b.born = self.host.popen, self.host.kill, self.host.alive, self.host.born
         b.free_memory = lambda: 16 * GB
         b.POLL, b.FREEZE = 0.02, 0.3
         b.configure(dict({"folder": self.folder, "model": self.model, "port": self.port, "dlls": "",
@@ -368,6 +369,131 @@ class ProcessTests(EngineBase):
             self.assertEqual(stranger.log["requests"], [])
         finally:
             stranger.stop()
+
+    # ---- the final review: a pid alone does not say whose process it is
+
+    def test_the_pid_file_says_when_the_engine_began(self):
+        self.b.ensure()
+        with open(os.path.join(self.root, "basalt.pid"), encoding="utf-8") as f:
+            left = json.load(f)
+        self.assertEqual(left["born"], self.host.born(left["pid"]))
+
+    def test_another_program_with_the_old_pid_is_not_adopted_and_never_killed(self):
+        """The PC went off with the engine loaded. After the restart the pid in the file belongs to another
+        program, and an engine that somebody else started answers on the port."""
+        self.b.ensure()
+        pid = next(iter(self.host.engines))
+        self.host.births[pid] += 500  # the same number, a program that began later
+        killed = []
+        later = self.basalt()
+        later.kill = lambda p: (killed.append(p), self.host.kill(p))
+        later.ensure()
+        self.assertEqual(self.host.started, 2)  # an engine of its own, on the next port
+        self.assertNotEqual(self.config()["server"]["port"], self.port)
+        self.assertTrue(later.stop("checked"))
+        self.assertNotIn(pid, killed)
+        self.assertIn(pid, self.host.engines)  # the other program still runs
+        self.b = later
+
+    def test_a_pid_file_that_does_not_say_when_is_not_trusted(self):
+        self.b.ensure()
+        path = os.path.join(self.root, "basalt.pid")
+        with open(path, encoding="utf-8") as f:
+            left = json.load(f)
+        del left["born"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(left, f)
+        later = self.basalt()
+        later.ensure()
+        self.assertEqual(self.host.started, 2)
+        self.b = later
+
+    def test_an_adopted_engine_whose_pid_changed_hands_is_not_killed(self):
+        self.b.ensure()
+        pid = next(iter(self.host.engines))
+        killed = []
+        later = self.basalt()
+        later.kill = lambda p: (killed.append(p), self.host.kill(p))
+        later.ensure()
+        self.assertEqual(self.host.started, 1)  # adopted
+        self.host.births[pid] += 500  # that engine ended and its number went to another program
+        later.stop("the owner pressed Unload")
+        self.assertEqual(killed, [])
+        self.assertEqual(later.state()["state"], "stopped")
+
+    def test_an_engine_that_ended_by_itself_is_not_killed_by_its_number(self):
+        self.b.ensure()
+        pid = next(iter(self.host.engines))
+        killed = []
+        self.b.kill = lambda p: (killed.append(p), self.host.kill(p))
+        self.host.kill(pid)  # it ended by itself: the number is free for any program
+        self.b.stop("the owner pressed Unload")
+        self.assertEqual(killed, [])
+        self.assertEqual(self.b.state()["state"], "stopped")
+
+    # ---- the final review: an engine nobody waits for is still looked after
+
+    def test_a_start_nobody_waits_for_is_finished_by_the_tick(self):
+        """The owner pressed Stop while the model was starting and wrote nothing more."""
+        self.host.engine["slow_start"] = 0.3
+        now = [1000.0]
+        self.b.clock = lambda: now[0]
+        with self.assertRaises(engine.Stopped):
+            self.b.ensure(stop=lambda: True)
+        self.assertEqual(self.b.state()["state"], "starting")
+        time.sleep(0.5)  # it finishes loading by itself
+        self.assertFalse(self.b.tick(False))
+        self.assertEqual(self.b.state()["state"], "ready")
+        self.assertTrue(self.b.ready())
+        now[0] += 1801
+        self.assertTrue(self.b.tick(False))  # and the 30 minutes count for it
+        self.assertEqual(self.host.engines, {})
+
+    def test_a_start_nobody_waits_for_that_dies_is_noticed_by_the_tick(self):
+        self.host.engine["slow_start"] = 5.0
+        with self.assertRaises(engine.Stopped):
+            self.b.ensure(stop=lambda: True)
+        self.host.stop_all()  # it died while loading
+        self.b.tick(False)
+        self.assertEqual(self.b.state()["state"], "stopped")
+        self.assertIn("basalt.log", self.b.state()["note"])
+
+    def test_a_start_nobody_waits_for_gets_no_more_than_its_three_minutes(self):
+        self.host.engine["slow_start"] = 60.0
+        self.b.START_WAIT = 0.2
+        with self.assertRaises(engine.Stopped):
+            self.b.ensure(stop=lambda: True)
+        time.sleep(0.3)
+        self.b.tick(False)
+        self.assertEqual(self.b.state()["state"], "stopped")
+        self.assertEqual(self.host.engines, {})
+        self.assertIn("three minutes", self.b.state()["note"])
+
+    def test_the_tick_leaves_a_start_alone_while_somebody_waits_for_it(self):
+        self.host.engine["slow_start"] = 0.4
+        thread = threading.Thread(target=self.b.ensure)
+        thread.start()
+        while thread.is_alive():
+            self.assertFalse(self.b.tick(False))
+            time.sleep(0.02)
+        thread.join()
+        self.assertTrue(self.b.ready())
+        self.assertEqual(self.host.started, 1)
+
+    def test_an_engine_left_running_is_found_by_the_tick(self):
+        """The app was killed and started again, and nobody writes a message: the engine left running is
+        still the app's to stop."""
+        self.b.ensure()
+        later = self.basalt()
+        now = [5000.0]
+        later.clock = lambda: now[0]
+        self.assertFalse(later.tick(False))
+        self.assertFalse(later.tick(False))
+        self.assertTrue(later.ready())
+        self.assertEqual(self.host.started, 1)
+        now[0] += 1801
+        self.assertTrue(later.tick(False))
+        self.assertEqual(self.host.engines, {})
 
     def test_stop_kills_it_and_removes_the_pid_file(self):
         self.b.ensure()
@@ -917,6 +1043,15 @@ class OllamaStaysTests(ServerBase):
         self.assertEqual(payload["model"], "slim:latest")
 
 
+class RepoTests(unittest.TestCase):
+    def test_the_files_the_engine_writes_stay_out_of_git(self):
+        """The final review: the engine's config file holds the path of the model on this PC."""
+        with open(os.path.join(os.path.dirname(HERE), ".gitignore"), encoding="utf-8") as f:
+            patterns = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+        for name in ("basalt.json", "basalt.pid", "basalt.totals.json", "basalt.log", "freezes.log"):
+            self.assertTrue(any(fnmatch.fnmatch(name, p) for p in patterns), name)
+
+
 class OfflineTests(unittest.TestCase):
     """On 15 Dec 2026 a test of this file reached the app's real "restart Ollama" step (the route it asked did
     not yet know Basalt) and the owner's Ollama was stopped and started four times. No test may stop or start a
@@ -1135,6 +1270,22 @@ class GuardTests(ServerBase):
         self.assertTrue(self.b.ready())
         self.assertTrue(server.engine_guard(lambda: True))
         self.assertFalse(self.b.ready())
+        self.assertEqual(self.host.engines, {})
+
+    def test_the_guard_finds_an_engine_left_running_before_any_request(self):
+        """The final review: the app was restarted with the model loaded and the owner starts a game without
+        writing first. The guard itself gives the engine layer its settings and finds the engine."""
+        again = engine.Basalt()  # the app after its restart: it knows nothing yet
+        again.popen, again.kill, again.alive, again.born = self.host.popen, self.host.kill, self.host.alive, self.host.born
+        again.POLL = 0.02
+        server.BASALT = again
+        server.engine_guard(lambda: False)
+        server.engine_guard(lambda: False)
+        self.assertTrue(again.ready())
+        self.assertEqual(self.host.started, 1)
+        again.clock = lambda: time.monotonic() + 61
+        self.assertFalse(server.engine_guard(lambda: True))
+        self.assertTrue(server.engine_guard(lambda: True))
         self.assertEqual(self.host.engines, {})
 
     def test_one_reading_is_not_enough(self):

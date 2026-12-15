@@ -13,6 +13,9 @@ backups/
 index/
 server.log
 *.log
+basalt.json
+basalt.pid
+basalt.totals.json
 
 # Libraries installed here (about 2 GB): reinstalled with pip, see README
 vendor/
