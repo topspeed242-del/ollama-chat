@@ -8,10 +8,9 @@ and nothing the page sends, and what comes back is cut and cleaned before the pa
 from __future__ import annotations
 
 import json
-import math
+import logging
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -22,7 +21,10 @@ PER_LIST = 5
 KEEP = 3600.0   # seconds an answer is kept
 AGAIN = 20.0    # seconds before "Check again", or a look after a failure, asks llmfit anew
 WAIT = 30       # seconds one call may take (a call takes about five)
+MOST = 10_000_000  # no PC has more of anything llmfit counts: a bigger number is not shown
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW: no console flashes up under pythonw
+
+log = logging.getLogger("ollama-chat")
 
 
 class Failed(Exception):
@@ -30,29 +32,60 @@ class Failed(Exception):
 
 
 def program() -> str | None:
-    """Where llmfit is: on the PATH, or in the user's own tools folder."""
-    found = shutil.which("llmfit")
-    if found:
-        return found
-    own = os.path.join(os.path.expanduser("~"), ".local", "bin", "llmfit.exe" if os.name == "nt" else "llmfit")
-    return own if os.path.isfile(own) else None
+    """Where llmfit is: in a folder of the PATH, or in the user's own tools folder.
+
+    Only the program itself counts, not a script of the same name, and never one in the folder the app was started
+    in or in a relative folder: Settings must not run a file that was merely put beside the app.
+    """
+    name = "llmfit.exe" if os.name == "nt" else "llmfit"
+    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    folders = [f.strip('"') for f in os.environ.get("PATH", "").split(os.pathsep)]
+    folders.append(os.path.join(os.path.expanduser("~"), ".local", "bin"))
+    for folder in folders:
+        if not os.path.isabs(folder) or os.path.normcase(os.path.abspath(folder)) == here:
+            continue
+        path = os.path.join(folder, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
 
 
 def command(exe: str, use: str) -> list[str]:
     return [exe, "recommend", "--json", "--use-case", use, "--min-fit", "good", "-n", str(PER_LIST)]
 
 
+def _end(child) -> None:
+    """End the program and all it started. A helper of it that hangs must not keep the look waiting."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW)
+        else:
+            child.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        child.communicate(timeout=3)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # something still holds its output: given up, never waited for without a limit
+
+
 def ask(exe: str, use: str) -> dict:
     """One call of llmfit: its best models for one use case, as it says them."""
     try:
-        done = subprocess.run(command(exe, use), capture_output=True, stdin=subprocess.DEVNULL, timeout=WAIT,
-                              creationflags=NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        child = subprocess.Popen(command(exe, use), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    except OSError as exc:
         raise Failed(type(exc).__name__) from exc
-    if done.returncode != 0:
-        raise Failed(f"llmfit ended with code {done.returncode}")
     try:
-        data = json.loads(done.stdout.decode("utf-8"))
+        out, _ = child.communicate(timeout=WAIT)
+    except subprocess.TimeoutExpired as exc:
+        _end(child)
+        raise Failed(f"no answer in {WAIT} seconds") from exc
+    if child.returncode != 0:
+        raise Failed(f"llmfit ended with code {child.returncode}")
+    try:
+        data = json.loads(out.decode("utf-8"))
     except ValueError as exc:
         raise Failed("llmfit did not answer in JSON") from exc
     if not isinstance(data, dict):
@@ -81,8 +114,8 @@ def _text(value, most: int) -> str:
 
 
 def _number(value, digits: int = 1) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MOST:
+        return None  # also NaN (no comparison holds), infinity, and an integer too big for a float
     return round(float(value), digits)
 
 
@@ -122,29 +155,41 @@ def _pc(data) -> dict | None:
             "vram_gb": _number(s.get("gpu_vram_gb"))}
 
 
-def _one(exe: str, use: str):
+def _one(exe: str, use: str) -> dict | None:
+    """One list and the PC as that call read it, or None when the call failed."""
     try:
-        return run(exe, use)
-    except Exception:  # noqa: BLE001 - a list that could not be read is an empty list, never a broken page
+        data = run(exe, use)
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            raise Failed("llmfit did not answer with a list of models")
+        return {"rows": _rows(data), "pc": _pc(data)}
+    except Exception as exc:  # noqa: BLE001 - a list that could not be read is a failed list, never a broken page
+        log.warning("llmfit, use case %s: %s", use, _text(str(exc), 200) or type(exc).__name__)
         return None
 
 
+def _whole(kept: dict) -> bool:
+    return not kept["error"] and all(rows is not None for rows in kept["lists"].values())
+
+
 def look(fresh: bool = False) -> dict:
-    """What llmfit says fits this PC: {"found", "error", "at", "pc", "lists"}, or {"found": False} without it."""
+    """What llmfit says fits this PC: {"found", "error", "at", "pc", "lists"}, or {"found": False} without it.
+
+    A list is its rows, or None when its call failed. Only a look in which every call answered is kept for the hour.
+    """
     global _kept
     with _lock:  # a second asker waits for the first and gets the answer it made
-        now = clock()
         if _kept is not None:
-            age = now - _kept["at"]
-            if age < AGAIN or (age < KEEP and not fresh and not _kept["error"]):
+            age = clock() - _kept["at"]
+            if age < AGAIN or (age < KEEP and not fresh and _whole(_kept)):
                 return _kept
         exe = find()
         if not exe:
             return {"found": False}
         with ThreadPoolExecutor(max_workers=len(USES)) as pool:
             answers = list(pool.map(lambda pair: _one(exe, pair[1]), USES))
-        said = [a for a in answers if isinstance(a, dict)]
-        _kept = {"found": True, "error": "" if said else "llmfit did not answer", "at": int(now),
-                 "pc": next((p for p in map(_pc, said) if p), None),
-                 "lists": {key: _rows(a) for (key, _use), a in zip(USES, answers)}}
+        said = [a for a in answers if a]
+        _kept = {"found": True, "error": "" if said else "llmfit did not answer",
+                 "at": int(clock()),  # counted from the end: calls that ran out of time are not asked again at once
+                 "pc": next((a["pc"] for a in said if a["pc"]), None),
+                 "lists": {key: a["rows"] if a else None for (key, _use), a in zip(USES, answers)}}
         return _kept

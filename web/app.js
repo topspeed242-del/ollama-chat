@@ -4083,6 +4083,7 @@
     $("enginePick").addEventListener("change", async () => {  // spec 043
       await changeEngine($("enginePick").value);
       fillAppSettings();  // as saved: the old engine if it could not be changed
+      renderFits();  // spec 044: its note names the engine
     });
     for (const r of ui.fits.seg.querySelectorAll('input[name="fitsUse"]')) {  // spec 044
       r.addEventListener("change", () => { if (r.checked) { state.fitsUse = r.value; renderFits(); } });
@@ -4104,8 +4105,9 @@
       : null);
     const lists = {};
     for (const use of FIT_USES) {
-      const rows = data.found === true && data.lists && Array.isArray(data.lists[use]) ? data.lists[use] : [];
-      lists[use] = rows.map(row).filter(Boolean).slice(0, 5);
+      const rows = data.found === true && data.lists ? data.lists[use] : [];
+      // null: the call for this list failed, which is not the same as "nothing fits"
+      lists[use] = rows === null ? null : (Array.isArray(rows) ? rows : []).map(row).filter(Boolean).slice(0, 5);
     }
     if (data.found !== true) return { found: false, error: "", pc: null, lists };
     const pc = data.pc && typeof data.pc === "object"
@@ -4143,11 +4145,13 @@
     at.pc.hidden = !at.pc.textContent;
     at.seg.hidden = !ok;
     for (const r of at.seg.querySelectorAll('input[name="fitsUse"]')) r.checked = r.value === state.fitsUse;
-    const rows = ok ? (f.lists[state.fitsUse] || []).map(fitRow) : [];
+    const list = ok ? f.lists[state.fitsUse] : [];
+    const rows = (list || []).map(fitRow);
     let none = "";
     if (!f) none = busy ? "Asking llmfit. This takes about five seconds." : "";
     else if (!f.found) none = "llmfit is not on this PC. It is a free program that says which open models a PC can run: github.com/AlexsJones/llmfit";
     else if (f.error) none = f.error + ".";
+    else if (list === null) none = "llmfit did not answer.";  // this list only: the others stay
     else if (!rows.length) none = "Nothing in llmfit's list fits.";
     at.list.replaceChildren(...(none ? [el("div", "fit-none", none)] : rows));
     at.note.textContent = ok ? fitsNote() : "";

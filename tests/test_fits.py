@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -133,16 +134,44 @@ class LookTests(Look):
         self.replies["reasoning"] = fits.Failed("no answer in 30 seconds")
         got = fits.look()
         self.assertEqual(got["error"], "")
-        self.assertEqual(got["lists"]["thinker"], [])
+        self.assertIsNone(got["lists"]["thinker"], "a failed list is not an empty list: the page says which it is")
         self.assertEqual(len(got["lists"]["coder"]), 1)
         self.assertEqual(got["pc"]["cpu"], "AMD Ryzen 7 9800X3D")
+
+    def test_a_look_with_a_failed_list_is_not_kept_for_the_hour(self):
+        self.replies["reasoning"] = fits.Failed("no answer in 30 seconds")
+        fits.look()
+        self.now += 19
+        fits.look()
+        self.assertEqual(len(self.calls), 3, "not asked on every look")
+        self.replies["reasoning"] = answer(model("x/Thinker-9B"))
+        self.now += 2
+        got = fits.look()  # the phone has no "Check again": opening Settings again is its retry
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(got["lists"]["thinker"][0]["name"], "Thinker-9B")
+
+    def test_an_answer_without_a_list_of_models_is_a_failed_list(self):
+        self.replies["general"] = {}
+        self.replies["coding"] = {"error": "no models", "system": SYSTEM}
+        self.replies["reasoning"] = {"models": "none", "system": SYSTEM}
+        got = fits.look()
+        self.assertEqual(got["lists"], {"everyday": None, "coder": None, "thinker": None})
+        self.assertEqual(got["error"], "llmfit did not answer")
+
+    def test_a_failed_call_is_written_down(self):
+        self.replies["coding"] = fits.Failed("llmfit ended with code 2")
+        with self.assertLogs("ollama-chat", level="WARNING") as logged:
+            fits.look()
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn("coding", logged.output[0])
+        self.assertIn("llmfit ended with code 2", logged.output[0])
 
     def test_when_every_call_fails_it_says_so_and_asks_again_soon(self):
         for use in self.replies:
             self.replies[use] = fits.Failed("no answer in 30 seconds")
         got = fits.look()
         self.assertEqual(got, {"found": True, "error": "llmfit did not answer", "at": 1_000_000, "pc": None,
-                               "lists": {"everyday": [], "coder": [], "thinker": []}})
+                               "lists": {"everyday": None, "coder": None, "thinker": None}})
         self.now += 19
         fits.look()
         self.assertEqual(len(self.calls), 3, "not asked on every look")
@@ -150,9 +179,26 @@ class LookTests(Look):
         fits.look()
         self.assertEqual(len(self.calls), 6, "an error is not kept for the hour")
 
+    def test_calls_that_ran_out_of_time_are_not_asked_again_at_once(self):
+        def slow(exe, use):  # each call waits its 30 seconds and gives up: the clock moves while the look runs
+            self.calls.append((exe, use))
+            self.now += 31
+            raise fits.Failed("no answer in 30 seconds")
+
+        with mock.patch.object(fits, "run", slow):
+            fits.look()
+            fits.look()  # a second window that waited for the first
+            self.assertEqual(len(self.calls), 3, "the failure counts from its end")
+
     def test_a_stand_in_that_breaks_in_another_way_is_a_failed_list_too(self):
         self.replies["general"] = RuntimeError("odd")
-        self.assertEqual(fits.look()["lists"]["everyday"], [])
+        self.assertIsNone(fits.look()["lists"]["everyday"])
+
+    def test_numbers_no_pc_has_are_left_out(self):
+        self.replies["coding"] = answer(model("x/Huge", estimated_tps=10 ** 400, effective_context_length=1e308,
+                                              memory_required_gb=10 ** 9, params_b=10 ** 400, parameter_count=None))
+        row = fits.look()["lists"]["coder"][0]  # a number too big for a float must not break the look
+        self.assertEqual((row["speed"], row["context"], row["needs_gb"], row["size"]), (None, None, None, ""))
 
     def test_odd_data_is_left_out(self):
         self.replies["coding"] = answer(
@@ -166,11 +212,11 @@ class LookTests(Look):
         self.assertEqual(rows[0], {"name": "No-Numbers", "by": "x", "size": "", "kind": "", "needs_gb": None,
                                    "context": None, "speed": None, "fit": "", "where": "", "here": False})
         self.assertEqual((rows[1]["needs_gb"], rows[1]["speed"]), (None, None))
-        self.replies["general"] = {"models": "none", "system": "a pc"}
+        self.replies["general"] = {"models": [], "system": "a pc"}
         self.replies["reasoning"] = ["not", "a", "dict"]
         self.now += 4000
         got = fits.look()
-        self.assertEqual((got["lists"]["everyday"], got["lists"]["thinker"]), ([], []))
+        self.assertEqual((got["lists"]["everyday"], got["lists"]["thinker"]), ([], None))
 
     def test_codes_are_read_when_the_labels_are_gone(self):
         self.replies["coding"] = answer(model(fit_label=None, fit_level="perfect", run_mode_label=None,
@@ -220,25 +266,45 @@ class LookTests(Look):
         self.assertEqual(got[0], got[1])
 
 
+class Child:
+    """A stand-in for the started program: it says `out`, or says nothing for the first `silent` waits."""
+
+    pid = 4242
+
+    def __init__(self, out=b"{}", code=0, silent=0):
+        self.out, self.returncode, self.silent, self.waits, self.killed = out, code, silent, [], False
+
+    def communicate(self, timeout=None):
+        self.waits.append(timeout)
+        if self.silent:
+            self.silent -= 1
+            raise subprocess.TimeoutExpired("llmfit", timeout)
+        return self.out, None
+
+    def kill(self):
+        self.killed = True
+
+
 class AskTests(unittest.TestCase):
-    """The one place the program is started. subprocess.run is a stand-in here."""
+    """The one place the program is started. subprocess.Popen is a stand-in here."""
 
     def ask(self, **result):
-        done = mock.Mock(returncode=result.get("code", 0), stdout=result.get("out", b"{}"), stderr=b"")
-        with mock.patch.object(fits.subprocess, "run", return_value=done) as run:
+        child = Child(result.get("out", b'{"models": []}'), result.get("code", 0))
+        with mock.patch.object(fits.subprocess, "Popen", return_value=child) as start:
             try:
-                return fits.ask("C:/tools/llmfit.exe", "coding"), run
+                return fits.ask("C:/tools/llmfit.exe", "coding"), start, child
             except fits.Failed as exc:
-                return exc, run
+                return exc, start, child
 
     def test_how_the_program_is_started(self):
-        got, run = self.ask(out=json.dumps(answer(model())).encode())
+        got, start, child = self.ask(out=json.dumps(answer(model())).encode())
         self.assertEqual(got["models"][0]["provider"], "Alibaba")
-        (args,), kwargs = run.call_args
+        (args,), kwargs = start.call_args
         self.assertEqual(args, fits.command("C:/tools/llmfit.exe", "coding"))
-        self.assertEqual(kwargs["timeout"], 30)
+        self.assertEqual(child.waits, [30])
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertIs(kwargs["capture_output"], True)
+        self.assertIs(kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
         self.assertNotIn("shell", kwargs)
         self.assertEqual(kwargs["creationflags"], 0x08000000 if os.name == "nt" else 0)
 
@@ -250,26 +316,73 @@ class AskTests(unittest.TestCase):
         self.assertIsInstance(self.ask(out=b"[1, 2]")[0], fits.Failed)
         self.assertIsInstance(self.ask(out=b"\xff\xfe")[0], fits.Failed)
 
-    def test_no_answer_in_time_is_a_failure(self):
-        for broke in (subprocess.TimeoutExpired("llmfit", 30), FileNotFoundError("gone"), PermissionError("no")):
-            with mock.patch.object(fits.subprocess, "run", side_effect=broke):
+    def test_a_program_that_cannot_be_started_is_a_failure(self):
+        for broke in (FileNotFoundError("gone"), PermissionError("no")):
+            with mock.patch.object(fits.subprocess, "Popen", side_effect=broke):
                 with self.assertRaises(fits.Failed):
                     fits.ask("C:/tools/llmfit.exe", "coding")
 
+    def test_a_program_that_does_not_answer_is_ended_with_all_it_started(self):
+        for silent, waits in ((1, [30, 3]), (2, [30, 3])):  # 2: a helper it started still holds its output
+            child = Child(silent=silent)
+            done = mock.Mock(returncode=0)
+            with mock.patch.object(fits.subprocess, "Popen", return_value=child), \
+                    mock.patch.object(fits.subprocess, "run", return_value=done) as run:
+                with self.assertRaises(fits.Failed):
+                    fits.ask("C:/tools/llmfit.exe", "coding")
+            self.assertEqual(child.waits, waits, "never waited for without a limit")
+            if os.name == "nt":
+                (args,), kwargs = run.call_args
+                self.assertEqual(args, ["taskkill", "/PID", "4242", "/T", "/F"])
+                self.assertEqual(kwargs["creationflags"], 0x08000000)
+                self.assertTrue(kwargs["timeout"])
+            else:
+                self.assertTrue(child.killed)
+
 
 class ProgramTests(unittest.TestCase):
+    NAME = "llmfit.exe" if os.name == "nt" else "llmfit"
+
+    def folder(self, *names):
+        made = tempfile.mkdtemp(prefix="fits_")
+        self.addCleanup(lambda: [os.remove(os.path.join(made, n)) for n in os.listdir(made)] and None or os.rmdir(made))
+        for name in names:
+            path = os.path.join(made, name)
+            with open(path, "wb") as f:
+                f.write(b"")
+            os.chmod(path, 0o755)
+        return made
+
+    def program(self, path, home="", cwd=None):
+        with mock.patch.dict(fits.os.environ, {"PATH": os.pathsep.join(path)}), \
+                mock.patch.object(fits.os.path, "expanduser", lambda p: home or self.folder()), \
+                mock.patch.object(fits.os, "getcwd", lambda: cwd or self.folder()):
+            return fits.program()
+
     def test_the_program_on_the_path_is_used(self):
-        with mock.patch.object(fits.shutil, "which", lambda name: "C:/on/path/llmfit.exe" if name == "llmfit" else None):
-            self.assertEqual(fits.program(), "C:/on/path/llmfit.exe")
+        empty, there = self.folder(), self.folder(self.NAME)
+        self.assertEqual(self.program([empty, there]), os.path.join(there, self.NAME))
 
     def test_the_users_own_tools_folder_is_looked_in_too(self):
-        home = os.path.join(os.path.expanduser("~"), ".local", "bin")
-        there = os.path.join(home, "llmfit.exe" if os.name == "nt" else "llmfit")
-        with mock.patch.object(fits.shutil, "which", lambda name: None):
-            with mock.patch.object(fits.os.path, "isfile", lambda p: p == there):
-                self.assertEqual(fits.program(), there)
-            with mock.patch.object(fits.os.path, "isfile", lambda p: False):
-                self.assertIsNone(fits.program())
+        home = self.folder()
+        tools = os.path.join(home, ".local", "bin")
+        os.makedirs(tools)
+        self.addCleanup(lambda: (os.remove(os.path.join(tools, self.NAME)), os.rmdir(tools),
+                                 os.rmdir(os.path.join(home, ".local"))))
+        self.assertIsNone(self.program([self.folder()], home=home))
+        with open(os.path.join(tools, self.NAME), "wb") as f:
+            f.write(b"")
+        os.chmod(os.path.join(tools, self.NAME), 0o755)
+        self.assertEqual(self.program([self.folder()], home=home), os.path.join(tools, self.NAME))
+
+    def test_a_file_in_the_folder_the_app_was_started_in_is_never_run(self):
+        here, there = self.folder(self.NAME, "llmfit.cmd", "llmfit.bat"), self.folder(self.NAME)
+        self.assertIsNone(self.program([here, ".", ""], cwd=here), "the app's own folder and relative folders are skipped")
+        self.assertEqual(self.program([".", here, there], cwd=here), os.path.join(there, self.NAME))
+
+    def test_only_the_program_itself_counts(self):
+        scripts = self.folder("llmfit.cmd", "llmfit.bat", "llmfit.txt")
+        self.assertIsNone(self.program([scripts]) if os.name == "nt" else None)
 
 
 class Page(server.Handler):

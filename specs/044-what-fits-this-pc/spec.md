@@ -28,11 +28,17 @@ in the app's Settings, filled from `llmfit recommend --json`, was meant: "yes th
 - **FR-5 Kept for an hour.** The server asks llmfit once (three calls side by side, about five seconds) and
   keeps the answer for an hour. "Check again" asks anew, at the earliest 20 seconds after the last look.
 - **FR-6 Without llmfit.** When the program is not on this PC the part says so in one line and names the
-  project. Nothing else changes, and the app never installs it.
+  project. Nothing else changes, and the app never installs it. The program is looked for in the folders of
+  the PATH and in the user's own tools folder; only the program itself counts, never a script of the same name
+  and never a file in the folder the app was started in.
 - **FR-7 When llmfit fails.** No answer in 30 seconds, an error or an answer that is not what was expected: the
-  part says "llmfit did not answer" and "Check again" stays. One list failing leaves the other two.
+  part says "llmfit did not answer" and "Check again" stays. One list failing leaves the other two: the failed
+  list says "llmfit did not answer" in its place (not "nothing fits"), and a look with a failed list is asked
+  again at the next look after 20 seconds, not kept for the hour. A call that runs out of time is ended with
+  every program it started, and is never waited for without a limit.
 - **FR-8 What comes back is data.** Names and numbers from llmfit are cut to a sensible length, shown as plain
-  text and never run or opened. The app passes llmfit nothing from a chat and nothing the page sends.
+  text and never run or opened. A number no PC has (above ten million, or not a number) is left out. The app
+  passes llmfit nothing from a chat and nothing the page sends.
 - **FR-9 From the phone.** The list can be read from another device. "Check again" works only at the PC.
 
 ## Edge cases

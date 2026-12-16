@@ -2066,6 +2066,8 @@ test("044: only a sensible answer of the server becomes the list", () => {
   assert.deepEqual(got.lists.everyday, []);
   assert.deepEqual(got.lists.coder.map((r) => r.name), ["Odd", "M0", "M1", "M2", "M3"], "rows without a name are left out, five at most");
   assert.deepEqual(got.lists.coder[0], { name: "Odd", by: "", size: "", kind: "", needs: null, context: null, speed: null, here: false });
+  const part = q.fitsOf(fitAnswer({ lists: { everyday: null, coder: [FIT_ROW] } }));  // the call for Everyday failed
+  assert.deepEqual([part.lists.everyday, part.lists.coder.length, part.lists.thinker], [null, 1, []], "a failed list is not an empty list");
 });
 
 test("044: the PC in one line", () => {
@@ -2138,6 +2140,14 @@ test("044: without llmfit, after an error, while it asks, and from the phone", (
   p.q.renderFits();
   assert.deepEqual(fitTexts(p), ["fit-none: llmfit did not answer."]);
   assert.deepEqual([at.seg.hidden, at.note.hidden, at.again.hidden], [true, true, false]);
+  p.state.fits = p.q.fitsOf(fitAnswer({ lists: { everyday: null, coder: [FIT_ROW], thinker: [] } }));  // one call failed
+  p.q.renderFits();
+  assert.deepEqual(fitTexts(p), ["fit-none: llmfit did not answer."], "not: nothing fits");
+  assert.deepEqual([at.pc.hidden, at.seg.hidden, at.note.hidden, at.again.hidden], [false, false, false, false], "the other lists stay");
+  p.state.fitsUse = "coder";
+  p.q.renderFits();
+  assert.deepEqual(fitTexts(p), ["fit-row: Qwen2.5-Coder-14B-Instruct-AWQ"]);
+  p.state.fitsUse = "everyday";
   p.state.fits = p.q.fitsOf(fitAnswer());
   p.state.fitsBusy = true;  // Check again was pressed: the list stays while llmfit is asked
   p.q.renderFits();
@@ -2161,6 +2171,8 @@ test("044: opening Settings reads the list; Check again asks llmfit anew", async
   assert.ok(/fillAppSettings\(\);[^\n]*\n\s*loadFits\(false\);/.test(grabFunction("openSettings")), "asked when Settings opens, not when the page loads");
   assert.equal((SRC.match(/loadFits\(false\)/g) || []).length, 1, "and nowhere else");
   assert.ok(/ui\.fits\.again\.addEventListener\("click", \(\) => loadFits\(true\)\)/.test(SRC), "the button asks anew");
+  assert.ok(/r\.addEventListener\("change", \(\) => \{ if \(r\.checked\) \{ state\.fitsUse = r\.value; renderFits\(\); \} \}\)/.test(SRC), "the switch shows the other list");
+  assert.ok(/await changeEngine\(\$\("enginePick"\)\.value\);\s*fillAppSettings\(\);[^\n]*\n\s*renderFits\(\);/.test(SRC), "the note follows the engine when it is changed in Settings");
 });
 
 test("044: a look that is still running is not started twice, and a failed read says so", async () => {
