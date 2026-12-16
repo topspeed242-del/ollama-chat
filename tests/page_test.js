@@ -75,7 +75,8 @@ const FUNCTIONS = ["generate", "settle", "makeRoom", "takeOut", "compactChat", "
   "pinText", "selectionMoved", "unpin", "pinsSection", "leftOutList", "copyBrief", "readyLine", "changeAppSetting",
   "takeSaved", "nightLine", "mergeChoices", "mergeWith", "noteBy", "handoffCard", "planList",
   "engineTrouble", "engineNotice", "useOllama", "startAnyway", "lowMemoryText", "changeEngine",  // spec 043
-  "thoughts", "keepLost", "takeLost"];  // 43.4
+  "thoughts", "keepLost", "takeLost",  // 43.4
+  "interruptForQueued", "sendNow"];  // spec 045
 // (toClipboard is the page's clipboard helper; the stand-in above records what was copied)
 const CONSTS = ["noteChoices", "PIN_CHARS", "pinClean", "linkContext", "UNSURE", "poolOn", "poolKeyed", "remembered", "CARRY_ON_NOTE", "GO_ON", "handoffOutline", "TOO_FULL", "parentOf", "modeTitle"];
 const found = [], PARTS = [];
@@ -97,6 +98,7 @@ const PRELUDE = `
   const saveChat = (chat) => hooks.saveChat(chat);
   const toast = (text, action) => hooks.toast(text, action);
   const renderThread = (opts) => hooks.renderThread(opts || {});
+  const drawQueued = () => hooks.drawQueued();
   const showNotice = (text, action) => hooks.notice(text, action);
   const copyText = async (text) => hooks.copy(text);
   const toClipboard = async (text) => { hooks.copy(text); return true; };
@@ -157,6 +159,7 @@ function makePage(o = {}) {
     notice: (text, action) => { page.notices.push(text); if (action) page.noticeActions.push(action); },
     note: (text, bad) => { page.notes.push({ text, bad: !!bad }); },
     renderThread: (opts) => { page.renders.push(opts); return []; },
+    drawQueued: () => { page.drawn = (page.drawn || 0) + 1; },
     stuckOptions: () => [],
     copy: (text) => { page.copied = text; },
   };
@@ -1691,7 +1694,162 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "44";/.test(SRC), "the page says version 44");
+  assert.ok(/const PAGE_VERSION = "45";/.test(SRC), "the page says version 45");
+});
+
+// ---- 045: Send now stops the reply and sends the waiting message at once
+// A model that writes until it is stopped; from the second reply on it answers.
+function writesUntilStopped(words, then) {
+  let n = 0;
+  return async (chat, msg, view, signal) => {
+    if (++n > 1) { if (then) then(chat, msg); msg.content = "reply " + n; return { used: 0 }; }
+    Object.assign(msg, words);
+    await new Promise((go) => signal.addEventListener("abort", go, { once: true }));
+    return { used: 0, aborted: true };
+  };
+}
+function working(words, then, hooks) {
+  const p = makePage({ hooks: Object.assign({ streamReply: writesUntilStopped(words, then) }, hooks) });
+  p.state.chat = { id: "c1", title: "t", model: "m", messages: [user("the task")] };
+  p.startReply(p.state.chat);
+  return p;
+}
+const settled = (p, n) => until(() => !p.state.gen && !p.state.busy && p.streamed === n, n + " replies");
+
+test("045: Send now stops the answer, keeps its words and sends the message at once", async () => {
+  let asked = null;
+  const p = working({ content: "half an ans" }, (chat) => { asked = chat.messages.map((m) => p.wire(m).content); });
+  await until(() => p.streamed === 1, "the first reply");
+  p.els.input.value = "use blue";
+  assert.equal(p.sendNow(), true);
+  await settled(p, 2);
+  assert.deepEqual(contents(p.state.chat), ["the task", "half an ans", "use blue", "reply 2"]);
+  assert.equal(p.state.chat.messages[1].stopped, true);
+  assert.equal(p.state.chat.messages[2].mid, true, "the task goes on");
+  assert.match(asked[2], /^\[Written while you were working\..*\]\nuse blue$/);
+  assert.equal(p.queued.length, 0);
+  assert.equal(p.els.input.value, "");
+});
+
+test("045: Send now on a waiting message takes the other waiting ones along, not the words in the box", async () => {
+  const p = working({ content: "half" });
+  await until(() => p.streamed === 1, "the first reply");
+  p.els.input.value = "one"; p.queueMessage();
+  p.els.input.value = "two"; p.queueMessage();
+  p.els.input.value = "still writing";
+  p.interruptForQueued();
+  p.interruptForQueued();  // a double click
+  await settled(p, 2);
+  assert.deepEqual(contents(p.state.chat), ["the task", "half", "one", "two", "reply 2"]);
+  assert.equal(p.els.input.value, "still writing");
+});
+
+test("045: what the model had thought before Send now is kept with the next reply", async () => {
+  const p = working({ thinking: "let me see" });
+  await until(() => p.streamed === 1, "the first reply");
+  p.els.input.value = "one"; p.queueMessage();
+  p.els.input.value = "two"; p.sendNow();
+  await settled(p, 2);
+  assert.deepEqual(contents(p.state.chat), ["the task", "one", "two", "reply 2"]);
+  assert.deepEqual(p.state.chat.messages[3].earlier, ["let me see"]);
+});
+
+test("045: Send now does not wait for the summary after the stopped reply", async () => {
+  const server = summaries();
+  const p = makePage({ room: SMALL_ROOM, hooks: { api: server.api, streamReply: writesUntilStopped({ content: "half" }) } });
+  const chat = fullishChat();
+  p.state.chat = chat;
+  p.startReply(chat);
+  await until(() => p.streamed === 1, "the first reply");
+  p.els.input.value = "B";
+  p.sendNow();
+  await until(() => p.streamed === 2, "the second reply, with no summary answered");
+  assert.equal(chat.messages[chat.messages.length - 2].content === "B" || contents(chat).includes("B"), true);
+});
+
+test("045: Send now during a step stops the step and sends the message", async () => {
+  let n = 0, stopped = false;
+  const p = makePage({ hooks: { access: true,
+    streamReply: async (chat, msg) => {
+      if (++n === 1) msg.tool_calls = [{ name: "run_command", arguments: {} }]; else msg.content = "done";
+      return { used: 0 };
+    },
+    runTool: (chat, call, row, signal) => new Promise((go) => signal.addEventListener("abort", () => {
+      stopped = true;
+      go({ ok: false, cancelled: true, label: "Stopped", content: "The user stopped this step." });
+    })) } });
+  p.hooks.renderThread = () => [];
+  p.state.chat = { id: "c1", title: "t", model: "m", messages: [user("the task")] };
+  p.startReply(p.state.chat);
+  await until(() => p.streamed === 1 && p.state.chat.messages.length === 2, "the step runs");
+  await tick();
+  p.els.input.value = "other file";
+  p.sendNow();
+  await settled(p, 2);
+  assert.ok(stopped);
+  assert.deepEqual(p.state.chat.messages.map((m) => m.role), ["user", "assistant", "tool", "user", "assistant"]);
+  assert.equal(p.state.chat.messages[3].mid, true);
+});
+
+test("045: after a complete answer the message is an ordinary new one, and nothing waiting means nothing happens", async () => {
+  const p = makePage();
+  p.state.chat = { id: "c1", title: "t", model: "m", messages: [user("a"), bot("b")] };
+  p.state.busy = true;
+  p.interruptForQueued();
+  assert.equal(p.sendNow(), false);
+  assert.equal(p.streamed, 0);
+  p.els.input.value = "c";
+  p.queueMessage();
+  p.state.busy = false;  // the reply ended by itself; its summary may still be under way
+  p.interruptForQueued();
+  await settled(p, 1);
+  assert.deepEqual(contents(p.state.chat), ["a", "b", "c", "An answer."]);
+  assert.ok(!p.state.chat.messages[2].mid);
+});
+
+test("045: a waiting message is drawn without redrawing the chat, so the answer being written stays in view", async () => {
+  const p = working({ content: "half" });
+  await until(() => p.streamed === 1, "the first reply");
+  const before = p.renders.length;
+  p.els.input.value = "one"; p.queueMessage();
+  p.els.input.value = "two"; p.queueMessage();
+  p.cancelQueued(p.queued[1]);
+  assert.equal(p.renders.length, before, "the whole chat was drawn again");
+  assert.equal(p.drawn, 3);
+  p.interruptForQueued();
+  assert.equal(p.drawn, 4);
+  await settled(p, 2);
+});
+
+test("045: the waiting messages move to the end, each drawn once", () => {
+  const kids = [], mine = { id: "c1" };
+  const node = (text) => ({ text, classList: { add() {} }, append() {}, remove() { kids.splice(kids.indexOf(this), 1); } });
+  const els = { messages: { append: (n) => kids.push(n), querySelectorAll: () => kids.filter((k) => k.waiting) } };
+  const draw = new Function("env", "const { state, els, queued, userNode, el, cancelQueued, interruptForQueued, nearEnd, scrollToEnd } = env;"
+    + grabFunction("drawQueued") + "\nreturn drawQueued;")({ state: { chat: mine }, els,
+    queued: [{ chat: "c1", msg: "one" }, { chat: "c2", msg: "other" }, { chat: "c1", msg: "two" }],
+    userNode: (m) => Object.assign(node(m), { waiting: true }), el: () => ({ append() {}, addEventListener() {} }),
+    cancelQueued() {}, interruptForQueued() {}, nearEnd: () => true, scrollToEnd() {} });
+  draw();
+  kids.push(node("the answer being written"));
+  draw();
+  assert.deepEqual(kids.map((k) => k.text), ["the answer being written", "one", "two"]);
+});
+
+test("045: the box shows Send now only while it works and holds something", () => {
+  const run = new Function("state", "els", "recorder", grabFunction("updateSend") + "\nupdateSend();");
+  const shown = (busy, value, more = {}) => {
+    const b = () => ({ setAttribute() {}, classList: { toggle() {}, remove() {} } });
+    const els = { input: { value }, send: b(), sendText: {}, sendNow: { hidden: null } };
+    run(Object.assign({ busy, pending: [], pendingFiles: [], pendingAnswer: null }, more), els, { active: !!more.rec });
+    return !els.sendNow.hidden;
+  };
+  assert.equal(shown(true, "x"), true);
+  assert.equal(shown(true, "", { pending: ["IMG"] }), true);
+  assert.equal(shown(true, ""), false);
+  assert.equal(shown(false, "x"), false);
+  assert.equal(shown(true, "x", { pendingAnswer() {} }), false);
+  assert.equal(shown(true, "x", { rec: true }), false);
 });
 
 // ---- 43.1: reading has its own moving mark, so it does not look like thinking

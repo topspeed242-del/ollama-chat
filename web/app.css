@@ -470,6 +470,8 @@ button { cursor: pointer; }
 }
 .ghost:hover { background: var(--press); color: var(--text); }
 .ghost.strong { color: var(--accent); font-weight: 600; }
+.send-now { flex: none; white-space: nowrap; }
+.send-now[hidden] { display: none; }
 
 /* Send: words on a phone; on a wider window a round arrow (a square while it can stop) */
 .send-go, .send-stop { display: none; }

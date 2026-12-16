@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "44";
+  const PAGE_VERSION = "45";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -157,7 +157,7 @@
     app: $("app"), list: $("chatList"), sideFoot: $("sideFoot"), sideMem: $("sideMem"), scrim: $("scrim"),
     title: $("chatTitle"), model: $("modelPick"), status: $("status"), statusText: $("statusText"),
     thread: $("thread"), messages: $("messages"), notice: $("notice"), planCard: $("planCard"), workingBar: $("workingBar"),
-    form: $("composer"), input: $("input"), send: $("sendBtn"), attach: $("attachBtn"), file: $("fileInput"),
+    form: $("composer"), input: $("input"), send: $("sendBtn"), sendNow: $("sendNowBtn"), attach: $("attachBtn"), file: $("fileInput"),
     folderBtn: $("folderBtn"), chatFolders: $("chatFolders"),
     pending: $("attachments"), thinkWrap: $("thinkWrap"), think: $("thinkToggle"), effort: $("effortPick"), toast: $("toast"),
     accessBtn: $("accessBtn"), accessChip: $("accessChip"), dialog: $("accessDialog"),
@@ -545,6 +545,7 @@
   }
 
   function updateSend() {
+    els.sendNow.hidden = true;  // spec 045: only while it works and the box holds something, see below
     // The words sit in their own span: on a wide window the button shows an arrow (or a square for Stop).
     const say = (text) => { els.sendText.textContent = text; els.send.setAttribute("aria-label", text); els.send.title = text; };
     if (recorder.active) {  // while listening, Send means: stop listening and send what was said
@@ -557,6 +558,7 @@
     // Spec 024: while it works, words in the box make the button "Send": the message joins at the next step.
     const adding = state.busy && !answering && (!!els.input.value.trim() || !!state.pending.length || !!state.pendingFiles.length);
     say(answering ? "Answer" : adding ? "Send" : state.busy ? "Stop" : "Send");
+    els.sendNow.hidden = !adding;
     els.send.classList.toggle("stop", state.busy && !answering && !adding);
     els.send.disabled = !state.busy && !els.input.value.trim() && !state.pending.length && !state.pendingFiles.length;
   }
@@ -4498,7 +4500,8 @@
     if (!lost || typeof lost.n !== "number") return null;
     const n = chat.messages.length, last = chat.messages[n - 1];
     const texts = thoughts(lost.texts);
-    const same = n <= lost.n || (n === lost.n + 1 && !!last && last.resume === true);
+    const same = n <= lost.n || (n === lost.n + 1 && !!last && last.resume === true)
+      || chat.messages.slice(lost.n).every((m) => m.mid === true);  // spec 045: Send now, the task goes on
     return texts.length && same ? texts : null;
   }
 
@@ -5324,6 +5327,34 @@
   }
 
   // Draws the open chat. Returns the step rows that have no result yet (the last message's tool calls).
+  // Spec 024: the messages that wait, at the end of the chat. Drawn on their own (spec 045): drawing the whole
+  // chat again took the answer being written, and the card of a running step, off the screen.
+  function drawQueued() {
+    const stick = nearEnd();
+    for (const old of [...els.messages.querySelectorAll(".msg.queued")]) old.remove();
+    if (!state.chat) return;
+    for (const q of queued.filter((x) => x.chat === state.chat.id)) {
+      const node = userNode(q.msg);
+      node.classList.add("queued");
+      const note = el("div", "queued-note");
+      const cancel = el("button", "cp-link", "Cancel");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => cancelQueued(q));
+      if (q.now) {  // spec 045: the reply is being stopped for it
+        note.append(el("span", null, "Sending now"), cancel);
+      } else {
+        const now = el("button", "cp-link", "Send now");
+        now.type = "button";
+        now.title = "Stops the reply and sends this now";
+        now.addEventListener("click", interruptForQueued);
+        note.append(el("span", null, "Sends at the next step"), now, cancel);
+      }
+      node.append(note);
+      els.messages.append(node);
+    }
+    if (stick) scrollToEnd();
+  }
+
   function renderThread(opts = {}) {
     renderMeter();
     renderMode();
@@ -5367,17 +5398,7 @@
         });
       }
     });
-    for (const q of queued.filter((x) => x.chat === chat.id)) {  // spec 024
-      const node = userNode(q.msg);
-      node.classList.add("queued");
-      const note = el("div", "queued-note");
-      const cancel = el("button", "cp-link", "Cancel");
-      cancel.type = "button";
-      cancel.addEventListener("click", () => cancelQueued(q));
-      note.append(el("span", null, "Sends at the next step"), cancel);
-      node.append(note);
-      els.messages.append(node);
-    }
+    drawQueued();
     const last = chat.messages[n - 1];
     const unfinished = last.role !== "assistant" || (last.tool_calls && last.tool_calls.length) || last.stopped;
     // 43.4 (FR-19): the reply ended without an answer: what the model thought stays above the line that says so.
@@ -5980,6 +6001,8 @@
       if (failed) engineTrouble(failed);  // spec 043: "Start anyway", "Use Ollama for now"
     }
     await refreshStatus();
+    // Spec 045: stopped by Send now: the next reply starts at once and makes room itself if it needs to.
+    if (ctrl.now && queued.some((q) => q.chat === chat.id)) return;
     const full = room ? Budget.estimate(chat, fixedCost(chat)) : 0;
     const job = settle(chat, model, room, error, leave);
     settling.set(chat, job);  // a message sent meanwhile waits for it (see the top of generate)
@@ -6331,8 +6354,25 @@
     const taken = takeBox();
     if (!taken) return false;
     queued.push({ chat: state.chat.id, msg: taken.msg, text: taken.text });
-    renderThread({ keepScroll: true });
+    drawQueued();
     updateSend();
+    return true;
+  }
+  // Spec 045: Send now. The reply is stopped as Stop does it, and what waits for this chat is sent by sendQueued
+  // as soon as the reply has ended.
+  function interruptForQueued() {
+    const mine = state.chat ? queued.filter((q) => q.chat === state.chat.id) : [];
+    if (!mine.length) return;
+    if (!state.busy) { sendQueued(); return; }  // the reply is over; only its summary is still under way
+    for (const q of mine) q.now = true;
+    drawQueued();
+    if (state.abort) state.abort.now = true;
+    stop();
+  }
+  // The same for what the message box holds.
+  function sendNow() {
+    if (!queueMessage()) return false;
+    interruptForQueued();
     return true;
   }
   // At the end of a step: the waiting messages of this chat join it (marked, so the task and its plan go on).
@@ -6360,7 +6400,10 @@
       toast("Your message was not sent: the chat changed. It is back in the message box.");
     }
     if (!mine.length) { updateSend(); return; }
-    for (const q of mine) chat.messages.push(q.msg);
+    // Spec 045: Send now cut the reply off, so its task is not finished: the message joins it, as at a step.
+    const last = chat.messages[chat.messages.length - 1];
+    const cutOff = mine.some((q) => q.now) && !!last && (last.role !== "assistant" || last.stopped === true);
+    for (const q of mine) chat.messages.push(cutOff ? Object.assign(q.msg, { mid: true }) : q.msg);
     chat.updated = Date.now();
     saveChat(chat);
     startReply(chat);
@@ -6389,7 +6432,7 @@
     queued.splice(i, 1);
     putBack([q]);
     els.input.focus();
-    renderThread({ keepScroll: true });
+    drawQueued();
   }
 
   function send() {
@@ -6847,9 +6890,10 @@
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       if (answerFromBox()) return;
-      if (!state.busy) send(); else queueMessage();
+      if (!state.busy) send(); else if (e.ctrlKey || e.metaKey) sendNow(); else queueMessage();
     }
   });
+  els.sendNow.addEventListener("click", () => { sendNow(); els.input.focus(); });
   els.input.addEventListener("paste", (e) => {
     const files = e.clipboardData ? [...e.clipboardData.files] : [];
     if (files.length) { e.preventDefault(); addFiles(files); }
