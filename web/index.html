@@ -235,6 +235,19 @@
       <p class="set-note">Basalt runs one model, Qwen4, as Everyday, Coder and Big thinker. It must be set up on this PC first.</p>
     </div>
     <p class="set-note" id="pcSetNote">Kept on the PC.</p>
+    <!-- spec 044: what llmfit says this PC can run -->
+    <h3 class="set-h">What fits this PC</h3>
+    <div class="set-row" id="fitsRow">
+      <p class="fits-pc" id="fitsPc" hidden></p>
+      <div class="seg" role="radiogroup" aria-label="Kind of work" id="fitsSeg" hidden>
+        <label><input type="radio" name="fitsUse" value="everyday"><span>Everyday</span></label>
+        <label><input type="radio" name="fitsUse" value="coder"><span>Coder</span></label>
+        <label><input type="radio" name="fitsUse" value="thinker"><span>Big thinker</span></label>
+      </div>
+      <div class="fits" id="fitsList" aria-live="polite"></div>
+      <p class="set-note" id="fitsNote" hidden></p>
+      <button class="ghost" id="fitsAgain" type="button" hidden>Check again</button>
+    </div>
     <h3 class="set-h">Keyboard shortcuts</h3>
     <dl class="keys">
       <div><dt><kbd>Ctrl</kbd><kbd>K</kbd></dt><dd>Find a chat or an action</dd></div>

@@ -49,6 +49,7 @@ import pictures
 import tidy
 import doc_search
 import engine
+import fits
 import free_pool
 import learned
 import helpers
@@ -58,7 +59,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "43.4"
+APP_VERSION = "44"
 APP_DATE = "16 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -2990,6 +2991,9 @@ class Handler(BaseHTTPRequestHandler):
                                          "documents": {k: docs.get(k) for k in ("state", "file", "done", "total")}},
                                  "pc": machine})
             return True
+        if path == "/api/fits":
+            self.send_json(200, fits.look())  # spec 044: what llmfit says fits this PC, kept for an hour
+            return True
         if path == "/api/documents/status":
             self.send_json(200, doc_search.status())
             return True
@@ -3273,6 +3277,9 @@ class Handler(BaseHTTPRequestHandler):
                 # the message carries a picture and this model cannot see: use the everyday model
                 model, role = roles.get("everyday") or model, "everyday"
             self.send_json(200, {"model": model, "role": role, "label": model_roles.LABELS.get(role, "")})
+            return True
+        if path == "/api/fits":
+            self.send_json(200, fits.look(fresh=not self.remote))  # spec 044: "Check again", at the PC only
             return True
         if path == "/api/unload":
             # spec 029: "Unload now" in the Background section; not while a reply is being written

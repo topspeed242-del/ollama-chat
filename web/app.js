@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "43.4";
+  const PAGE_VERSION = "44";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -136,6 +136,10 @@
     titles: {},       // a mode of Basalt's one model -> its name for the owner ("Qwen4 \u00b7 Coder")
     engineState: "",  // Basalt only: stopped | starting | ready
     free: null,       // 43.3, Basalt only: the PC's free memory { gb, at: "now" | "start", low }, or null
+    // spec 044: what llmfit says fits this PC, read when Settings opens
+    fits: null,       // { found, error, pc, lists: { everyday, coder, thinker } }, or null before the first look
+    fitsUse: "everyday",
+    fitsBusy: false,
     engineNote: "",   // Basalt only: why it cannot start
     engine: "unknown",// up | starting | down | offline (this app's own server is gone)
     settings: { access: {}, folders: [], work_folder: "", pdf: false },
@@ -2882,6 +2886,7 @@
     panelBtn: $("panelBtn"), cmdBtn: $("cmdBtn"), panel: $("chatPanel"), panelBody: $("chatPanelBody"),
     panelClose: $("panelClose"), settings: $("settingsDialog"), settingsClose: $("settingsClose"),
     cmd: $("cmdDialog"), cmdInput: $("cmdInput"), cmdList: $("cmdList"),
+    fits: { pc: $("fitsPc"), seg: $("fitsSeg"), list: $("fitsList"), note: $("fitsNote"), again: $("fitsAgain") },
   };
   const docRoot = document.documentElement;
   const isNarrow = () => window.matchMedia("(max-width: 820px)").matches;
@@ -4079,11 +4084,95 @@
       await changeEngine($("enginePick").value);
       fillAppSettings();  // as saved: the old engine if it could not be changed
     });
+    for (const r of ui.fits.seg.querySelectorAll('input[name="fitsUse"]')) {  // spec 044
+      r.addEventListener("change", () => { if (r.checked) { state.fitsUse = r.value; renderFits(); } });
+    }
+    ui.fits.again.addEventListener("click", () => loadFits(true));
+  }
+
+  // ---- spec 044: what llmfit says fits this PC. The list is the server's (fits.py); here it is only drawn.
+  const FIT_USES = ["everyday", "coder", "thinker"];
+  const FITS_UNREAD = { found: true, error: "The list could not be read", pc: null, lists: { everyday: [], coder: [], thinker: [] } };
+  // Only what the page draws, from the server's answer; null when it is not an answer.
+  function fitsOf(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const text = (v) => (typeof v === "string" ? v : "");
+    const num = (v) => (typeof v === "number" && isFinite(v) && v > 0 ? v : null);
+    const row = (r) => (r && typeof r === "object" && text(r.name)
+      ? { name: text(r.name), by: text(r.by), size: text(r.size), kind: text(r.kind), needs: num(r.needs_gb),
+          context: num(r.context), speed: num(r.speed), here: r.here === true }
+      : null);
+    const lists = {};
+    for (const use of FIT_USES) {
+      const rows = data.found === true && data.lists && Array.isArray(data.lists[use]) ? data.lists[use] : [];
+      lists[use] = rows.map(row).filter(Boolean).slice(0, 5);
+    }
+    if (data.found !== true) return { found: false, error: "", pc: null, lists };
+    const pc = data.pc && typeof data.pc === "object"
+      ? { cpu: text(data.pc.cpu), ram: num(data.pc.ram_gb), gpu: text(data.pc.gpu), vram: num(data.pc.vram_gb) }
+      : null;
+    return { found: true, error: text(data.error), pc, lists };
+  }
+  function pcWords(pc) {
+    if (!pc) return "";
+    const gb = (n) => Math.round(n) + " GB";
+    const card = pc.gpu ? pc.gpu + (pc.vram ? ", " + gb(pc.vram) : "") : (pc.cpu ? "no graphics card found" : "");
+    return [pc.cpu, pc.ram ? gb(pc.ram) + " memory" : "", card].filter(Boolean).join(" · ");
+  }
+  function fitWords(row) {
+    return [row.size, row.kind, row.needs ? "needs " + row.needs + " GB" : "",
+      row.speed ? "about " + row.speed + " tokens a second" : "",
+      row.context ? "for chats up to " + row.context.toLocaleString("en-US") + " tokens" : ""].filter(Boolean).join(" · ");
+  }
+  function fitRow(row) {
+    const node = el("div", "fit-row"), head = el("div", "fit-name");
+    head.append(el("span", "fit-model", row.name));  // llmfit's words stay plain text
+    if (row.by) head.append(el("span", "fit-by", "by " + row.by));
+    if (row.here) head.append(el("span", "fit-here", "on this PC"));
+    node.append(head, el("div", "fit-facts", fitWords(row)));
+    return node;
+  }
+  function fitsNote() {
+    return "Picked by llmfit from its own list of open models, many of them little-known uploads. The speeds are its "
+      + "estimates, not measured on this PC." + (state.kind === "basalt" ? " The model this app runs on Basalt is not in that list." : "");
+  }
+  function renderFits() {
+    const f = state.fits, busy = state.fitsBusy, at = ui.fits;
+    const ok = !!(f && f.found && !f.error);
+    at.pc.textContent = ok ? pcWords(f.pc) : "";
+    at.pc.hidden = !at.pc.textContent;
+    at.seg.hidden = !ok;
+    for (const r of at.seg.querySelectorAll('input[name="fitsUse"]')) r.checked = r.value === state.fitsUse;
+    const rows = ok ? (f.lists[state.fitsUse] || []).map(fitRow) : [];
+    let none = "";
+    if (!f) none = busy ? "Asking llmfit. This takes about five seconds." : "";
+    else if (!f.found) none = "llmfit is not on this PC. It is a free program that says which open models a PC can run: github.com/AlexsJones/llmfit";
+    else if (f.error) none = f.error + ".";
+    else if (!rows.length) none = "Nothing in llmfit's list fits.";
+    at.list.replaceChildren(...(none ? [el("div", "fit-none", none)] : rows));
+    at.note.textContent = ok ? fitsNote() : "";
+    at.note.hidden = !ok;
+    at.again.hidden = !f || !!(state.settings && state.settings.remote);  // from the phone the list is read only
+    at.again.disabled = busy;
+    at.again.textContent = busy ? "Asking llmfit…" : "Check again";
+  }
+  async function loadFits(fresh) {
+    if (state.fitsBusy) return;  // one look at a time
+    state.fitsBusy = true;
+    renderFits();
+    try {
+      state.fits = fitsOf(await api("/api/fits", fresh ? { method: "POST", body: {} } : {})) || FITS_UNREAD;
+    } catch {
+      state.fits = FITS_UNREAD;
+    }
+    state.fitsBusy = false;
+    renderFits();
   }
 
   function openSettings() {
     closeSide();
     fillAppSettings();  // spec 042
+    loadFits(false);  // spec 044: the kept list comes at once; a first look takes about five seconds
     for (const [name, allowed] of Object.entries(LOOK)) {
       const now = docRoot.dataset[LOOK_KEY[name]];
       const value = allowed.includes(now) ? now : allowed[name === "textSize" ? 1 : 0];

@@ -880,6 +880,20 @@ input, textarea { caret-color: var(--accent); }
 .set-check { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; cursor: pointer; }
 .set-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .set-select:disabled, .set-check input:disabled { opacity: .6; cursor: default; }
+/* spec 044: what llmfit says fits this PC */
+.fits-pc { margin: 0 0 10px; font-size: var(--fs-sm); }
+.fits { display: flex; flex-direction: column; margin-top: 6px; }
+.fit-row { padding: 9px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
+.fit-row:last-child { border-bottom: 0; }
+.fit-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: var(--fs-sm); }
+.fit-model { font-weight: 600; overflow-wrap: anywhere; }
+.fit-by, .fit-facts, .fit-none { font-size: var(--fs-xs); color: var(--muted); }
+.fit-here { padding: 1px 7px; border-radius: 999px; background: var(--tint); font-size: var(--fs-xs); font-weight: 600; color: var(--accent); }
+.fit-facts { margin-top: 2px; }
+.fit-none { padding: 6px 0; overflow-wrap: anywhere; }
+#fitsRow .set-note { margin-top: 4px; }
+#fitsAgain { margin: 8px 0 0 -9px; }
+#fitsAgain:disabled { opacity: .6; cursor: default; }
 /* spec 042 FR-6: Tidied up last night */
 .cp-night { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .cp-night .cp-sub { margin: 0; }

@@ -14,6 +14,9 @@ model on the [Basalt](https://github.com/jesdga95/basalt) engine can answer the 
   findable (`chat_memory.py`, spec 039): the app looks in the chat's saved memory before each message goes to
   the model, and the model has `recall` and `keep_notes`. The same memory, as a package for other chat apps:
   https://github.com/topspeed242-del/chat-recall
+- What fits this PC (`fits.py`, spec 044): if [llmfit](https://github.com/AlexsJones/llmfit) is installed,
+  Settings lists the open models it ranks best for this PC's processor, memory and graphics card, for Everyday,
+  Coder and Big thinker. A list to read: its speeds are llmfit's estimates, and the app installs nothing.
 
 Each feature has its spec in `specs/` (Spec Kit). Bugs are written up in `.specify/bugs/`.
 

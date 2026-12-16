@@ -1691,7 +1691,7 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "43\.4";/.test(SRC), "the page says version 43.4");
+  assert.ok(/const PAGE_VERSION = "44";/.test(SRC), "the page says version 44");
 });
 
 // ---- 43.1: reading has its own moving mark, so it does not look like thinking
@@ -2022,6 +2022,170 @@ test("43.1: the lines are styled, sit where the dots sat and keep moving on a PC
   const block = calm.slice(0, calm.indexOf("\n}\n"));
   assert.ok(/\.dots i \{ animation: wave [^}]*!important; \}/.test(block), "the dots still move");
   assert.ok(/\.lines i \{ animation: read [^}]*!important; \}/.test(block), "and so do the lines");
+});
+
+// ---- spec 044: what llmfit says fits this PC (Settings)
+const FITS = ["FIT_USES", "FITS_UNREAD", "fitsOf", "pcWords", "fitWords", "fitRow", "fitsNote", "renderFits", "loadFits"];
+const FIT_ROW = { name: "Qwen2.5-Coder-14B-Instruct-AWQ", by: "Alibaba", size: "14.8B", kind: "AWQ-4bit", needs_gb: 9.4,
+  context: 8192, speed: 50, fit: "Good", where: "GPU", here: false };
+const FIT_PC = { cpu: "AMD Ryzen 7 9800X3D", ram_gb: 31.1, gpu: "NVIDIA GeForce RTX 5070", vram_gb: 11.9 };
+const fitAnswer = (more) => Object.assign({ found: true, error: "", at: 1, pc: FIT_PC,
+  lists: { everyday: [Object.assign({}, FIT_ROW, { name: "Everyday-8B", by: "someone", here: true })], coder: [FIT_ROW], thinker: [] } }, more);
+function fitsPage(o = {}) {
+  const radios = ["everyday", "coder", "thinker"].map((value) => ({ value, checked: false }));
+  const part = () => ({ textContent: "", hidden: false });
+  const env = {
+    el: treeEl, calls: [], answers: o.answers || [],
+    state: Object.assign({ fits: null, fitsUse: "everyday", fitsBusy: false, kind: "basalt", settings: {} }, o.state),
+    ui: { fits: { pc: part(), seg: { hidden: false, querySelectorAll: () => radios }, list: treeEl("div", "fits"), note: part(),
+      again: { textContent: "", hidden: false, disabled: false } } },
+    api: async (path, opts) => {
+      env.calls.push([path, opts && opts.method ? opts.method : "GET"]);
+      const next = env.answers.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    },
+  };
+  return Object.assign(env, { radios, q: lift(FITS, "const { el, state, ui, api } = env;", env) });
+}
+const fitTexts = (p) => p.ui.fits.list.children.map((k) => k.className + ": " + (k.children.length ? k.children[0].children[0].textContent : k.textContent));
+
+test("044: only a sensible answer of the server becomes the list", () => {
+  const { q } = fitsPage();
+  const row = { name: "Qwen2.5-Coder-14B-Instruct-AWQ", by: "Alibaba", size: "14.8B", kind: "AWQ-4bit", needs: 9.4, context: 8192, speed: 50, here: false };
+  assert.deepEqual(q.fitsOf(fitAnswer()), { found: true, error: "", pc: { cpu: "AMD Ryzen 7 9800X3D", ram: 31.1, gpu: "NVIDIA GeForce RTX 5070", vram: 11.9 },
+    lists: { everyday: [Object.assign({}, row, { name: "Everyday-8B", by: "someone", here: true })], coder: [row], thinker: [] } });
+  assert.deepEqual(q.fitsOf({ found: false }), { found: false, error: "", pc: null, lists: { everyday: [], coder: [], thinker: [] } });
+  assert.deepEqual(q.fitsOf({ found: true, error: "llmfit did not answer", pc: null, lists: {} }),
+    { found: true, error: "llmfit did not answer", pc: null, lists: { everyday: [], coder: [], thinker: [] } });
+  for (const odd of [null, undefined, "found", 7, [], true]) assert.equal(q.fitsOf(odd), null, JSON.stringify(odd));
+  const many = Array.from({ length: 9 }, (_, i) => Object.assign({}, FIT_ROW, { name: "M" + i }));
+  const got = q.fitsOf(fitAnswer({ pc: "a pc", lists: { coder: [null, "x", { by: "nobody" }, { name: 7 }, { name: "" },
+    { name: "Odd", by: 3, size: null, kind: ["Q"], needs_gb: "9", context: -1, speed: NaN, here: "yes" }].concat(many), everyday: "none" } }));
+  assert.equal(got.pc, null);
+  assert.deepEqual(got.lists.everyday, []);
+  assert.deepEqual(got.lists.coder.map((r) => r.name), ["Odd", "M0", "M1", "M2", "M3"], "rows without a name are left out, five at most");
+  assert.deepEqual(got.lists.coder[0], { name: "Odd", by: "", size: "", kind: "", needs: null, context: null, speed: null, here: false });
+});
+
+test("044: the PC in one line", () => {
+  const { q } = fitsPage();
+  assert.equal(q.pcWords({ cpu: "AMD Ryzen 7 9800X3D", ram: 31.1, gpu: "NVIDIA GeForce RTX 5070", vram: 11.9 }),
+    "AMD Ryzen 7 9800X3D · 31 GB memory · NVIDIA GeForce RTX 5070, 12 GB");
+  assert.equal(q.pcWords({ cpu: "Some CPU", ram: 16, gpu: "", vram: null }), "Some CPU · 16 GB memory · no graphics card found");
+  assert.equal(q.pcWords({ cpu: "", ram: null, gpu: "A card", vram: null }), "A card");
+  assert.equal(q.pcWords(null), "");
+});
+
+test("044: the words of a row", () => {
+  const { q } = fitsPage();
+  assert.equal(q.fitWords({ size: "14.8B", kind: "AWQ-4bit", needs: 9.4, speed: 50, context: 8192 }),
+    "14.8B · AWQ-4bit · needs 9.4 GB · about 50 tokens a second · for chats up to 8,192 tokens");
+  assert.equal(q.fitWords({ size: "", kind: "Q8_0", needs: null, speed: null, context: null }), "Q8_0");
+  assert.equal(q.fitWords({ size: "7.6B", kind: "", needs: 8.9, speed: null, context: 4096 }),
+    "7.6B · needs 8.9 GB · for chats up to 4,096 tokens");
+});
+
+test("044: a row is the model's name, who uploaded it, and its facts, as plain text", () => {
+  const { q } = fitsPage();
+  const row = q.fitRow({ name: "<b>Coder</b>", by: "Alibaba", size: "14.8B", kind: "AWQ-4bit", needs: 9.4, speed: 50, context: 8192, here: true });
+  assert.equal(row.className, "fit-row");
+  const [head, facts] = row.children;
+  assert.deepEqual(head.children.map((k) => [k.className, k.textContent]),
+    [["fit-model", "<b>Coder</b>"], ["fit-by", "by Alibaba"], ["fit-here", "on this PC"]]);
+  assert.deepEqual([facts.className, facts.textContent], ["fit-facts", q.fitWords({ size: "14.8B", kind: "AWQ-4bit", needs: 9.4, speed: 50, context: 8192 })]);
+  const bare = q.fitRow({ name: "Plain", by: "", size: "", kind: "", needs: null, speed: null, context: null, here: false });
+  assert.deepEqual(bare.children[0].children.map((k) => k.className), ["fit-model"], "no uploader, not on this PC");
+});
+
+test("044: the section shows the PC, one of three lists and the honest note", () => {
+  const p = fitsPage();
+  p.state.fits = p.q.fitsOf(fitAnswer());
+  p.q.renderFits();
+  const at = p.ui.fits;
+  assert.equal(at.pc.textContent, "AMD Ryzen 7 9800X3D · 31 GB memory · NVIDIA GeForce RTX 5070, 12 GB");
+  assert.deepEqual([at.pc.hidden, at.seg.hidden, at.note.hidden, at.again.hidden, at.again.disabled], [false, false, false, false, false]);
+  assert.deepEqual(p.radios.map((r) => r.checked), [true, false, false]);
+  assert.deepEqual(fitTexts(p), ["fit-row: Everyday-8B"]);
+  assert.ok(/llmfit/.test(at.note.textContent) && /estimates, not measured on this PC/.test(at.note.textContent), at.note.textContent);
+  assert.ok(/little-known/.test(at.note.textContent), "says what kind of list it is");
+  assert.ok(/The model this app runs on Basalt is not in that list\.$/.test(at.note.textContent), at.note.textContent);
+  assert.equal(at.again.textContent, "Check again");
+  p.state.fitsUse = "coder";
+  p.q.renderFits();
+  assert.deepEqual(p.radios.map((r) => r.checked), [false, true, false]);
+  assert.deepEqual(fitTexts(p), ["fit-row: Qwen2.5-Coder-14B-Instruct-AWQ"]);
+  p.state.fitsUse = "thinker";
+  p.q.renderFits();
+  assert.deepEqual(fitTexts(p), ["fit-none: Nothing in llmfit's list fits."]);
+  p.state.kind = "ollama";
+  p.q.renderFits();
+  assert.ok(!/Basalt/.test(at.note.textContent), "with Ollama the app's models may well be in the list");
+});
+
+test("044: without llmfit, after an error, while it asks, and from the phone", () => {
+  const p = fitsPage(), at = p.ui.fits;
+  p.state.fitsBusy = true;  // the first look: nothing to show yet
+  p.q.renderFits();
+  assert.deepEqual(fitTexts(p), ["fit-none: Asking llmfit. This takes about five seconds."]);
+  assert.deepEqual([at.pc.hidden, at.seg.hidden, at.note.hidden, at.again.hidden], [true, true, true, true]);
+  p.state.fitsBusy = false;
+  p.state.fits = p.q.fitsOf({ found: false });
+  p.q.renderFits();
+  assert.ok(/^fit-none: llmfit is not on this PC\./.test(fitTexts(p)[0]) && /github\.com\/AlexsJones\/llmfit/.test(fitTexts(p)[0]), fitTexts(p)[0]);
+  assert.deepEqual([at.pc.hidden, at.seg.hidden, at.note.hidden, at.again.hidden], [true, true, true, false], "Check again finds it once it is installed");
+  p.state.fits = p.q.fitsOf({ found: true, error: "llmfit did not answer", pc: null, lists: {} });
+  p.q.renderFits();
+  assert.deepEqual(fitTexts(p), ["fit-none: llmfit did not answer."]);
+  assert.deepEqual([at.seg.hidden, at.note.hidden, at.again.hidden], [true, true, false]);
+  p.state.fits = p.q.fitsOf(fitAnswer());
+  p.state.fitsBusy = true;  // Check again was pressed: the list stays while llmfit is asked
+  p.q.renderFits();
+  assert.deepEqual(fitTexts(p), ["fit-row: Everyday-8B"]);
+  assert.deepEqual([at.again.disabled, at.again.textContent], [true, "Asking llmfit…"]);
+  p.state.fitsBusy = false;
+  p.state.settings = { remote: true };  // on the phone: read only
+  p.q.renderFits();
+  assert.deepEqual([at.again.hidden, fitTexts(p).length], [true, 1]);
+});
+
+test("044: opening Settings reads the list; Check again asks llmfit anew", async () => {
+  const p = fitsPage({ answers: [fitAnswer(), fitAnswer({ lists: { coder: [Object.assign({}, FIT_ROW, { name: "Newer-7B" })] } })] });
+  await p.q.loadFits(false);
+  assert.deepEqual(p.calls, [["/api/fits", "GET"]]);
+  assert.deepEqual([p.state.fitsBusy, p.state.fits.found, fitTexts(p)], [false, true, ["fit-row: Everyday-8B"]]);
+  p.state.fitsUse = "coder";
+  await p.q.loadFits(true);
+  assert.deepEqual(p.calls[1], ["/api/fits", "POST"]);
+  assert.deepEqual(fitTexts(p), ["fit-row: Newer-7B"]);
+  assert.ok(/fillAppSettings\(\);[^\n]*\n\s*loadFits\(false\);/.test(grabFunction("openSettings")), "asked when Settings opens, not when the page loads");
+  assert.equal((SRC.match(/loadFits\(false\)/g) || []).length, 1, "and nowhere else");
+  assert.ok(/ui\.fits\.again\.addEventListener\("click", \(\) => loadFits\(true\)\)/.test(SRC), "the button asks anew");
+});
+
+test("044: a look that is still running is not started twice, and a failed read says so", async () => {
+  const p = fitsPage({ answers: [new Error("offline"), "not an answer"] });
+  p.state.fitsBusy = true;
+  await p.q.loadFits(false);
+  assert.deepEqual(p.calls, [], "one look at a time");
+  p.state.fitsBusy = false;
+  await p.q.loadFits(false);
+  assert.deepEqual(fitTexts(p), ["fit-none: The list could not be read."]);
+  assert.deepEqual([p.state.fitsBusy, p.ui.fits.again.hidden], [false, false]);
+  await p.q.loadFits(true);
+  assert.deepEqual(fitTexts(p), ["fit-none: The list could not be read."], "an answer that is not a list is the same");
+});
+
+test("044: the section is in the Settings window, between the PC's settings and the shortcuts", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+  const at = (s) => html.indexOf(s);
+  assert.ok(at('id="pcSetNote"') > 0 && at('id="pcSetNote"') < at(">What fits this PC</h3>") && at(">What fits this PC</h3>") < at(">Keyboard shortcuts</h3>"));
+  for (const id of ["fitsPc", "fitsSeg", "fitsList", "fitsNote", "fitsAgain"]) assert.ok(at('id="' + id + '"') > at(">What fits this PC</h3>"), id);
+  assert.deepEqual([...html.matchAll(/name="fitsUse" value="(\w+)"><span>([^<]+)</g)].map((m) => [m[1], m[2]]),
+    [["everyday", "Everyday"], ["coder", "Coder"], ["thinker", "Big thinker"]]);
+  assert.ok(/fits: \{ pc: \$\("fitsPc"\), seg: \$\("fitsSeg"\), list: \$\("fitsList"\), note: \$\("fitsNote"\), again: \$\("fitsAgain"\) \}/.test(SRC), "the page knows its parts");
+  const css = fs.readFileSync(path.join(__dirname, "..", "web", "app.css"), "utf8");
+  for (const cls of [".fit-row", ".fit-model", ".fit-by", ".fit-here", ".fit-facts", ".fit-none"]) assert.ok(css.includes(cls), cls);
 });
 
 
