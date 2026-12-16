@@ -580,6 +580,14 @@ class Basalt:
                     raise NotSetUp(problem)
                 if self._looked or not self._adopt():
                     free = self.free_memory()
+                    if not force and free is not None and free < self.MIN_FREE and self.before_start:
+                        # Spec 046: a model of Ollama's may hold it (Ollama answered after two freezes). It goes,
+                        # and the memory is looked at again when it is back.
+                        self.before_start()
+                        until = time.monotonic() + self.SETTLE
+                        while free is not None and free < self.MIN_FREE and time.monotonic() < until:
+                            time.sleep(self.POLL)
+                            free = self.free_memory()
                     if not force and free is not None and free < self.MIN_FREE:
                         raise LowMemory(free)
                     self._start()

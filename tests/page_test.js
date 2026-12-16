@@ -1694,7 +1694,99 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "45";/.test(SRC), "the page says version 45");
+  assert.ok(/const PAGE_VERSION = "46";/.test(SRC), "the page says version 46");
+});
+
+// ---- 046: Basalt froze twice on a message: Ollama answers it
+const FROZE = () => Object.assign(new Error("The engine stopped twice on this request. Try again in a moment."), { code: "engine_froze" });
+// `plays`: what each request does, in order. Keeps what each was asked as: [spare, what stood above it].
+function freezing(plays, more) {
+  const asked = [];
+  const p = makePage({ hooks: Object.assign({ streamReply: async (chat, msg, view, signal, tools, spare) => {
+    asked.push([!!spare, msg.earlier ? msg.earlier.slice() : null]);
+    return Object.assign({ used: 0 }, plays[asked.length - 1](msg, chat));
+  } }, more) });
+  p.state.kind = "basalt";
+  p.asked = asked;
+  p.state.chat = { id: "c1", title: "t", model: "m", messages: [user("the task")] };
+  p.startReply(p.state.chat);
+  return p;
+}
+const froze = (msg) => { msg.earlier = ["first try"]; msg.thinking = "second try"; return { failed: FROZE() }; };
+const answers = (text) => (msg) => { msg.content = text; };
+const steps = (msg) => { msg.tool_calls = [{ name: "read_file", arguments: { path: String(Math.random()) } }]; };
+
+test("046: after two freezes Ollama is asked, and the next message goes to Basalt again", async () => {
+  const p = freezing([froze, answers("from Ollama"), answers("from Basalt")]);
+  await until(() => !p.state.gen && !p.state.busy, "the reply");
+  assert.deepEqual(p.asked, [[false, null], [true, ["first try", "second try"]]]);
+  assert.deepEqual(contents(p.state.chat), ["the task", "from Ollama"]);
+  assert.equal(p.state.chat.messages[1].spare, true);
+  assert.equal(p.state.chat.model, "m", "the chat keeps its model");
+  assert.ok(!p.renders.some((r) => r.error));
+  p.els.input.value = "next";
+  p.send();
+  await until(() => !p.state.gen && !p.state.busy && p.streamed === 3, "the next reply");
+  assert.equal(p.asked[2][0], false);
+  assert.ok(!("spare" in p.state.chat.messages[3]));
+});
+
+test("046: the later steps of the same reply stay with Ollama", async () => {
+  const p = freezing([steps, froze, steps, answers("done")], { access: true });
+  await until(() => !p.state.gen && !p.state.busy, "the reply");
+  assert.deepEqual(p.asked.map((a) => a[0]), [false, false, true, true]);
+  assert.equal(p.state.chat.messages.at(-1).content, "done");
+});
+
+test("046: when Ollama cannot answer either, the reply ends as before and says why", async () => {
+  const none = () => ({ failed: Object.assign(new Error("Ollama has no model for this part."), { code: "no_spare" }) });
+  const p = freezing([froze, none]);
+  await until(() => !p.state.gen && !p.state.busy, "the reply");
+  assert.equal(p.streamed, 2);
+  assert.equal(p.renders.find((r) => r.error).error,
+    "The engine stopped twice on this request. Ollama could not answer it either: Ollama has no model for this part.");
+  assert.deepEqual(p.state.chat.lost.texts, ["first try", "second try"], "the thinking is kept");
+});
+
+test("046: a chat too long for Ollama is not cut for it", async () => {
+  const long = () => ({ failed: Object.assign(new Error("no room"), { code: "too_long", tokens: 90000, room: 65536, status: 413 }) });
+  const p = freezing([froze, long]);
+  await until(() => !p.state.gen && !p.state.busy, "the reply");
+  assert.equal(p.streamed, 2);
+  assert.match(p.renders.find((r) => r.error).error, /^The engine stopped twice .* too long for Ollama's model/);
+  assert.ok(!p.paths.includes("/api/compact"));
+  assert.ok(!p.state.chat.summary);
+  assert.equal(p.roomFor("m"), 65536, "the room of Basalt's model is as it was");
+});
+
+test("046: too long for Ollama in the middle of the reply: Basalt takes the next step, once", async () => {
+  const long = () => ({ failed: Object.assign(new Error("no room"), { code: "too_long", tokens: 90000, room: 60000, status: 413 }) });
+  const p = freezing([froze, steps, long, froze], { access: true });
+  await until(() => !p.state.gen && !p.state.busy, "the reply");
+  assert.deepEqual(p.asked.map((a) => a[0]), [false, true, true, false]);
+  assert.match(p.renders.find((r) => r.error).error, /^The engine stopped twice/);
+});
+
+test("046: with Ollama as the engine, or a cloud model, nothing changes", async () => {
+  const p = makePage({ hooks: { streamReply: async () => ({ failed: FROZE(), used: 0 }) } });
+  p.state.kind = "ollama";
+  p.state.chat = { id: "c1", title: "t", model: "m", messages: [user("hi")] };
+  p.startReply(p.state.chat);
+  await until(() => !p.state.gen && !p.state.busy, "the reply");
+  assert.equal(p.streamed, 1);
+});
+
+test("046: the request says it is for Ollama, and the answer is named after the model that wrote it", async () => {
+  const p = streamPage(() => streamed([Object.assign({ model: "slim:latest" }, say("ok")), DONE]));
+  const msg = { role: "assistant", content: "", model: "qwen4:coder" };
+  await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, msg, { render() {} }, undefined, true, true);
+  assert.equal(p.asked[0].spare, true);
+  assert.equal(p.asked[0].model, "qwen4:coder");
+  assert.equal(msg.model, "slim:latest");
+  const own = { role: "assistant", content: "", model: "qwen4:coder" };
+  await p.streamReply({ id: "c", model: "qwen4:coder", messages: [] }, own, { render() {} }, undefined, true);
+  assert.ok(!("spare" in p.asked[1]));
+  assert.equal(own.model, "qwen4:coder");
 });
 
 // ---- 045: Send now stops the reply and sends the waiting message at once

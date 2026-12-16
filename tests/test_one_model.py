@@ -1190,6 +1190,82 @@ class RoutingTests(ServerBase):
         self.assertEqual(route("good morning")["label"], "Everyday")
 
 
+class SpareTests(ServerBase):
+    """Spec 046: Basalt froze twice on a message, and the page asks for Ollama's model with the same part."""
+
+    def ask(self, **more):
+        page = Page("/api/chat", dict({"model": "qwen4:coder", "spare": True, "think": True,
+                                       "messages": [{"role": "user", "content": "hi"}]}, **more))
+        sent = []
+
+        def urlopen(req, timeout=None):
+            sent.append(json.loads(req.data))
+            return io.BytesIO(json.dumps({"model": sent[-1]["model"], "message": {"content": "ok"}, "done": True}).encode()
+                              + b"\n")
+        with mock.patch.object(server, "OPENER", mock.Mock(open=urlopen)):
+            page.go()
+        return page, sent
+
+    def test_the_coders_message_goes_to_ollamas_coder(self):
+        self.host.script.append(fake.say("warm"))
+        list(self.b.stream(ASK))  # Basalt runs
+        page, sent = self.ask()
+        self.assertEqual(page.status, 200)
+        self.assertEqual(sent[0]["model"], "slim:latest")
+        self.assertEqual(sent[0]["options"]["num_ctx"], server.room_for("slim:latest"))
+        self.assertEqual(page.lines()[0]["message"]["content"], "ok")
+        self.assertEqual(self.host.engines, {})  # the two engines never hold the card together
+        self.assertEqual(server.engine_kind(), "basalt")
+        self.assertEqual(server.chat_payload({"model": "qwen4:coder", "messages": []})["model"], "qwen4:coder")
+
+    def test_each_mode_has_its_own(self):
+        self.assertEqual(self.ask(model="qwen4:thinker")[1][0]["model"], "bonsai:27b")
+        self.assertEqual(self.ask(model="qwen4:everyday")[1][0]["model"], "gemma:12b")
+
+    def test_thinking_is_not_asked_of_a_model_that_cannot(self):
+        self.assertNotIn("think", self.ask()[1][0])  # the stand-in models can only complete
+
+    def test_only_a_model_installed_on_this_pc(self):
+        for coder in ("missing:7b", "kimi:cloud", ""):
+            self.settings(engine="basalt", model_roles=dict(ROLES, coder=coder))
+            page, sent = self.ask()
+            self.assertEqual(sent, [], coder)
+            self.assertEqual((page.answer[0], page.answer[1]["code"]), (503, "no_spare"), coder)
+
+    def test_with_ollama_as_the_engine_the_mark_means_nothing(self):
+        self.settings(engine="ollama")
+        self.assertEqual(self.ask(model="gemma:12b")[1][0]["model"], "gemma:12b")
+
+    def test_ollama_is_started_when_it_is_not_running(self):
+        real, down = server.ollama, [True]
+
+        def ollama(path, payload=None, timeout=5.0):
+            if path == "api/tags" and down[0]:
+                raise OSError("refused")
+            return real(path, payload, timeout)
+        with mock.patch.object(server, "ollama", ollama), mock.patch.object(server, "SPARE_WAIT", 2.0), \
+                mock.patch.object(server, "start_ollama", side_effect=lambda: down.__setitem__(0, False)) as start:
+            self.assertEqual(self.ask()[1][0]["model"], "slim:latest")
+        start.assert_called_once()
+
+    def test_the_mark_is_kept_with_the_chat(self):
+        chat = server.clean_chat("a" * 12, {"messages": [
+            {"role": "assistant", "content": "x", "spare": True}, {"role": "assistant", "content": "y", "spare": "yes"}]})
+        self.assertIs(chat["messages"][0]["spare"], True)
+        self.assertNotIn("spare", chat["messages"][1])
+
+    def test_basalt_starts_again_once_ollamas_model_is_out_of_memory(self):
+        held = [True]
+        self.b.free_memory = lambda: (2 if held[0] else 24) * GB
+        self.b.before_start = lambda: held.__setitem__(0, False)
+        self.host.script.append(fake.say("back"))
+        self.assertEqual(text_of(self.b.stream(ASK)), "back")
+        held[0], self.b.before_start = True, None
+        self.b.stop("again")
+        with self.assertRaises(engine.LowMemory):
+            list(self.b.stream(ASK))
+
+
 class OllamaStaysTests(ServerBase):
     ENGINE = "ollama"
 
@@ -1437,8 +1513,8 @@ class StatusTests(ServerBase):
         self.assertNotIn("restarted", kept[3])
 
     def test_the_app_is_version_44(self):  # 44: what fits this PC (spec 044)
-        self.assertEqual(server.APP_VERSION, "45")
-        self.assertEqual(server.status()["app"], "45")
+        self.assertEqual(server.APP_VERSION, "46")
+        self.assertEqual(server.status()["app"], "46")
         self.assertEqual(server.APP_DATE, "16 Dec 2026")
 
     def test_basalt_is_named_and_counts_as_the_model(self):

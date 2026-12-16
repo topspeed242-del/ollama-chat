@@ -59,7 +59,7 @@ import voice
 APP_ID = "ollama-chat"
 # Spec 038: the app's version, shown in Settings. The number is the newest spec in it; raise it (and PAGE_VERSION
 # at the top of web/app.js, which must match) with every change that reaches the owner.
-APP_VERSION = "45"
+APP_VERSION = "46"
 APP_DATE = "16 Dec 2026"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(APP_DIR, "web")
@@ -188,6 +188,34 @@ def resolve_model(name: str, settings: dict | None = None) -> str:
         return engine.mode_name(role if role in model_roles.ROLES else "everyday")
     role = engine.mode_of(name)
     return (roles.get(role) or roles.get("everyday") or name) if role else name
+
+
+SPARE_WAIT = 20.0  # seconds Ollama gets to start when it is asked for a spare answer
+
+
+def spare_model(mode: str) -> str:
+    """Spec 046: the model in Ollama with the same part as this mode of Basalt's, for a message on which Basalt
+    froze twice; '' if there is none. Only a model Ollama lists as installed on this PC, never a cloud one.
+    Ollama is started if it is not running."""
+    roles = agent_tools.load_settings()["model_roles"]
+    name = roles.get(engine.mode_of(mode)) or ""
+    if not name or model_roles.is_cloud_name(name) or name == roles.get(model_roles.CLOUD):
+        return ""
+    until, started = time.monotonic() + SPARE_WAIT, False
+    while True:
+        try:
+            listed = ollama("api/tags").get("models", [])
+            break
+        except (OSError, ValueError):
+            if not started:
+                start_ollama()
+                started = True
+            if time.monotonic() > until:
+                return ""
+            time.sleep(0.5)
+    for m in listed:
+        _sizes[m.get("name") or m.get("model") or ""] = m.get("size") or 0  # its room and how long it stays loaded
+    return name if _sizes.get(name, 0) >= MIN_LOCAL_BYTES else ""
 
 
 def model_call(payload: dict, timeout: float = 600, stop=None, kind: str = "chat") -> dict:
@@ -1424,7 +1452,7 @@ FINISH_NUDGE = ("(From the app: there are no more tool steps in this reply. Do n
                 "now in plain text with what you found, and say what you could not finish.)")
 
 
-def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict | None:
+def chat_payload(data, remote: bool = False, parts: dict | None = None, spare: str = "") -> dict | None:
     """Build the request for Ollama from what the page sent; None if it is not valid.
 
     `parts`: a dict to fill with the tokens of the app's own part, part by part (instructions, skills, rules,
@@ -1436,6 +1464,7 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
     what it already read instead of reading the whole chat again (measured 11 Dec 2026: 17.7 s to over a
     minute for Qwen4 in a 37,000-token chat). A model that still asks for a tool gets `tools: "final"`.
     `tools: "final"`: no tool list and a line in the instructions; for a chat too full for the tool list too.
+    `spare`: the model in Ollama that answers in Basalt's place (spec 046, spare_model).
     Raises Refused for a cloud model that may not answer this chat (see cloud_refusal).
     """
     if not isinstance(data, dict) or not isinstance(data.get("model"), str) or not isinstance(data.get("messages"), list):
@@ -1446,7 +1475,7 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
         if wire is None:
             return None
         messages.append(wire)
-    model = resolve_model(data["model"])  # spec 043: a name of the other engine becomes this engine's
+    model = spare or resolve_model(data["model"])  # spec 043: a name of the other engine becomes this engine's
     # Spec 012: a long chat's older part arrives as a summary plus an outline of its steps. Every privacy
     # decision below looks at the outline too, so a chat that read files before the summary still did.
     earlier = earlier_part(data.get("summary"))
@@ -1479,6 +1508,8 @@ def chat_payload(data, remote: bool = False, parts: dict | None = None) -> dict 
         if cloud:  # a cloud model may take levels instead of on/off
             known = _cloud_models.get(model) or check_cloud(settings)
             payload["think"] = model_roles.think_value(data["think"], known.get("think"))
+        if spare and "thinking" not in capabilities(spare, spare):
+            del payload["think"]  # the page asked for what Basalt's model can do
     if data.get("tools") in (True, "finish", "final"):
         if any(settings["access"].values()) or (not cloud and free_pool.state(settings.get("chat_id"))):
             # The chat's earlier steps decide whether the web or the owner's files are closed in this chat.
@@ -2402,6 +2433,8 @@ def clean_chat(chat_id: str, data) -> dict | None:
                 out["stopped"] = True
             if m.get("restarted") is True:
                 out["restarted"] = True  # spec 043: the engine restarted while this was written; it was asked again
+            if m.get("spare") is True:
+                out["spare"] = True  # spec 046: Basalt froze twice, and Ollama wrote this
             earlier = _thoughts(m.get("earlier"))
             if earlier:
                 out["earlier"] = earlier  # 43.4: what it thought in tries that stopped; shown, never sent to the model
@@ -3407,9 +3440,17 @@ class Handler(BaseHTTPRequestHandler):
     def chat(self) -> None:
         """Pass one chat request to Ollama and stream its reply back line by line."""
         data = self.read_json()
-        parts = {}
+        parts, spare = {}, ""
+        if isinstance(data, dict) and data.get("spare") is True and isinstance(data.get("model"), str):
+            mode = resolve_model(data["model"])
+            if engine.is_mode(mode):  # spec 046: Basalt froze twice on this message
+                spare = spare_model(mode)
+                if not spare:
+                    self.send_json(503, {"error": "Ollama is not running or has no model for this part.", "code": "no_spare"})
+                    return
+                log.info("Basalt froze twice on a message: %s answers it in Ollama", spare)
         try:
-            payload = chat_payload(data, remote=self.remote, parts=parts)
+            payload = chat_payload(data, remote=self.remote, parts=parts, spare=spare)
         except Refused as exc:
             log.info("kept a chat on this PC: %s", exc)
             self.send_json(409, {"error": str(exc), "code": "stays_here"})

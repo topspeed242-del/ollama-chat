@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "45";
+  const PAGE_VERSION = "46";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -4568,6 +4568,7 @@
         body.append(wait);
       }
       if (m.stopped && !view.live) body.append(el("div", "note", "Stopped before the end."));
+      if (m.spare && !opts.inner) body.append(el("div", "note", "Basalt stopped twice. Ollama answered this one."));  // spec 046
       if (m.restarted) body.append(el("div", "note", "The engine restarted. Asked again."));  // spec 043 FR-6
       if (m.lowFree) {  // 43.2, spec 043 FR-16
         body.append(el("div", "note", "Memory is low (" + m.lowFree + " GB free): answers are slower. "
@@ -5663,7 +5664,8 @@
   }
 
   // One request to the model, written into `msg` as it arrives. tools: false | true | "finish" | "final".
-  async function streamReply(chat, msg, view, signal, tools) {
+  // `spare` (spec 046): Basalt froze twice on this message, so the server asks Ollama's model with the same part.
+  async function streamReply(chat, msg, view, signal, tools, spare) {
     const out = { failed: null, aborted: false, used: 0, reply: 0, fixed: 0, cut: false };
     let queued = false;
     const paint = () => { queued = false; const stick = nearEnd(); view.render(); if (stick) scrollToEnd(); };
@@ -5671,6 +5673,7 @@
     const tick = setInterval(() => { if (!msg.content) queue(); }, 1000);  // keeps the seconds counting
     try {
       const body = replyBody(chat, tools);
+      if (spare) body.spare = true;
       const info = modelInfo(chat.model);
       if (info && info.thinking) { body.think = thinkOn(info); if (effortOf(info)) body.effort = effortOf(info); }
       const res = await fetch("/api/chat", {
@@ -5733,6 +5736,7 @@
           // 43.2: the engine was started with little of the PC's memory free (GB). The answer says so under it.
           // Not saved with the chat: it is about the PC at this moment.
           if (typeof part.low_free === "number" && part.low_free > 0) msg.lowFree = part.low_free;
+          if (spare && typeof part.model === "string" && part.model) msg.model = part.model;  // who wrote it
           const m = part.message || {};
           if (m.thinking) msg.thinking = (msg.thinking || "") + m.thinking;
           if (m.content) { msg.content += m.content; speaker.feed(msg.content, false); }
@@ -5809,6 +5813,8 @@
     let failed = null, answered = false, retried = 0, squeezed = 0, cut = false, recut = false, hard = false, reread = false;
     let carried = takeLost(chat);  // 43.4: the thinking of the tries before this one, when this is the same request
     let failedSteps = 0, ranOut = false, escalated = false;  // spec 035: signs that the model is stuck
+    // Spec 046: Basalt froze twice on this message. `spare`: Ollama writes from here on, for this reply only.
+    let spare = false, spareSteps = 0, froze = null;
     const done = new Set();  // steps already taken in this reply (name + arguments)
     const stepKey = (call) => call.name + " " + JSON.stringify(call.arguments || {});
 
@@ -5847,10 +5853,12 @@
       if (mode === "finish") ranOut = true;
       const msg = { role: "assistant", content: "", model };
       if (carried) msg.earlier = carried.slice();
+      if (spare) msg.spare = true;
       live = { chat, msg };  // spec 025: saved if the window closes while it writes
       const view = botView(msg, {
         live: true,
-        waitText: cloud ? (round === 0 ? "Sending to the cloud model" : "Reading what it found")
+        waitText: spare && !spareSteps ? "Basalt stopped twice. Asking Ollama instead. This takes about a minute."
+          : cloud ? (round === 0 ? "Sending to the cloud model" : "Reading what it found")
           : round === 0 && !(model in state.loaded)
           ? (state.kind === "basalt" ? "Starting the model. This takes about 15 seconds."
             : "Loading " + (modelLabel(model) === model ? "the model" : "the " + modelLabel(model) + " model") + ". This takes about half a minute.")
@@ -5859,9 +5867,33 @@
       els.messages.append(view.node);
       if (round === 0 || nearEnd()) scrollToEnd();
       speaker.begin();
-      const r = await streamReply(chat, msg, view, ctrl.signal, mode);
+      const r = await streamReply(chat, msg, view, ctrl.signal, mode, spare);
       if (r.aborted) speaker.stop(); else speaker.feed(msg.content, true);  // read the last sentence too
       failed = r.failed;
+      if (failed && failed.code === "engine_froze" && state.kind === "basalt" && !froze) {
+        // Spec 046: the second freeze on this message: Ollama is asked, with what Basalt had thought kept above.
+        froze = failed;
+        spare = true;
+        carried = thoughts(msg.earlier, msg.thinking);
+        failed = null;
+        speaker.stop();
+        round--;
+        continue;
+      }
+      if (failed && spare) {
+        spare = false;
+        const long = failed.code === "too_long";
+        if (long && spareSteps) {  // it fitted until now: Basalt, with the larger room, takes the next step
+          failed = null;
+          round--;
+          continue;
+        }
+        // The chat is not made smaller for Ollama's smaller room (FR-5): the reply ends as it did without Ollama.
+        const why = long ? "This chat is too long for Ollama's model." : failed.message === "ollama_unreachable"
+          ? "Ollama is not running." : failed.message;
+        failed = Object.assign(new Error("The engine stopped twice on this request. Ollama could not answer it either: " + why),
+          { code: "engine_froze" });
+      }
       if (failed && failed.code === "too_long" && room && squeezed < 2) {
         // The engine counted more than the app had worked out, and refused. Its count is the true one. For a
         // whole chat it says the number (a last round goes out without the tool list, so that is added back,
@@ -5939,6 +5971,7 @@
       }
       chat.messages.push(msg);
       carried = null;  // 43.4: this step holds the earlier thinking from here on
+      if (spare) spareSteps++;
       const rows = renderThread();
       let cancelled = false;
       for (let i = 0; i < calls.length; i++) {
