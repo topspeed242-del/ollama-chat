@@ -56,6 +56,13 @@ FOLLOW_UP_WORDS = 25
 #   (64K with 60,800 tokens: 11,223 MiB, 40 tokens/s. Writing is slower than at 48K because the room is fuller.)
 # WITHOUT those two settings 72K does not fit: put bonsai back to 49152 (ollama-mmproj-cpu-undo.cmd says so too).
 #
+# 17 Dec 2026: bonsai is back at 48K. LLAMA_ARG_FIT_TARGET is 1536 since 16 Dec 2026 (256 overfilled the card and
+# reading collapsed now and then), and with that margin 72K keeps only 85% of bonsai on the card. Alternating runs,
+# nearly the same chat each time:
+#   48K, 45,700 to 48,500 tokens: 100% GPU, writes 44 to 57 tokens/s, reads 1,250 to 1,289/s.
+#   72K, 45,700 to 72,000 tokens: 85% GPU, writes 27 to 33 tokens/s, reads 1,054 to 1,171/s.
+# One 72K run the evening before read at 287/s (251 s); it did not happen again, its cause is not proven.
+#
 # qwen4-uncensored:35b (30 GB, no role; measured 11 Dec 2026 on Ollama 0.40.21): larger than the card at any
 # room, about 31% of it on the card and the rest on the processor. That split and its speed do not depend on
 # the room: at 64K with 47,300 tokens in it, it read 1,500 tokens/s and wrote 43/s (48 to 52 at 16K), with the
@@ -69,7 +76,7 @@ FOLLOW_UP_WORDS = 25
 # of 59; within 4% of the original's perplexity on chats, English and code, and as many right in the agent,
 # memory and code checks. It has lost Arabic (Arabic questions: 1 of 10 right, the original 9). Ollama lists it
 # as "qwen4-slim-160:latest", the name the page and settings use; both spellings are here.
-CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 73728,
+CTX_BY_MODEL = {"gemma4:12b-it-qat": 65536, "mimo-v2.6:9b": 65536, "bonsai-2:27b": 49152,
                 "qwen4-uncensored:35b": 65536, "qwen4-slim-160:latest": 65536, "qwen4-slim-160": 65536}
 # Spec 036, the read batch (how many tokens the engine reads in one go), measured 12 Dec 2026 on the idle PC with
 # a 32,000-token chat, the model loaded fresh each time:

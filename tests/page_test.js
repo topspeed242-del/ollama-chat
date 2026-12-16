@@ -1694,7 +1694,7 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "46";/.test(SRC), "the page says version 46");
+  assert.ok(/const PAGE_VERSION = "46\.1";/.test(SRC), "the page says version 46.1");
 });
 
 // ---- 046: Basalt froze twice on a message: Ollama answers it

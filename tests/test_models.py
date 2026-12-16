@@ -93,8 +93,9 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(models.context_for(None), models.DEFAULT_CTX)
         self.assertEqual(models.context_for(18_000_000_000), models.BIG_MODEL_CTX)
         # measured 3 Dec 2026 with Ollama's memory-saving settings on: all 100% on the graphics card
-        # bonsai: 49152 until 12 Dec 2026, 72K since its picture reader runs on the processor (spec 037)
-        self.assertEqual(models.context_for(8_300_000_000, "bonsai-2:27b"), 73728)
+        # bonsai: 49152 until 12 Dec 2026, 72K since its picture reader runs on the processor (spec 037);
+        # 49152 again since 17 Dec 2026: with 1,536 MiB of the card kept free, 72K no longer fits whole
+        self.assertEqual(models.context_for(8_300_000_000, "bonsai-2:27b"), 49152)
         self.assertEqual(models.context_for(6_600_000_000, "mimo-v2.6:9b"), 65536)
         self.assertEqual(models.context_for(7_200_000_000, "gemma4:12b-it-qat"), 65536)  # 32768 until 10 Dec 2026
         # a model larger than the card with a room of its own (measured 11 Dec 2026); another such model gets 16K
