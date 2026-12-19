@@ -1694,7 +1694,7 @@ test("043: the background panel names the one model once", () => {
 test("043: the whole page script parses (no name declared twice)", () => {
   const vm = require("node:vm");
   assert.doesNotThrow(() => new vm.Script(SRC, { filename: "app.js" }));
-  assert.ok(/const PAGE_VERSION = "46\.1";/.test(SRC), "the page says version 46.1");
+  assert.ok(/const PAGE_VERSION = "46\.2";/.test(SRC), "the page says version 46.2");
 });
 
 // ---- 046: Basalt froze twice on a message: Ollama answers it
@@ -2448,6 +2448,28 @@ test("044: the section is in the Settings window, between the PC's settings and 
   assert.ok(/fits: \{ pc: \$\("fitsPc"\), seg: \$\("fitsSeg"\), list: \$\("fitsList"\), note: \$\("fitsNote"\), again: \$\("fitsAgain"\) \}/.test(SRC), "the page knows its parts");
   const css = fs.readFileSync(path.join(__dirname, "..", "web", "app.css"), "utf8");
   for (const cls of [".fit-row", ".fit-model", ".fit-by", ".fit-here", ".fit-facts", ".fit-none"]) assert.ok(css.includes(cls), cls);
+});
+
+
+// ---- 46.2: what is using the graphics card, a line in Settings
+test("46.2: opening Settings reads what works on the graphics card and shows it as one line", async () => {
+  const line = { textContent: "", hidden: true };
+  const env = { calls: [], answers: [{ pc: { card_line: "Graphics card: 1.9 of 11.9 GB in use. Working on it now: Sunshine (game streaming), video encoding 12%." } },
+    new Error("offline"), { pc: { card_line: "" } }],
+    ui: { cardLine: line },
+    api: async (p) => { env.calls.push(p); const a = env.answers.shift(); if (a instanceof Error) throw a; return a; } };
+  const q = lift(["loadCardLine"], "const { ui, api } = env;", env);
+  await q.loadCardLine();
+  assert.deepEqual(env.calls, ["/api/background"]);
+  assert.deepEqual([line.hidden, line.textContent], [false, "Graphics card: 1.9 of 11.9 GB in use. Working on it now: Sunshine (game streaming), video encoding 12%."]);
+  await q.loadCardLine();
+  assert.equal(line.hidden, true, "a failed read hides the line");
+  await q.loadCardLine();
+  assert.equal(line.hidden, true, "no card, no line");
+  assert.ok(/loadFits\(false\);[^\n]*\n\s*loadCardLine\(\);/.test(grabFunction("openSettings")), "read when Settings opens");
+  const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+  assert.ok(html.indexOf('id="enginePick"') < html.indexOf('id="cardLine"') && html.indexOf('id="cardLine"') < html.indexOf('id="pcSetNote"'),
+    "under the engine");
 });
 
 

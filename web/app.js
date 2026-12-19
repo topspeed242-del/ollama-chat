@@ -4,7 +4,7 @@
 (() => {
   // Spec 038: this page's version. It must match APP_VERSION in server.py; when the app on the PC is newer (it was
   // restarted with changes while this page stayed open), Settings says so and asks once to reload.
-  const PAGE_VERSION = "46.1";
+  const PAGE_VERSION = "46.2";
 
   // ------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
@@ -2889,6 +2889,7 @@
     panelClose: $("panelClose"), settings: $("settingsDialog"), settingsClose: $("settingsClose"),
     cmd: $("cmdDialog"), cmdInput: $("cmdInput"), cmdList: $("cmdList"),
     fits: { pc: $("fitsPc"), seg: $("fitsSeg"), list: $("fitsList"), note: $("fitsNote"), again: $("fitsAgain") },
+    cardLine: $("cardLine"),  // 46.2
   };
   const docRoot = document.documentElement;
   const isNarrow = () => window.matchMedia("(max-width: 820px)").matches;
@@ -4175,10 +4176,23 @@
     renderFits();
   }
 
+  // 46.2: what is using the graphics card now, one line under the engine in Settings (asked 19 Dec 2026: "what is
+  // using my gpu now ?"). Read when Settings opens; hidden when the card cannot be read.
+  async function loadCardLine() {
+    let line = "";
+    try {
+      const r = await api("/api/background");
+      line = r && r.pc && typeof r.pc.card_line === "string" ? r.pc.card_line : "";
+    } catch { line = ""; }
+    ui.cardLine.textContent = line;
+    ui.cardLine.hidden = !line;
+  }
+
   function openSettings() {
     closeSide();
     fillAppSettings();  // spec 042
     loadFits(false);  // spec 044: the kept list comes at once; a first look takes about five seconds
+    loadCardLine();  // 46.2: what works on the graphics card now (about 1.5 s)
     for (const [name, allowed] of Object.entries(LOOK)) {
       const now = docRoot.dataset[LOOK_KEY[name]];
       const value = allowed.includes(now) ? now : allowed[name === "textSize" ? 1 : 0];

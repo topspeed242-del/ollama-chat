@@ -64,5 +64,50 @@ class ShapeTests(unittest.TestCase):
         self.assertTrue(out["programs"])
 
 
+class CardLineTests(unittest.TestCase):
+    """46.2: what is using the graphics card now, in one line for Settings. Asked 19 Dec 2026: "what is using my
+    gpu now ?" (Sunshine was encoding the Moonlight stream, nothing else)."""
+    MB = 1024 ** 2
+
+    def pc(self, programs, used=1899, total=12227):
+        return background.shape({"cpu": 5, "mem_total": 32 * GB, "mem_free": 20 * GB, "card_used": used * self.MB,
+                                 "card_total": total * self.MB, "programs": programs})
+
+    def test_who_works_on_it(self):
+        pc = self.pc([{"name": "sunshine", "cpu": 1, "mem": GB, "card": 200 * self.MB, "gpu": 11.8, "gkind": "videoencode"},
+                      {"name": "dwm", "cpu": 1, "mem": GB, "card": 900 * self.MB, "gpu": 1.8, "gkind": "3d"},
+                      {"name": "chrome", "title": "Google Chrome", "cpu": 1, "mem": GB, "card": 50 * self.MB, "gpu": 0.2,
+                       "gkind": "3d"}])
+        self.assertEqual([(p["name"], p["gpu"], p["kind"]) for p in pc["card_work"]],
+                         [("Sunshine (game streaming)", 12, "video encoding"), ("Windows desktop", 2, "drawing")])
+        self.assertEqual(background.card_line(pc),
+                         "Graphics card: 1.9 of 11.9 GB in use. Working on it now: Sunshine (game streaming), "
+                         "video encoding 12%; Windows desktop, drawing 2%.")
+
+    def test_the_model_and_nothing(self):
+        pc = self.pc([{"name": "basalt", "cpu": 30, "mem": GB, "card": 9000 * self.MB, "gpu": 96, "gkind": "compute_0"}],
+                     used=10900)
+        self.assertEqual(background.card_line(pc), "Graphics card: 10.6 of 11.9 GB in use. Working on it now: "
+                                                   "Basalt (model engine), computing 96%.")
+        idle = self.pc([{"name": "chrome", "cpu": 1, "mem": GB, "card": 50 * self.MB, "gpu": 0.4, "gkind": "3d"}])
+        self.assertEqual(background.card_line(idle), "Graphics card: 1.9 of 11.9 GB in use. Nothing is working on it now.")
+
+    def test_no_card_no_line(self):
+        self.assertEqual(background.card_line(self.pc([], used=0, total=0)), "")
+        self.assertEqual(background.card_line({"ok": False}), "")
+
+    def test_the_reading_carries_the_line(self):
+        from unittest import mock
+        raw = {"cpu": 1, "mem_total": GB, "mem_free": GB, "card_used": GB, "card_total": 12 * GB, "programs": []}
+        background._kept.update(at=0.0, data=None)
+        with mock.patch.object(background, "_measure", return_value=raw):
+            self.assertEqual(background.pc()["card_line"], "Graphics card: 1.0 of 12.0 GB in use. Nothing is working on it now.")
+        background._kept.update(at=0.0, data=None)
+
+    def test_the_reading_asks_windows_for_the_work(self):
+        self.assertIn(r"\GPU Engine(*)\Utilization Percentage", background.SCRIPT)
+        self.assertIn("gkind", background.SCRIPT)
+
+
 if __name__ == "__main__":
     unittest.main()

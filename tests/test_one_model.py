@@ -1513,9 +1513,9 @@ class StatusTests(ServerBase):
         self.assertNotIn("restarted", kept[3])
 
     def test_the_app_is_version_44(self):  # 44: what fits this PC (spec 044)
-        self.assertEqual(server.APP_VERSION, "46.1")
-        self.assertEqual(server.status()["app"], "46.1")
-        self.assertEqual(server.APP_DATE, "17 Dec 2026")
+        self.assertEqual(server.APP_VERSION, "46.2")
+        self.assertEqual(server.status()["app"], "46.2")
+        self.assertEqual(server.APP_DATE, "19 Dec 2026")
 
     def test_basalt_is_named_and_counts_as_the_model(self):
         out = server.background.shape({
